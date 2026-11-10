@@ -1145,28 +1145,53 @@ class KunlunDSAAttnBackend(DeepseekSparseAttnBackend):
 
         q_all = torch.cat([q_nope, q_rope], dim=-1)
 
-    
-        if getattr(self.token_to_kv_pool, "mixed_int8_kv", False):
-            # The op instantiates bf16/fp16 only, so a model served in either
-            # runs in its own dtype. The fp32 projections the dense branch
-            # documents below (`q=float` in the op's own error) fall back to
-            # fp16 -- the dtype this layer chain's residual stream carries, and
-            # the same value `forward_decode` hardcodes for the same reason.
-            out_dtype = q_all.dtype
-            if out_dtype not in (torch.float16, torch.bfloat16):
-                out_dtype = torch.float16
-            q_all = q_all.to(out_dtype)
-            # 0.5.8 branched here instead of dequantizing
-            # (`nsa_backend.py:1751-1759`, sparse prefill and target-verify
-            # both). The native op reads the packed row and its embedded
-            # scales, so it saves the dense copy below and is what emits the
-            # three `fa_xpu3` mixed-cache kernels the operator-set gate wants.
-            native = self._native_mixed_attn(
-                q_all,
-                page_table_1,
-                layer,
-                metadata,
-                attn_output=getattr(forward_batch, "_attn_output", None),
+        # sparse_prefill_fwd_opt takes explicit q/kv lods and needs preallocated
+        # output buffers.
+        # out must match q's dtype (the kernel requires out.dtype == q.dtype;
+        # registrations cover both bf16 and fp16). Hardcoding bf16 breaks the
+        # fp16-latent path, so follow q_all.dtype.
+        o_ = torch.zeros(
+            [q_all.shape[0], layer.tp_q_head_num, layer.v_head_dim],
+            dtype=q_all.dtype,
+            device=q_all.device,
+        )
+        max_logits = torch.zeros(
+            [q_all.shape[0], layer.tp_q_head_num],
+            dtype=torch.float32,
+            device=q_all.device,
+        )
+        lse = torch.zeros(
+            [q_all.shape[0], layer.tp_q_head_num],
+            dtype=torch.float32,
+            device=q_all.device,
+        )
+
+        if (
+            forward_batch.attn_cp_metadata is not None
+            and is_dsa_prefill_cp_in_seq_split()
+        ):
+            # Only use attn_cp_metadata attributes in "in seq split" mode;
+            # round-robin split is handled by the override below.
+            # prefix_kv_len = KV from prior chunks (0 for first chunk, >0 for 2nd+),
+            # because kv_len_prev/next only cover the current chunk's CP range.
+            cp_metadata = forward_batch.attn_cp_metadata
+            prefix_kv_len = 0
+            if (
+                forward_batch.extend_seq_lens_cpu is not None
+                and forward_batch.seq_lens_cpu is not None
+            ):
+                prefix_kv_len = int(forward_batch.seq_lens_cpu[0].item()) - int(
+                    sum(forward_batch.extend_seq_lens_cpu)
+                )
+
+            actual_seq_q_prev = cp_metadata.actual_seq_q_prev_list[0]
+            kv_len_prev_total = prefix_kv_len + cp_metadata.kv_len_prev_list[0]
+            kv_len_next_total = prefix_kv_len + cp_metadata.kv_len_next_list[0]
+
+            # lod is a cumulative offset: the kernel derives per-batch length as
+            # lod[i+1] - lod[i]; batch 0 is "prev", batch 1 is "next".
+            cum_q_lod_cpu = torch.tensor(
+                [0, actual_seq_q_prev, q_all.shape[0]], dtype=torch.int32
             )
             if native is not None:
                 return native
@@ -1283,33 +1308,21 @@ class KunlunDSAAttnBackend(DeepseekSparseAttnBackend):
                 page_size=1,
             )
 
-        # Concatenate in the attention dtype, do not let ``torch.cat`` pick it.
-        # ``q_nope`` is the absorbed-MLA bmm output and ``q_rope`` the rotary
-        # output, and on 0.5.23 those two arrive in *different* dtypes (bf16 and
-        # fp16 respectively, because upstream's ``w_kc`` is hardcoded bf16 --
-        # ``deepseek_weight_loader.py:747-749``). ``torch.cat`` then promotes the
-        # pair to fp32, concatenates at double width and the ``.to(out_dtype)``
-        # below casts the result back, which the 2026-11-12 decode trace shows as
-        # three extra casts per layer invocation around one widened concat::
-        #
-        #     cluster_cast_kl3<bfloat16, float>  5.2 us   q_nope
-        #     cluster_cast_kl3<float16, float>   2.4 us   q_rope
-        #     concat_t_different                 6.8 us   (4.7 us in fp16 on 0.5.8)
-        #     cluster_cast_kl3<float, float16>   5.2 us   q_all
-        #
-        # i.e. 243 casts per step for ~1.04 ms/step, where 0.5.8 ran the concat
-        # alone with both operands fp16 (``sgl-kernel/.../nsa_backend.py``, same
-        # ``torch.cat([q_nope, q_rope])`` with an fp16 bmm output).
-        #
-        # Casting the operands first costs one cast on the mismatched operand
-        # instead of three on both plus the result, and once the absorbed
-        # projections are restored to the served dtype
-        # (``hooks/models/deepseek_v4_precision.py:180-244``) both ``.to`` calls
-        # become no-ops -- ``Tensor.to`` returns ``self`` for a matching dtype --
-        # and this is exactly the 0.5.8 single-kernel concat. ``out_dtype`` below
-        # is the same constant and documents why fp16 is the right target.
-        q_all = torch.cat(
-            [q_nope.to(torch.float16), q_rope.to(torch.float16)], dim=-1
+        q_all = torch.cat([q_nope, q_rope], dim=-1)
+
+        # fwd_kvcache_mla wants a [tokens, 1, heads, head_dim] q and preallocated
+        # output buffers.
+        reshape_q = q_all.view(-1, 1, layer.tp_q_head_num, layer.head_dim)
+        bs = forward_batch.batch_size
+        o_ = torch.zeros(
+            [bs, reshape_q.shape[1], layer.tp_q_head_num, layer.v_head_dim],
+            dtype=q_all.dtype,
+            device=q_all.device,
+        )
+        max_logits = torch.zeros(
+            [bs, reshape_q.shape[1], layer.tp_q_head_num],
+            dtype=torch.float32,
+            device=q_all.device,
         )
 
         # Decode runs the SAME operator as sparse prefill, exactly as the 0.5.8
@@ -1410,7 +1423,7 @@ class KunlunDSAAttnBackend(DeepseekSparseAttnBackend):
 
         o_ = torch.empty(
             [q.shape[0], layer.tp_q_head_num, layer.v_head_dim],
-            dtype=torch.bfloat16,
+            dtype=q.dtype,
             device=q.device,
         )
         ds_alpha = layer.scaling * math.sqrt(layer.head_dim)
