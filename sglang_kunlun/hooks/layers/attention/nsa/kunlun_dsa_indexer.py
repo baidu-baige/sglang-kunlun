@@ -1722,13 +1722,13 @@ def forward_cuda(
     forward_batch: ForwardBatch,
     layer_id: int,
     return_indices: bool = True,
-    # 0.5.23 threaded this through from the piecewise/breakable graph path; the
-    # Kunlun body refuses that path outright (see the assertion below), so the
-    # value cannot change the result -- it only has to be accepted so a caller
-    # passing it by keyword does not raise TypeError.
     use_cuda_graph: bool = True,
 ) -> Optional[torch.Tensor]:
     """forward_cuda"""
+    # Accepted and ignored: it only gates upstream's piecewise cuda-graph
+    # branch, which this backend refuses below. The parameter has to exist
+    # because the prefill-CP interleave path passes it by keyword.
+    del use_cuda_graph
     # TODO: try to remove this patch
 
     from sglang.kernels.ops.quantization.act_quant_triton import act_quant

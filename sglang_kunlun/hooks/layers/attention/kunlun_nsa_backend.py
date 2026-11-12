@@ -38,18 +38,46 @@ try:
     from sglang.srt.layers.attention.dsa.utils import (
         is_dsa_prefill_cp_round_robin_split,
     )
-except ImportError:  # 0.5.23 的 DSA prefill-CP 换成了 interleave 口径，删掉了 round-robin split
 
-    def is_dsa_prefill_cp_round_robin_split() -> bool:
-        """0.5.23 prefill-CP no longer exposes the round-robin split mode."""
-        return False
+    def _cp_rowwise_split(forward_batch) -> bool:
+        """Pre-0.5.23 spelling: the predicate took no per-batch argument."""
+        return is_dsa_prefill_cp_round_robin_split()
+
+except ImportError:
+    # 0.5.23 renamed the round-robin split to "interleave" (same layout, token
+    # i -> rank i % cp_size) and made the predicate per-batch, so the old name
+    # is gone. Falling back to False is not harmless: the only call site swaps
+    # in the CP-aware q/kv LoD before `sparse_prefill_fwd_opt`, so stuck at
+    # False the kernel reads global LoD against rank-local rows. Measured on
+    # ERNIE 5.5 (cp2 vs dp8, same 4K request), layer 7 -- the first full-MLA
+    # layer this backend serves -- reaches maxrel 9.9e-1 and the served output
+    # is empty. `kunlun_deepseek_v4_backend.py` already followed the rename.
+    try:
+        from sglang.srt.layers.attention.dsa.utils import (
+            can_dsa_prefill_cp_interleave as _can_dsa_prefill_cp_interleave,
+        )
+
+        def _cp_rowwise_split(forward_batch) -> bool:
+            """0.5.23 spelling of the same row-wise CP split."""
+            return bool(_can_dsa_prefill_cp_interleave(forward_batch))
+
+    except ImportError:
+
+        def _cp_rowwise_split(forward_batch) -> bool:
+            """Neither spelling available: no row-wise CP split on this build."""
+            return False
+
 
 try:
     from sglang.srt.layers.attention.dsa.utils import is_dsa_prefill_cp_in_seq_split
 except ImportError:  # dsv4.1 删掉了 DSA prefill-CP 的 in-seq-split 模式
 
     def is_dsa_prefill_cp_in_seq_split() -> bool:
-        """0.5.14 prefill-CP no longer supports in-seq-split."""
+        """0.5.14 prefill-CP no longer supports in-seq-split.
+
+        Unlike the rename above, this mode really is gone: it was a different
+        layout (contiguous per-rank ranges), not a renamed one.
+        """
         return False
 
 from sglang.srt.layers.attention.dsa_backend import (
@@ -1199,38 +1227,37 @@ class KunlunDSAAttnBackend(DeepseekSparseAttnBackend):
                 layer.layer_id, out_dtype
             )
         else:
-            if kv_cache.dtype not in (torch.float16, torch.bfloat16) or (
-                kv_cache.size(-1) != layer.head_dim
-            ):
-                raise RuntimeError(
-                    "Kunlun DSA prefill: the KV pool row is "
-                    f"{kv_cache.size(-1)} elements of {kv_cache.dtype}, but "
-                    "sparse_attn_fwd reads kv as [tokens, "
-                    f"qk_head_dim={layer.head_dim}] in q's dtype. Only the "
-                    "mixed INT8 row (KunlunNSATokenToKVPool.mixed_int8_kv) and "
-                    "a dense fp16/bf16 row are usable here; fp8 DSA storage "
-                    "belongs to dsa_prefill_with_mixed_cache."
-                )
-            out_dtype = kv_cache.dtype
-            q_all = q_all.to(out_dtype)
-            kv = kv_cache.contiguous().view(-1, layer.head_dim)
+            cum_q_lod = metadata.cu_seqlens_q
+            cum_q_lod_cpu = metadata.cu_seqlens_q_cpu
+            kv_lod = metadata.cu_seqlens_k
+            kv_lod_cpu = metadata.cu_seqlens_k_cpu
 
-        topk_length = metadata.dsa_cache_seqlens_int32
-        if topk_length.shape[0] != q_all.shape[0]:
-            # Metadata rows are expected to match q rows, but this op has no
-            # "compute the full width" fallback (its `topk_length` is required),
-            # so rebuild the counts from the page-1 table: `indices >= 0` is
-            # exactly the number of real slots in the row (device-side, so it is
-            # capture-safe).
-            topk_length = (page_table_1 >= 0).sum(dim=-1).to(torch.int32)
+        if (
+            forward_batch.forward_mode.is_target_verify()
+            or forward_batch.forward_mode.is_draft_extend_v2()
+        ):
+            cum_q_lod = metadata.cum_q_lod
+            cum_q_lod_cpu = metadata.cum_q_lod_cpu
 
-        o_, _, _ = torch.ops.xspeedgate_ops.sparse_attn_fwd(
-            q_all,
-            kv,
-            page_table_1.to(torch.int32),
-            layer.scaling,
-            layer.v_head_dim,
-            topk_length,
+        if _cp_rowwise_split(forward_batch):
+            cum_q_lod = metadata.dsa_cu_seqlens_q
+            cum_q_lod_cpu = metadata.dsa_cu_seqlens_q_cpu
+            kv_lod = metadata.dsa_cu_seqlens_k
+            kv_lod_cpu = metadata.dsa_cu_seqlens_k_cpu
+
+        kunlun_ops.sparse_prefill_fwd_opt(
+            q=q_all,
+            kv=kv_cache.contiguous().view(-1, kv_cache.size(-1)),
+            indices=page_table_1.unsqueeze(1),
+            out=o_,
+            max_logits=max_logits,
+            lse=lse,
+            sm_scale=layer.scaling,
+            is_causal=True,
+            qlod_cpu=cum_q_lod_cpu,
+            qlod_xpu=cum_q_lod,
+            kvlod_cpu=kv_lod_cpu,
+            kvlod_xpu=kv_lod,
         )
 
         # Defensive: replace NaN with 0 (e.g. when kv_lod has 0-length padding)
