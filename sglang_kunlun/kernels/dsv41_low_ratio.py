@@ -29,6 +29,7 @@ from typing import Any, Optional, Tuple
 import numpy as np
 import torch
 
+from sglang_kunlun.kernels import dsv4_mixed_kv
 from sglang_kunlun.kernels.kernel_ops import (
     note_op_path,
     op_probe,
@@ -1204,6 +1205,36 @@ def fused_store_cache_kunlun(
             "fused_store_cache(freqs_cis=...) reaches the Kunlun half-cache path; "
             "the caller must pass the already-rotated latent (freqs_cis=None)"
         )
+    if (
+        cache.dtype == torch.int8
+        and cache.shape[1] == page_size * dsv4_mixed_kv.STRIDE
+    ):
+        if input.shape[-1] != (
+            dsv4_mixed_kv.NOPE_DIM + dsv4_mixed_kv.ROPE_DIM
+        ):
+            raise ValueError(
+                f"int8 mixed latent cache ({dsv4_mixed_kv.STRIDE} B/token) but the "
+                f"latent has {input.shape[-1]} columns, expected "
+                f"{dsv4_mixed_kv.NOPE_DIM + dsv4_mixed_kv.ROPE_DIM}"
+            )
+        import kunlun_ops
+
+        note_op_path(
+            "fused_store_cache", "kunlun_ops:quantize_mla_kv_cache_split_v2"
+        )
+        flat = cache.view(torch.int8).reshape(-1, dsv4_mixed_kv.STRIDE)
+        loc_i32 = indices.clamp(min=0, max=flat.shape[0] - 1).to(
+            torch.int32
+        ).contiguous()
+        kunlun_ops.quantize_mla_kv_cache_split_v2(
+            input.to(dsv4_mixed_kv.ROPE_DTYPE).contiguous(),
+            loc_i32,
+            flat,
+            dsv4_mixed_kv.NOPE_DIM,
+            dsv4_mixed_kv.ROPE_DIM,
+            dsv4_mixed_kv.GROUP_SIZE,
+        )
+        return
     if cache.dtype in (torch.float16, torch.bfloat16):
         # Kunlun half-cache layout. `DeepSeekV4SingleKVPool` has been hooked on this platform
         # (`hooks/mem_cache/common.py::dsv4_create_buffer_kunlun` /

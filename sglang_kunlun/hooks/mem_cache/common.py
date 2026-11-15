@@ -10,6 +10,7 @@ import torch
 
 from sglang.srt.plugins.hook_registry import HookType, plugin_hook
 from sglang.srt.utils import get_num_new_pages, next_power_of_2
+from sglang_kunlun.kernels.dsv4_mixed_kv import mixed_int8_bytes_per_token
 
 
 logger = logging.getLogger(__name__)
@@ -144,6 +145,8 @@ def configure_kv_cache_dtype_kunlun(original_fn, **kwargs):
     """
     if kwargs.get("server_args_kv_cache_dtype") == "fp16":
         return None, torch.float16
+    if kwargs.get("server_args_kv_cache_dtype") == "int8":
+        return None, torch.int8
     return original_fn(**kwargs)
 
 
@@ -199,6 +202,12 @@ def paged_alloc_decode_kunlun(self, seq_lens, seq_lens_cpu, last_loc):
 )
 def dsv4_get_bytes_per_token_kunlun(original_fn, self):
     """Return the Kunlun half-cache byte footprint for one token."""
+    if self.store_dtype == torch.int8:
+        return mixed_int8_bytes_per_token(
+            self.qk_nope_head_dim,
+            self.qk_rope_head_dim,
+            self.quantize_block_size,
+        )
     if self.store_dtype in (torch.bfloat16, torch.float16):
         return (self.qk_nope_head_dim + self.qk_rope_head_dim) * self.store_dtype.itemsize
     return original_fn(self)
@@ -210,6 +219,19 @@ def dsv4_get_bytes_per_token_kunlun(original_fn, self):
 )
 def dsv4_create_buffer_kunlun(original_fn, self, *, num_pages: int):
     """Allocate the Kunlun half-precision KV cache buffer."""
+    if self.store_dtype == torch.int8:
+        bytes_per_token = mixed_int8_bytes_per_token(
+            self.qk_nope_head_dim,
+            self.qk_rope_head_dim,
+            self.quantize_block_size,
+        )
+        self.kv_cache_total_dim = bytes_per_token
+        bytes_per_page = self.page_size * bytes_per_token
+        self.bytes_per_page_padded = bytes_per_page
+        return _alloc_2m_aligned(
+            num_pages * bytes_per_page, torch.int8, self.device
+        ).reshape(num_pages, bytes_per_page)
+
     if self.store_dtype not in (torch.bfloat16, torch.float16):
         return original_fn(self, num_pages=num_pages)
 
@@ -268,7 +290,13 @@ def _alloc_2m_aligned(total_bytes: int, dtype: torch.dtype, device: str):
 
 def _kunlun_half_cache_applies(cfg) -> bool:
     """Whether this DSV4 pool is the Kunlun plain-fp16/bf16 "half cache"."""
-    if cfg.kv_cache_dtype_str not in ("fp16", "float16", "bf16", "bfloat16"):
+    if cfg.kv_cache_dtype_str not in (
+        "fp16",
+        "float16",
+        "bf16",
+        "bfloat16",
+        "int8",
+    ):
         return False
     # unified_kv already prices a plain latent row, and trtllm uses its own
     # uniform-FP8 pool; neither is the Kunlun half cache.
@@ -279,6 +307,10 @@ def _kunlun_half_cache_applies(cfg) -> bool:
 
 def _kunlun_paged_kv_bytes_per_token(cfg) -> int:
     """One Kunlun KV slot in bytes: ``(qk_nope + qk_rope)`` fp16 elements."""
+    if cfg.kv_cache_dtype_str == "int8":
+        return mixed_int8_bytes_per_token(
+            cfg.qk_nope_head_dim, cfg.qk_rope_head_dim
+        )
     return (cfg.qk_nope_head_dim + cfg.qk_rope_head_dim) * 2
 
 
