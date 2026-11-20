@@ -31,6 +31,8 @@ from sglang.srt.environ import envs
 from sglang.srt.layers import engram as engram_mod
 from sglang.srt.layers.engram import EngramEmbedding
 
+from . import dsv41_engram_cp_rs as _engram_cp_rs
+
 
 _INT8_CACHE: Optional[bool] = None
 # Persistent pinned staging for the pipelined host gather, grown on demand.
@@ -561,6 +563,9 @@ class EngramEmbeddingKunlun(EngramEmbedding):
             Embeddings with shape ``(*indices.shape, dim)``.
         """
         if not self._int8:
+            fast = _engram_cp_rs.cp_lookup(self, indices, cp_all_tokens)
+            if fast is not None:
+                return fast
             return super().forward(
                 indices, forward_batch, cp_all_tokens=cp_all_tokens
             )
@@ -599,6 +604,12 @@ class EngramEmbeddingKunlun(EngramEmbedding):
                 self.weight.shape[0],
             )
             return out
+        # Prefill CP: AllGather(ids) + ReduceScatter replaces upstream's
+        # AllGather(ids) + AllReduce + rank-major slice (same result, half the
+        # ring traffic). Declines -> upstream branch below.
+        fast = _engram_cp_rs.cp_lookup(self, indices, cp_all_tokens)
+        if fast is not None:
+            return fast
         return super().forward(indices, forward_batch, cp_all_tokens=cp_all_tokens)
 
     def _owned_rows(self, indices: torch.Tensor) -> torch.Tensor:
