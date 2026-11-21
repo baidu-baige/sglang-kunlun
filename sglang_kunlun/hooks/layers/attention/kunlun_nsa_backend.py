@@ -8,6 +8,9 @@ import os
 from dataclasses import dataclass, fields
 from typing import TYPE_CHECKING, List, Optional
 
+import logging
+import os
+
 import torch
 
 import kunlun_ops
@@ -96,205 +99,47 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# Diagnostic only: under the existing stage-probe switch, verify once per
-# (bs, mode) that the CPU-derived host mirrors equal what the device producer
-# wrote. The derivation is an inference from `seq_lens_cpu`; if the runner ever
-# fills the device buffer from a different tensor, the host and device LODs
-# would disagree and the kernel would read the wrong lengths. One D2H per
-# (bs, mode), never on the measured path.
-_LEN_MIRROR_PROBE = os.environ.get("SGLANG_KUNLUN_PROBE", "0") not in ("", "0")
-
-# --------------------------------------------------------------------------- #
-# Native INT8 mixed-cache sparse MLA attention
-# --------------------------------------------------------------------------- #
-# The 0.5.8 baseline never dequantized the packed rows. When the pool reported
-# int8 storage it branched straight to `_native_mixed_attn` -- the same helper
-# from both arms, sparse prefill/verify
-# (`sgl-kernel/.../attention/nsa_backend.py:1751-1759`) and decode
-# (`:2235-2238`) -- and handed the 656 B rows to the vendor op as they are.
-#
-# Restoring that call is also what puts the three baseline kernels back into
-# the torch-profiler trace. All three are launched by ONE host function,
-# `xfa::dsa_prefill_with_mixed_cache<float16, int8, bfloat16, float16, float16,
-# float, int>` in `torch_xmlir/libxpu_flash_attention.so` (symbol at
-# 0x13ffe10; disassembled and its call targets resolved):
-#   * `fa_xpu3::dsa_fwd_mixed_cache_multistream_cluster<int8, bfloat16,
-#     float16, int>` -- called directly through its PLT entry,
-#   * `fa_xpu3::dsa_fwd_multistream_sdnn<float16, ..., float, 0>` -- through the
-#     helper at 0x2286ed0,
-#   * `fa_xpu3::constant_kl` -- through the fill helper at 0x2e51050.
-# The dequant + `sparse_attn_fwd` chain reaches none of them, which is why the
-# fresh traces are missing exactly those three.
-#
-# Two python entry points land on that host function in this image, and 0.5.8
-# could use either (`SGLANG_NSA_MIXED_ATTN_IMPL`, `nsa_backend.py:190-214`):
-#
-#   * `torch.ops.xspeedgate_ops.sparse_mixed_attn_int8` -- 0.5.8's default
-#     (`nsa_backend.py:166`). Registered here too, schema
-#       (q, kv, indices, out!, max_logits!, lse!, sm_scale, qlod_cpu, qlod_xpu,
-#        kvlod_cpu, kvlod_xpu, is_causal, topk, side_stream,
-#        max_seq_kv_bound=-1) -> int
-#     and `nm -D --undefined-only` on its .so shows it links exactly the two
-#     int8/bf16-rope instantiations (q=fp16 and q=bf16) plus
-#     `xmlir_rt::getXdnnContext`, i.e. the runtime context that makes it
-#     graph-capture safe.
-#   * `kunlun_ops.dsa_prefill_with_mixed_cache` -- 0.5.8's `=kunlun` variant
-#     (`nsa_backend.py:208`). Same work, different argument order, and no
-#     `max_seq_kv_bound`: it derives that scalar from `kvlod_cpu` on the host,
-#     so a capture has to be fed an upper-bound host lod
-#     (`nsa_backend.py:2091-2110`).
-#
-# Row layout: both the op's own docstring and the writer agree on
-# `[kv_lora_rank(512) int8 nope | 4 fp32 scales (one per 128 nope) |
-# rope_head_dim(64) bf16]` = 656 B/token, which is what
-# `kunlun_ops.quantize_mla_kv_cache_split` emits and what
-# `kernels/mixed_int8_kv.py` documents. The 604 B
-# `kv_lora_rank(int8) + rope(TROPE) + n_scale(fp32)` order in the docstring of
-# `kunlun_ops.hybrid_attention_with_mixed_cache` belongs to that *other* op
-# (DSV4 SWA/CSA, 448+64+7); it takes win/com caches and window/compress
-# arguments this model has no use for, and nothing in 0.5.8 ever called it.
-# There is no `n_scale_blocks` / `xbf16_label` selector: the rope element type
-# is a template parameter of the host function (bfloat16 in every instantiation
-# the wrapper links) and the scale tiling follows from the kv_lora_rank
-# argument, so the field order is fixed by the instantiation, not by a flag.
-
-_MIXED_ATTN_IMPL = None  # ("xspeed"|"kunlun"|"none", op) -- resolved once
-_MIXED_ATTN_SIDE_STREAMS: dict = {}  # device index -> persistent side stream
-_MIXED_ATTN_BOUND_KVLODS: dict = {}  # (rows, topk) -> capture-time host lod
-_MIXED_ATTN_FALLBACK_LOGGED = False
+_PAGED_TOPK_PATH_SEEN: set = set()
+_PAGED_TOPK_FUSED_DISABLED = False
+_PAGED_TOPK_SELFCHECK_DONE = False
 
 
-def _resolve_mixed_attn_impl():
-    """Resolve the native mixed-cache op once. ``(kind, None)`` means none."""
-    global _MIXED_ATTN_IMPL
-    if _MIXED_ATTN_IMPL is None:
-        # A C++ extension registers its schemas when it is *imported*, not when
-        # it is installed -- so the probe below answers "has anything imported
-        # `xspeedgate_ops` yet", not "does the wheel contain the op". Measured
-        # on this box: before `import xspeedgate_ops` the schema set has zero
-        # `xspeedgate_ops::` entries, after it has 256. If the plugin happened
-        # to reach this resolver before any other module imported the package,
-        # it would silently pick the dequant fallback and cost 3.5x decode
-        # throughput with no error. Import it here so the answer depends on the
-        # wheel, not on import order.
-        try:
-            import xspeedgate_ops  # noqa: F401
-        except Exception:  # noqa: BLE001 - absent wheel is a legitimate state
-            pass
-        # `torch.ops.<ns>` is a lazy proxy, so neither `dir()` nor `hasattr`
-        # can answer "is this op registered" -- enumerating the schemas is the
-        # only reliable probe (same note as `sparse_attn_fwd` at the top of
-        # this file).
-        names = {schema.name for schema in torch._C._jit_get_all_schemas()}
-        has_xspeed = "xspeedgate_ops::sparse_mixed_attn_int8" in names
-        has_kunlun = hasattr(kunlun_ops, "dsa_prefill_with_mixed_cache")
-        # Both entry points land on the same vendor host function
-        # (`xfa::dsa_prefill_with_mixed_cache`); the wheel only carries the
-        # wrapper. The `kunlun` arm was measured and returns NOT_IMPLEMENT at
-        # this model's decode shape, so it is not a substitute.
-        want = os.environ.get("SGLANG_NSA_MIXED_ATTN_IMPL", "auto").strip().lower()
-        if want not in ("auto", "xspeed", "kunlun", "none"):
-            logger.warning(
-                "sglang-kunlun: SGLANG_NSA_MIXED_ATTN_IMPL=%r is not one of "
-                "auto/xspeed/kunlun/none; treating it as auto.",
-                want,
-            )
-            want = "auto"
-        if want == "none":
-            _MIXED_ATTN_IMPL = ("none", None)
-        elif want == "kunlun" and has_kunlun:
-            _MIXED_ATTN_IMPL = ("kunlun", kunlun_ops.dsa_prefill_with_mixed_cache)
-        elif want == "xspeed" and has_xspeed:
-            _MIXED_ATTN_IMPL = (
-                "xspeed",
-                torch.ops.xspeedgate_ops.sparse_mixed_attn_int8,
-            )
-        elif has_xspeed:
-            if want != "auto":
-                logger.warning(
-                    "sglang-kunlun: SGLANG_NSA_MIXED_ATTN_IMPL=%s is "
-                    "unavailable; falling back to xspeed.",
-                    want,
-                )
-            _MIXED_ATTN_IMPL = (
-                "xspeed",
-                torch.ops.xspeedgate_ops.sparse_mixed_attn_int8,
-            )
-        elif has_kunlun:
-            _MIXED_ATTN_IMPL = (
-                "kunlun",
-                kunlun_ops.dsa_prefill_with_mixed_cache,
-            )
+def _mark_fused_disabled(reason):
+    """Disable the fused path for good and log why."""
+    global _PAGED_TOPK_FUSED_DISABLED
+    if not _PAGED_TOPK_FUSED_DISABLED:
+        _PAGED_TOPK_FUSED_DISABLED = True
+        logger.warning("ERNIE55 paged topk: fused path disabled (%s), falling back to torch", reason)
+
+
+def _selfcheck_fused(dst, score, lengths, src_page_table, topk, cu_seqlens_q):
+    """Compare the fused result against the torch path once, row by row (sets, any order).
+
+    A mismatch disables the fused path permanently: this path decides which tokens
+    attention reads, so a wrong result is an accuracy bug. Runs once, cost is negligible.
+    """
+    global _PAGED_TOPK_SELFCHECK_DONE
+    _PAGED_TOPK_SELFCHECK_DONE = True
+    try:
+        os.environ["ERNIE55_FUSED_PAGED_TOPK"] = "0"      # make the recursive call take the torch branch
+        ref = _paged_topk_transform(score, lengths, src_page_table, topk, cu_seqlens_q)
+        bad = 0
+        for r in range(dst.shape[0]):
+            if (set(dst[r].tolist()) - {-1}) != (set(ref[r].tolist()) - {-1}):
+                bad += 1
+        if bad:
+            _mark_fused_disabled("selfcheck mismatch on %d/%d rows" % (bad, dst.shape[0]))
         else:
-            _MIXED_ATTN_IMPL = ("none", None)
-        # Say which branch won, once per process. Without this the only signal
-        # that the fast path was skipped is a warning that fires from the *call*
-        # site, which reads like "neither library has it" even when the real
-        # reason is that the wheel was rebuilt without the operator.
-        logger.info(
-            "sglang-kunlun: DSA decode attention implementation = %s "
-            "(requested %s; xspeedgate_ops::sparse_mixed_attn_int8 "
-            "registered: %s, kunlun_ops.dsa_prefill_with_mixed_cache: %s)",
-            _MIXED_ATTN_IMPL[0],
-            want,
-            has_xspeed,
-            has_kunlun,
-        )
-    return _MIXED_ATTN_IMPL
+            logger.warning(
+                "ERNIE55 paged topk selfcheck passed: fused and torch select the same set per row "
+                "(rows=%s topk=%s width=%s table_width=%s)",
+                dst.shape[0], topk, score.shape[1], src_page_table.shape[1],
+            )
+    except Exception as exc:
+        _mark_fused_disabled("selfcheck itself raised " + repr(exc)[:140])
+    finally:
+        os.environ["ERNIE55_FUSED_PAGED_TOPK"] = "1"
 
-
-def _mixed_attn_side_stream(device: torch.device) -> torch.cuda.Stream:
-    """Persistent non-default side stream for one device.
-
-    The op is multi-stream only ("仅支持多流版本, side_stream 需外部管理" in the
-    vendor docstring) and dispatches part of its work onto the handle it is
-    given. 0.5.8 kept one pair alive per device rather than creating one per
-    call (`nsa_backend.py:229-238`): a fresh stream per call would be recorded
-    into every captured graph.
-    """
-    index = device.index
-    if index is None:
-        index = torch.cuda.current_device()
-    stream = _MIXED_ATTN_SIDE_STREAMS.get(index)
-    if stream is None:
-        stream = torch.cuda.Stream(device=index)
-        _MIXED_ATTN_SIDE_STREAMS[index] = stream
-    return stream
-
-
-def _mixed_attn_bound_kvlod(rows: int, topk: int) -> torch.Tensor:
-    """Capture-time upper-bound host kv lod, one ``topk``-long segment per row.
-
-    Only `kunlun_ops.dsa_prefill_with_mixed_cache` needs this: it reads the
-    batch's kv total off `kvlod_cpu` on the host, and under capture that scalar
-    is baked into the recorded launch, so the warmup batch's (short) real lod
-    would under-plan every replay. Each row's count is
-    ``min(valid_kv_len, topk) <= topk``, so ``rows * topk`` bounds it. The
-    device lod stays the real one, which is what the kernel reads per row
-    (`nsa_backend.py:217-226`, `:2091-2110`).
-    """
-    cpu = _MIXED_ATTN_BOUND_KVLODS.get((rows, topk))
-    if cpu is None:
-        cpu = (torch.arange(0, rows + 1, dtype=torch.int32) * int(topk)).contiguous()
-        _MIXED_ATTN_BOUND_KVLODS[(rows, topk)] = cpu
-    return cpu
-
-
-def _log_mixed_attn_fallback(reason: str) -> None:
-    """Warn once that the packed rows are being dequantized instead."""
-    global _MIXED_ATTN_FALLBACK_LOGGED
-    if _MIXED_ATTN_FALLBACK_LOGGED:
-        return
-    _MIXED_ATTN_FALLBACK_LOGGED = True
-    logger.warning(
-        "sglang-kunlun: native INT8 mixed-cache attention unusable (%s); "
-        "falling back to dequant + xspeedgate_ops.sparse_attn_fwd. That costs "
-        "one dense copy of the whole KV table per layer per forward, and the "
-        "torch-profiler trace will then lack fa_xpu3::constant_kl, "
-        "fa_xpu3::dsa_fwd_mixed_cache_multistream_cluster and "
-        "fa_xpu3::dsa_fwd_multistream_sdnn.",
-        reason,
-    )
 
 
 
@@ -318,12 +163,71 @@ def _paged_topk_transform(
     device = score.device
     table_width = src_page_table.shape[1]
 
-    positions = torch.arange(width, device=device)
-    valid = positions.unsqueeze(0) < lengths.unsqueeze(1)
-    k = min(topk, width)
-    selected = score.masked_fill(~valid, float("-inf")).topk(k, dim=1).indices
-    selected, _ = selected.sort(dim=1)
-    selected_valid = valid.gather(1, selected)
+    # KUNLUN_PERF: prefer the fused xspeedgate topk, which does top-K search, length
+    # masking and page-table mapping in one op with no [rows, width] torch temporaries
+    # (the torch port below costs 615 ms / 20 steps, 20% of device time). Guarded at
+    # runtime, falls back to torch when the contract does not hold, one log line per
+    # outcome. The score is narrowed to table_width first: the tail columns are page
+    # padding with no legal position (all seq_len <= table_width) and the fused op only
+    # scans the first seq_lens[row] columns. Cost then follows the actual sequence
+    # length instead of the context_length-sized buffer width.
+    # Disable with ERNIE55_FUSED_PAGED_TOPK=0.
+    _score_fused = score[:, :table_width] if width > table_width else score
+    _fused_ok = (
+        os.environ.get("ERNIE55_FUSED_PAGED_TOPK", "1") != "0"
+        and not _PAGED_TOPK_FUSED_DISABLED
+        and src_page_table.shape[0] == rows
+        and table_width >= _score_fused.shape[1]
+        and hasattr(torch.ops.xspeedgate_ops, "topk_transform")
+    )
+    _key = (bool(_fused_ok), rows == src_page_table.shape[0], table_width >= width)
+    if _key not in _PAGED_TOPK_PATH_SEEN:
+        _PAGED_TOPK_PATH_SEEN.add(_key)
+        logger.warning(
+            "ERNIE55 paged topk path=%s rows=%s width=%s table_width=%s topk=%s lengths_dtype=%s",
+            "xspeedgate_fused" if _fused_ok else "torch",
+            rows, width, table_width, topk, lengths.dtype,
+        )
+    if _fused_ok:
+        dst_page_table = score.new_full((rows, topk), -1, dtype=torch.int32)
+        _sf = _score_fused if _score_fused.is_contiguous() else _score_fused.contiguous()
+        try:
+            torch.ops.xspeedgate_ops.topk_transform(
+                _sf,
+                lengths.clamp(max=_sf.shape[1]).to(torch.int32),
+                src_page_table,
+                dst_page_table,
+                topk,
+                None,
+                1,      # page_size: this path's page table is already page-1 cache slots
+                True,   # fast_path
+            )
+        except Exception as exc:  # shape not accepted: fall back to torch for good
+            _mark_fused_disabled("topk_transform raised: " + repr(exc)[:160])
+            return _paged_topk_transform(score, lengths, src_page_table, topk, cu_seqlens_q)
+        if not _PAGED_TOPK_SELFCHECK_DONE:
+            _selfcheck_fused(dst_page_table, score, lengths, src_page_table, topk, cu_seqlens_q)
+        return dst_page_table
+
+    # KUNLUN_PERF: the torch path used to build an int64 [rows, width] mask and gather
+    # through it; aten::lt alone cost 512 ms / 20 steps (17% of device time). Compare in
+    # int32 and derive selected_valid on [rows, k] directly (k=2048 vs width~32k).
+    # Element-wise equivalent on the selected set. Disable with ERNIE55_INT32_TOPK_MASK=0.
+    if os.environ.get("ERNIE55_INT32_TOPK_MASK", "1") != "0":
+        positions = torch.arange(width, device=device, dtype=torch.int32)
+        lengths_i32 = lengths.to(torch.int32)
+        valid = positions.unsqueeze(0) < lengths_i32.unsqueeze(1)
+        k = min(topk, width)
+        selected = score.masked_fill(~valid, float("-inf")).topk(k, dim=1).indices
+        selected, _ = selected.sort(dim=1)
+        selected_valid = selected.to(torch.int32) < lengths_i32.unsqueeze(1)
+    else:
+        positions = torch.arange(width, device=device)
+        valid = positions.unsqueeze(0) < lengths.unsqueeze(1)
+        k = min(topk, width)
+        selected = score.masked_fill(~valid, float("-inf")).topk(k, dim=1).indices
+        selected, _ = selected.sort(dim=1)
+        selected_valid = valid.gather(1, selected)
 
     if src_page_table.shape[0] == rows:
         table = src_page_table
