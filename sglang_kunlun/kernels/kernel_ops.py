@@ -7007,8 +7007,27 @@ def _dsv4_cos_sin_cache(freqs_cis: torch.Tensor) -> torch.Tensor:
     )
     cached = _DSV4_FREQS_REAL_CACHE.get(key)
     if cached is None:
-        if freqs_cis.is_complex():
-            with torch.inference_mode(False):
+        # The op reads this as ``cat((real, imag), dim=-1)``: the real parts of
+        # every frequency first, then the imaginary parts. Build exactly that.
+        #
+        # ``torch.cat`` on ``torch.real``/``torch.imag`` views bumps the version
+        # counter of an *inference* tensor (the DSPARK draft runs under
+        # inference_mode) and raises "Cannot set version_counter for inference
+        # tensor", so write into a fresh tensor we own instead -- only its counter
+        # moves. Do NOT use ``view_as_real(...).flatten(-2, -1)``: that is the
+        # *interleaved* layout (r0, i0, r1, i1, ...), not the concatenated halves
+        # (r0, r1, ..., i0, i1, ...). Feeding the interleaved form to the op pairs
+        # every rotation with the wrong cos/sin, which left greedy decoding
+        # fluent for the first few high-confidence tokens and then collapsed into
+        # repeated punctuation.
+        #
+        # ``view_as_real`` is a view op, and while ``inference_mode`` is *active* any
+        # such view is rejected ("Cannot set version_counter for inference tensor")
+        # even when its input is a normal tensor -- copying the input is not enough.
+        # Build the cache with inference mode suspended; that also keeps the cached
+        # tensor a normal one, so reusing it outside inference_mode stays legal.
+        with torch.inference_mode(False), torch.no_grad():
+            if freqs_cis.is_complex():
                 parts = torch.view_as_real(_plain_copy(freqs_cis))
                 half = parts.shape[-2]
                 cached = torch.empty(
@@ -7018,8 +7037,9 @@ def _dsv4_cos_sin_cache(freqs_cis: torch.Tensor) -> torch.Tensor:
                 )
                 cached[..., :half].copy_(parts[..., 0])
                 cached[..., half:].copy_(parts[..., 1])
-        else:
-            cached = _plain_copy(freqs_cis)
+            else:
+                # Already real-valued: the real/imag split is an identity.
+                cached = _plain_copy(freqs_cis)
         _DSV4_FREQS_REAL_CACHE[key] = cached
     return cached
 
