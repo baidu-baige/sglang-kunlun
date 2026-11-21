@@ -422,6 +422,27 @@ def moe_fc(
 
 
 _LANE_IDS: dict = {}
+_NEG_ONES: dict = {}
+
+# moe_ep_post is the EP-specific combine: it skips every lane whose index is
+# exactly -1, issuing neither the row DMA nor the multiply-add. Under EP8 only
+# 0.75 of the top_k=6 lanes are local on average, and moe_post still moves
+# n*sizeof(T) = 10 KB for each of the other 5.25. Measured in service (P 8-card,
+# --ep 2, chunked-prefill 32768, 640 calls over a 16-step window): the kernel's
+# median drops from 1503 us to 794 us and its window total from 511.9 ms to
+# 327.5 ms, and P-only single press goes from 33535 to 33827 tok/s (+0.87%).
+# Set DSV4_MOE_EP_POST=0 to fall back to moe_post with spread indices.
+_MOE_EP_POST = os.environ.get("DSV4_MOE_EP_POST", "1") not in ("0", "", "false", "False")
+
+
+def _neg_ones(like: torch.Tensor) -> torch.Tensor:
+    """Cached all -1 laid out like ``like``, used to normalise invalid lanes."""
+    key = (like.numel(), like.device, like.dtype)
+    buf = _NEG_ONES.get(key)
+    if buf is None:
+        buf = torch.full((like.numel(),), -1, device=like.device, dtype=like.dtype)
+        _NEG_ONES[key] = buf
+    return buf.view_as(like)
 
 
 def _lane_ids(like: torch.Tensor) -> torch.Tensor:
@@ -484,15 +505,37 @@ def moe_post(
     # the expression is still CUDA-graph capturable. Verified bit-identical to
     # clamp_min(0) with a NaN-filled tail.
     n_written = owned.sum().clamp_min(1).to(moe_index.dtype)
-    moe_index = torch.where(owned, moe_index, _lane_ids(moe_index) % n_written)
-    dequant_scale = torch.ones_like(topk_weights, dtype=torch.float32)
-    kunlun_ops.moe_post(
-        x=down.reshape(-1, down.shape[-1]),
-        moe_index=moe_index,
-        normed_scale=normed_scale,
-        dequant_scale=dequant_scale,
-        y=output,
-    )
+    x2d = down.reshape(-1, down.shape[-1])
+    if _MOE_EP_POST:
+        # moe_ep_post treats exactly -1 as the skip marker and every other value
+        # as a valid row index, with no bounds check of its own, so any invalid
+        # lane has to be normalised to -1 here. The upper bound must be
+        # n_written rather than x2d.shape[0]: moe_fc allocates down with
+        # torch.empty and writes only the n_written owned rows, so a positive
+        # index >= n_written reads uninitialised memory and 0 * NaN = NaN.
+        valid = owned & (moe_index < n_written)
+        normed_scale = topk_weights.to(torch.float32) * valid
+        moe_index = torch.where(valid, moe_index, _neg_ones(moe_index))
+        # dequant_scale=None needs kunlun_ops >= 0.1.283. It drops the per-call
+        # ones_like and one GM2SM stream, and widens the index staging chunk
+        # from 256 to 506 entries: 11% (ep2) to 19% (ep8) faster single-op.
+        kunlun_ops.moe_ep_post(
+            x=x2d,
+            moe_index=moe_index,
+            normed_score=normed_scale,
+            dequant_scale=None,
+            y=output,
+        )
+    else:
+        moe_index = torch.where(owned, moe_index, _lane_ids(moe_index) % n_written)
+        dequant_scale = torch.ones_like(topk_weights, dtype=torch.float32)
+        kunlun_ops.moe_post(
+            x=x2d,
+            moe_index=moe_index,
+            normed_scale=normed_scale,
+            dequant_scale=dequant_scale,
+            y=output,
+        )
     if output.dtype is not out_dtype:
         output = output.to(out_dtype)
     return output
