@@ -1161,12 +1161,15 @@ def _get_topk_ragged(
     cu_k_cpu = context_k_lens_cpu.reshape(-1)
     cu_k_xpu = context_k_lens_xpu.reshape(-1)
 
+    # Chunk on the host only. Running ``chunk_cu_seqlens`` over the device
+    # mirror as well recomputed identical values (the two tensors are a
+    # ``.cpu()`` pair) while forcing ~19 ``.item()`` syncs per step -- measured
+    # 124 ms/step of host block on a 64k prefill. What the kernels need from the
+    # device is just ``new_cu_seqlens``, a tens-of-bytes H2D.
     q_interval_cpu = chunk_cu_seqlens(context_q_lens_cpu, chunk_size=max_rows)
     for i in range(len(q_interval_cpu)):
         chunk_q_cpu, _, chunk_range = q_interval_cpu[i]
-        chunk_q_xpu = chunk_q_cpu.to(
-            device=device, dtype=context_q_lens_xpu.dtype, non_blocking=True
-        )
+        chunk_q_xpu = chunk_q_cpu.to(device=device, non_blocking=True)
         start = int(chunk_range[0].item())
         end = int(chunk_range[1].item())
 
