@@ -788,6 +788,28 @@ def _resolve_flash_mla_sparse_fwd():
     """
     import kunlun_ops
 
+    # The resolution below prefers kunlun_ops, so the provider changes silently
+    # the moment a kunlun_ops build starts exporting flash_mla_sparse_fwd:
+    # 0.1.277 has no such attribute and falls through to chen_ops, while
+    # 0.1.283 exports one that returns r=1 on the DSV4.1 prefill sparse path
+    # ("Check 0 == r failed ... xops_flash_mla_sparse_fwd_block failed r=1"),
+    # killing all 8 ranks during pd disaggregation warmup. This switch pins the
+    # provider so it no longer depends on what the installed wheel exports.
+    # Unset or "auto" keeps the original resolution order.
+    _impl = os.environ.get("DSV4_SPARSE_FWD_IMPL", "auto")
+    if _impl in ("chen_ops", "kunlun_ops"):
+        if _impl == "chen_ops":
+            import chen_ops as _mod
+        else:
+            _mod = kunlun_ops
+        _pinned = getattr(_mod, "flash_mla_sparse_fwd", None)
+        if _pinned is None:
+            raise AttributeError(
+                "DSV4_SPARSE_FWD_IMPL=%s but %s has no flash_mla_sparse_fwd"
+                % (_impl, _impl)
+            )
+        return _pinned
+
     sparse_fwd = getattr(kunlun_ops, "flash_mla_sparse_fwd", None)
     if sparse_fwd is None:
         try:
