@@ -39,10 +39,42 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMo
 # ``DSV4_HISPARSE_PREFIX_SINK`` tokens, 0 = disabled (default). See the sink
 # block in ``_get_topk_paged``.
 _PREFIX_SINK = int(os.environ.get("DSV4_HISPARSE_PREFIX_SINK", "0"))
-# See `_paged_topk_transform_vendor`: the vendor decode top-k kernel is 24-60 %
-# faster but drops up to 2 of the 2048 selected positions, so it stays behind a
-# flag until an accuracy run clears it.
-_TOPK_FAST_PATH = os.environ.get("SGLANG_KUNLUN_TOPK_FAST_PATH", "0") not in ("0", "", "false", "False")
+# KUNLUN_PERF(ERNIE55 1121): use_xfa_boost=True was measured on the decode path and makes
+# no difference (171.35 vs 170.36 ms/step, indexer-logits 12.908 vs 12.951), so the call
+# sites below keep it off and the A/B switch is gone.
+# KUNLUN_PERF(ERNIE55 1121): cap the indexer buffers at the longest sequence the
+# deployment actually serves instead of the page-table width (= context_length).
+# The fp32 logits buffer is [q_rows, 1, max_seq_len] fp32 -- 268 MB per DSA layer
+# call at 512K -- and indexer-logits costs 12.9 ms/step in the decode trace.
+#
+# It has to be a **static** cap: _get_topk_paged runs inside the captured decode
+# graph, so the width is frozen at capture time. A batch-dependent width (tried
+# first) picks up the capture-time fill length of 1 and then wedges the device on
+# the first real replay ("CUDA error: wait for noc idle timeout").
+#
+# ERNIE55_INDEXER_MAX_K=<tokens>, 0 = off (full page-table width). Rows longer than
+# the cap raise instead of silently reading a truncated page table.
+#
+# EXPERIMENTAL, default off, do not enable in production. The length check above can
+# only run while python runs, i.e. at capture, where seq_lens are the fill value -- at
+# replay there is no check at all, so the cap is an unverifiable assumption about the
+# workload. Measured: fine at conc 128 (-4.2% step time), but conc 192 and 256 die with
+# "illegal memory access" / "launch timed out" plus KL_XID_KERNEL_EXCEPTION, while the
+# same ladder without the cap completes up to conc 384. The safe equivalent is a smaller
+# --context-length (enforced at admission); narrowing the buffer at 512K context needs
+# the op to bound its work by a device-side seq_lens instead of a host max_seq_len.
+_INDEXER_MAX_K = int(os.environ.get("ERNIE55_INDEXER_MAX_K", "0") or 0)
+# Feed the paged-mqa-logits op the index-K pool in place instead of a contiguous copy.
+# On by default; ERNIE55_INDEXER_DIRECT_K=0 falls back to the copy. See the comment at
+# the direct_key gate in _get_topk_paged.
+_INDEXER_DIRECT_K = os.environ.get("ERNIE55_INDEXER_DIRECT_K", "1") != "0"
+_DIRECT_K_LOGGED = False
+# Apply the int8-q 1/127 to the per-head weights instead of the context-wide k_scale.
+# On by default; ERNIE55_FOLD_Q127_INTO_WEIGHTS=0 restores the old form.
+_FOLD_Q127 = os.environ.get("ERNIE55_FOLD_Q127_INTO_WEIGHTS", "1") != "0"
+if _INDEXER_MAX_K > 0:
+    print("[ERNIE55] indexer max_k cap=%d" % _INDEXER_MAX_K, flush=True)
+
 _PREFIX_SINK_BOOST = 1.0e4
 
 try:
@@ -704,90 +736,20 @@ def _get_topk_paged(
             f"provenance={getattr(forward_batch, '_kunlun_draft_meta_provenance', None)}"
         )
         
-    # --- draft fold: one kernel batch entry per *request*, not per draft token
-    #
-    # ``real_page_table`` carries one row per draft token and those rows are
-    # identical within a request: upstream builds them with
-    # ``repeat_interleave(page_indices, speculative_num_draft_tokens)``
-    # (``sglang/srt/layers/attention/dsa_backend.py:1938`` for target-verify,
-    # ``:2021`` for draft-extend-v2). Handing the op ``bs * D`` single-query
-    # entries therefore makes it walk the same request's index-K ``D`` times.
-    # ``dsa_paged_mqa_logits`` reads ``max_seq_q`` from ``q.size(1)`` and
-    # supports 1-2 (``kunlun_ops/_deepgemm.py:694-726``), so fold a request's
-    # D query positions into one entry -- which is what 0.5.8 did
-    # (``sgl_kernel/patch/layers/attention/nsa/nsa_indexer.py:193-225``).
-    #
-    # Trace evidence (step-normalised on ``moe_pre_process``/156, 8 ranks,
-    # base=``traces/pd_deepep_D`` 0.5.8, new=``traces/dstack`` 0.5.23):
-    #   fa_xpu3::dsa_mqa_logits<signed char, float, float16, float, int, ...>
-    #     0.5.8   23.0/step  median  88.7us  2.05 ms/step  <.., 1, 1, 1, 0>
-    #     0.5.23  22.0/step  median 176.6us  5.14 ms/step  <.., 1, 0, 0, 0>
-    #   xinfer3::gather_paged_scale_kernel<int>    7.7us -> 15.5us  (+0.17)
-    # Both kernels are linear in the entry count and both are exactly 2x
-    # (= D = speculative_num_draft_tokens on that run). The third kernel of
-    # the group, ``topk_transform_decode_kernelv2<float, 2048>``, is bounded
-    # by ``lengths`` and not by the entry count, and does not move (-0.32).
-    #
-    # The two flipped template bools are a symptom, not an extra cost. Only 12
-    # of the 16 combinations are instantiated in
-    # ``torch_xmlir/libxpu_flash_attention.so`` and the four missing ones are
-    # all ``<.., false, true, *, *>``, so bools 1-2 encode a 3-state rather
-    # than two free flags. Bool 3 is the merge-Q optimisation
-    # (``XPU_MQA_LOGITS_USE_MERGE_Q_OPT``, default ``true`` in XFA's env
-    # table), which has nothing to merge at ``max_seq_q == 1``; bool 2 is the
-    # strided-K path that the ``.contiguous()`` above used to defeat. Prefill,
-    # which enters through the ragged host function, runs
-    # ``<.., false, false, true, false>`` on both versions.
-    bs = int(getattr(forward_batch, "batch_size", 0) or 0)
-    num_draft = (block_tables.shape[0] // bs) if bs else 1
-    # Eager metadata stores one extend width per request (``[K] * bs``),
-    # while graph-captured metadata stores one unit row per query
-    # (``[1] * (bs * K)``). They describe the same fixed-width layout.
-    # Ragged accepted-only batches remain ``[accepted_i] * bs`` and must
-    # stay unfolded because there is no one request-major K to reshape to.
-    request_major_fixed = (
-        len(extend_lens) == bs
-        and all(int(e) == num_draft for e in extend_lens)
-    )
-    graph_major_fixed = (
-        len(extend_lens) == bs * num_draft
-        and all(int(e) == 1 for e in extend_lens)
-    )
-    batched_draft = (
-        num_draft > 1
-        and bs * num_draft == q_offset
-        and block_tables.shape[0] == bs * num_draft
-        and (request_major_fixed or graph_major_fixed)
-        and (
-            forward_batch.forward_mode.is_target_verify()
-            or forward_batch.forward_mode.is_draft_extend_v2()
-        )
-    )
-    if batched_draft:
-        # ``cache_seqlens_int32`` is the per-request length (``seq_lens +
-        # speculative_num_draft_tokens``) and is refreshed on every replay by
-        # both the fused and the torch metadata builders
-        # (``dsa_backend.py:1904`` / ``:1933``); its host mirror is refreshed
-        # in place by ``KunlunDSAMetadata.refresh_host_mirrors``, so the
-        # captured graph keeps reading the same storage.
-        req_lens = metadata.get_seqlens_int32()
-        req_lens_cpu = metadata.get_seqlens_int32_cpu()
-        if (
-            req_lens is not None
-            and req_lens_cpu is not None
-            and req_lens.shape[0] >= bs
-            and req_lens_cpu.shape[0] >= bs
-        ):
-            seqlens_32 = req_lens[:bs]
-            seqlens_32_cpu = req_lens_cpu[:bs]
-            block_tables = block_tables[::num_draft].contiguous()
-            q_in = q_fp8[:q_offset].reshape(
-                bs, num_draft, q_fp8.shape[2], q_fp8.shape[3]
-            )
-        else:
-            batched_draft = False
-    if not batched_draft:
-        q_in = q_fp8[:q_offset]
+    # KUNLUN_PERF(ERNIE55 1121): clamp the page table (and therefore max_seq_len) to the
+    # static ERNIE55_INDEXER_MAX_K cap. Same value at capture and at replay, so the
+    # captured graph stays consistent; see the comment on _INDEXER_MAX_K above.
+    if _INDEXER_MAX_K > 0 and block_tables.shape[1] > 1:
+        _cap_pages = max(1, (_INDEXER_MAX_K + page_size - 1) // page_size)
+        if _cap_pages < block_tables.shape[1]:
+            _max_len = int(seqlens_32_cpu.max()) if seqlens_32_cpu.numel() else 0
+            if _max_len > _cap_pages * page_size:
+                raise RuntimeError(
+                    "ERNIE55_INDEXER_MAX_K=%d is smaller than a live sequence (%d tokens). "
+                    "Raise the cap or unset it." % (_INDEXER_MAX_K, _max_len)
+                )
+            block_tables = block_tables[:, :_cap_pages].contiguous()
+            max_seq_len = _cap_pages * page_size
 
     head_dim = get_token_to_kv_pool().index_head_dim
     # Keep this a *conversion*, not a reinterpretation. ``.view(torch.int8)``
@@ -834,51 +796,51 @@ def _get_topk_paged(
             context_lens=seqlens_32,
         )
 
-    # The int8 K-side 1/127 correction. 0.5.8 folded it into the gather kernel
-    # (``nsa_indexer.py:232-241`` passes
-    # ``q_is_int8=(q_fp8.dtype == torch.int8)``); this port reverted that
-    # (luno-4142 / 1830d8ea) and applied it here instead -- on ``k_scale``,
-    # which is ``[q_rows, max_seq_len]`` fp32 and by far the biggest tensor in
-    # this function. Measured on the 2026-11-12 decode traces: 22 launches per
-    # step in the 25-30 us band (``tensor_calc_scalar<3, float, float, true,
-    # float>``, 0.61 ms/step), against zero in that band on 0.5.8.
+    # NOTE: reverted luno-4142 (1830d8ea) -- scale here instead of relying on the
+    # kernel's q_is_int8 argument.
     #
-    # The logits are linear in both operands --
-    # ``logits[b,s,t] = sum_h weights[b,s,h] * (q[b,s,h] . k[t]) * k_scale[b,t]``
-    # (``kunlun_ops/_deepgemm.py:694-726``) -- so moving the same constant onto
-    # ``weights``, which is ``[q_rows, 1, n_heads]`` (four orders of magnitude
-    # smaller), is the identical number. The caller applies the q-side 1/127 to
-    # ``weights`` exactly this way already (``kunlun_dsa_indexer.py:1543-1545``).
-    # Out of place on purpose: ``weights`` belongs to the caller.
+    # KUNLUN_PERF(ERNIE55 1122): the 1/127 used to divide ``k_scale``, which is
+    # ``[rows, max_seq_len]`` fp32 -- 168 MB per DSA layer at 512K context, measured as
+    # tensor_calc_scalar<3, float, ...> 1.873 ms/step (12 calls, 156 us each). The op
+    # multiplies by ``weights`` and ``k_scale`` both, and ``weights`` is only
+    # ``[rows, n_heads]`` (20 KB) and already carries q_scale * softmax_scale, so fold it
+    # there instead. Verified on device: max relative difference 2.8e-07 (2-3 fp32 ulp),
+    # i.e. rounding order only. ERNIE55_FOLD_Q127_INTO_WEIGHTS=0 restores the old form.
     if q_fp8.dtype is torch.int8:
-        weights = weights * (1.0 / 127)
-
-    # No ``.contiguous()`` on either operand, which is what 0.5.8 passed
-    # (``nsa_indexer.py:243`` ``fused_kv_cache = [k_fp8, k_scale]``):
+        if _FOLD_Q127:
+            weights = weights / 127
+        else:
+            k_scale /= 127
+        
+    # The deployed native API accepts a strided page axis; avoid copying the
+    # whole index-K pool on every decode. Keep the packed fallback outside the
+    # independently validated INT8-query / packed-inner-dim contract.
     #
-    # * ``k_fp8`` is the K half of the index page, i.e. a dim-0-strided view
-    #   (``[pages, 8448]`` sliced to ``[:, :8192]`` and viewed as
-    #   ``[pages, 64, 1, 128]``, strides ``(8448, 128, 128, 1)``).
-    #   ``I8_paged_mqa_logits`` documents that layout as supported ("支持 dim-0
-    #   带 stride 的非连续 tensor（如 fused KV cache 的 k 视图）") and asserts
-    #   only the inner dims (``kunlun_ops/_deepgemm.py:727-741``): the C++
-    #   wrapper passes ``stride(0)`` through as ``k_block_stride``. The
-    #   ``.contiguous()`` therefore duplicated the whole index-K pool on every
-    #   indexer invocation: ``strided_slice_copy2d`` 22/step at 64.1 us =
-    #   1.41 ms/step, against 0.07/step on 0.5.8.
-    # * ``k_scale`` is re-``.contiguous()``-ed by the vendor wrapper itself
-    #   (``_deepgemm.py:751``), so doing it here can only ever add a copy.
-    fused_kv_cache = [k_fp8, k_scale]
-    # ``weights`` is rescaled just above, so shape it here and not in the
-    # fold block. ``[q_offset, 1, n_heads] -> [bs, D, n_heads]`` is a view:
-    # row ``b * D + j`` of the per-token layout is entry ``(b, j)`` here,
-    # the same order ``logits.reshape(-1, max_seq_len)`` hands to the
-    # top-k, and the same order as ``dsa_seqlens_expanded`` and
-    # ``page_table_1``.
-    weights_in = weights[:q_offset]
-    if batched_draft:
-        weights_in = weights_in.reshape(bs, num_draft, -1)
-
+    # KUNLUN_PERF(ERNIE55 1121): this used to also require ForwardMode.DECODE, but the
+    # DSPARK verify step runs as TARGET_VERIFY (ForwardMode.is_decode() is strictly
+    # == DECODE), so the main decode path always took the copy: k_fp8.contiguous() on
+    # [42232, 64, 1, 128] int8 = 346 MB, once per DSA layer per step. In the decode trace
+    # that is 4.83 ms/step and the top entry of the memory-movement bucket
+    # (strided_slice_copy2d, 206 calls/step, 99% in-graph). The op's contract is the
+    # strided page axis and the int8 dtypes, and k_fp8 is built the same way in every
+    # mode, so the mode had no bearing on it. ERNIE55_INDEXER_DIRECT_K=0 restores the copy.
+    direct_key = (
+        _INDEXER_DIRECT_K
+        and q_fp8.dtype == torch.int8
+        and k_fp8.dtype == torch.int8
+        and k_fp8.stride(3) == 1
+        and k_fp8.stride(2) == head_dim
+        and k_fp8.stride(1) == num_heads_kv * head_dim
+    )
+    global _DIRECT_K_LOGGED
+    if not _DIRECT_K_LOGGED:
+        _DIRECT_K_LOGGED = True
+        print(
+            "[ERNIE55] indexer direct_k=%s mode=%s strides=%s"
+            % (direct_key, forward_batch.forward_mode, tuple(k_fp8.stride())),
+            flush=True,
+        )
+    fused_kv_cache = [k_fp8 if direct_key else k_fp8.contiguous(), k_scale.contiguous()]
     logits = torch.empty(
         (q_in.shape[0], q_in.shape[1], max_seq_len),
         dtype=torch.float32,

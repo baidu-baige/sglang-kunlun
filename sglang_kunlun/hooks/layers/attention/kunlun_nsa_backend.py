@@ -102,6 +102,7 @@ logger = logging.getLogger(__name__)
 _PAGED_TOPK_PATH_SEEN: set = set()
 _PAGED_TOPK_FUSED_DISABLED = False
 _PAGED_TOPK_SELFCHECK_DONE = False
+_MIRROR_COALESCE_LOGGED = False
 
 
 def _mark_fused_disabled(reason):
@@ -110,6 +111,18 @@ def _mark_fused_disabled(reason):
     if not _PAGED_TOPK_FUSED_DISABLED:
         _PAGED_TOPK_FUSED_DISABLED = True
         logger.warning("ERNIE55 paged topk: fused path disabled (%s), falling back to torch", reason)
+
+
+def _capturing() -> bool:
+    """True while the decode cuda graph is being captured."""
+    try:
+        from sglang.srt.model_executor.runner_utils.capture_mode import (
+            get_is_capture_mode,
+        )
+
+        return bool(get_is_capture_mode())
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _selfcheck_fused(dst, score, lengths, src_page_table, topk, cu_seqlens_q):
@@ -205,7 +218,10 @@ def _paged_topk_transform(
         except Exception as exc:  # shape not accepted: fall back to torch for good
             _mark_fused_disabled("topk_transform raised: " + repr(exc)[:160])
             return _paged_topk_transform(score, lengths, src_page_table, topk, cu_seqlens_q)
-        if not _PAGED_TOPK_SELFCHECK_DONE:
+        # Never under capture: the reference path's kernels would be recorded into the
+        # graph and replayed every step. The int64 probe caught exactly that -- a
+        # [rows, context] masked_fill + topk + sort baked into one decode bucket.
+        if not _PAGED_TOPK_SELFCHECK_DONE and not _capturing():
             _selfcheck_fused(dst_page_table, score, lengths, src_page_table, topk, cu_seqlens_q)
         return dst_page_table
 
@@ -275,16 +291,82 @@ class KunlunDSAMetadata(DSAMetadata):
     )
 
     def __post_init__(self):
-        """Materialize the host mirrors used by the Kunlun kernels."""
+        """Materialize the host mirrors used by the Kunlun kernels.
+
+        Build them through the coalesced path as well, so a mirror's storage is
+        decided once here and never moves: the graph records these host pointers,
+        and swapping them on the first refresh would leave it reading a freed
+        buffer.
+        """
+        for host_name, _dev_name in self._MIRRORED:
+            object.__setattr__(self, host_name, None)
+        if self._refresh_coalesced():
+            return
         for host_name, dev_name in self._MIRRORED:
             dev = getattr(self, dev_name, None)
             object.__setattr__(self, host_name, None if dev is None else dev.cpu())
 
-    def refresh_host_mirrors(self, *, fixed_query_lod: bool = False) -> None:
-        """Update the host mirrors in place, keeping their storage stable.
+    def _refresh_coalesced(self) -> bool:
+        """One D2H for every mirror instead of one per tensor.
 
-        The graph was recorded against these host buffers, so copy into the
-        existing storage and reallocate only when shape/dtype changes.
+        Seven small transfers cost seven times the fixed latency: measured 221 us
+        each, 1.55 ms/step out of graph, for a few hundred bytes of payload. Stage
+        the device tensors into one buffer, copy once, and expose each mirror as a
+        view of the same host buffer so the pointers the graph recorded stay put.
+        Returns False (caller falls back to per-tensor copies) when the mirrors do
+        not share a dtype or the layout changed.
+        """
+        if os.environ.get("ERNIE55_COALESCE_MIRRORS", "1") == "0":
+            return False
+        plan, total, dtype = [], 0, None
+        for host_name, dev_name in self._MIRRORED:
+            dev = getattr(self, dev_name, None)
+            if dev is None:
+                continue
+            if dtype is None:
+                dtype = dev.dtype
+            elif dev.dtype != dtype:
+                return False
+            if not dev.is_contiguous():
+                return False
+            plan.append((host_name, dev, total, dev.numel(), tuple(dev.shape)))
+            total += dev.numel()
+        if not plan:
+            return True
+        key = (dtype, total, tuple((p[0], p[2], p[4]) for p in plan))
+        if getattr(self, "_mirror_key", None) != key:
+            dev0 = plan[0][1]
+            object.__setattr__(
+                self, "_mirror_stage", torch.empty(total, dtype=dtype, device=dev0.device)
+            )
+            try:
+                host_flat = torch.empty(total, dtype=dtype, pin_memory=True)
+            except Exception:  # noqa: BLE001  # pinned host memory is optional
+                host_flat = torch.empty(total, dtype=dtype)
+            object.__setattr__(self, "_mirror_host", host_flat)
+            object.__setattr__(self, "_mirror_key", key)
+            for host_name, _dev, off, numel, shape in plan:
+                object.__setattr__(
+                    self, host_name, self._mirror_host[off : off + numel].view(shape)
+                )
+        stage = self._mirror_stage
+        for _host_name, dev, off, numel, _shape in plan:
+            stage[off : off + numel].copy_(dev.reshape(-1))
+        self._mirror_host.copy_(stage)
+        global _MIRROR_COALESCE_LOGGED
+        if not _MIRROR_COALESCE_LOGGED:
+            _MIRROR_COALESCE_LOGGED = True
+            # setproctitle wipes /proc/<pid>/environ for the schedulers, so the only
+            # reliable readback of this path is a line in the server log.
+            print(
+                "[ERNIE55] dsa host mirrors coalesced: %d tensors -> 1 D2H (%d elems %s)"
+                % (len(plan), total, dtype),
+                flush=True,
+            )
+        return True
+
+    def refresh_host_mirrors(self) -> None:
+        """Update the host mirrors *in place*, keeping their storage stable.
 
         One ``host.copy_(dev)`` per mirror, not a staged transfer. The staged
         form this replaces (seven device-to-device packs into one buffer per
@@ -307,105 +389,9 @@ class KunlunDSAMetadata(DSAMetadata):
         explicit synchronise -- each ``copy_`` is ordered and waits for its own
         transfer, which is the same guarantee the single synchronise gave.
         """
-        pairs = self._mirror_pairs(fixed_query_lod=fixed_query_lod)
-        if pairs is None:
-            # Shapes/dtypes changed (or a mirror had to be reallocated); the
-            # mirrors are already up to date in that case.
+        if self._refresh_coalesced():
             return
-        for host, dev in pairs:
-            host.copy_(dev)
-
-    def refresh_host_lengths_from_cpu(
-        self, seq_lens_cpu, forward_mode, num_draft_tokens, index_topk
-    ) -> bool:
-        """Derive this replay's host lengths from its current padded CPU input.
-
-        Only fixed graph layouts with index_kpool <= 1 may use this method.
-        Device metadata still gets updated by the normal producer. No device
-        tensor is read here, and every host destination keeps its storage.
-        """
-        if seq_lens_cpu is None or seq_lens_cpu.device.type != "cpu":
-            return False
-        seq = seq_lens_cpu.to(dtype=torch.int32)
-        if forward_mode.is_decode_or_idle():
-            cache = expanded = seq
-        elif forward_mode.is_target_verify() or forward_mode.is_draft_extend_v2():
-            if num_draft_tokens <= 0:
-                return False
-            offsets = torch.arange(1, num_draft_tokens + 1, dtype=torch.int32)
-            if forward_mode.is_target_verify():
-                cache = seq + num_draft_tokens
-                expanded = (seq[:, None] + offsets).reshape(-1)
-            else:
-                cache = seq
-                expanded = (
-                    seq[:, None] - num_draft_tokens + offsets
-                ).clamp(min=0).reshape(-1)
-        else:
-            return False
-        capped = expanded.clamp(max=index_topk)
-        # The two prefix sums are as long as their own input: in decode both
-        # are `bs`, but in target-verify / draft-extend `expanded` has
-        # `bs * num_draft_tokens` rows, so one shape cannot serve both. (The
-        # first cut of this used `cache`'s length for both; the shipped-helper
-        # gate in `test/check_shipped_helpers.py` caught it.)
-        cu_shape = (cache.shape[0] + 1,)
-        dsa_cu_shape = (capped.shape[0] + 1,)
-        # The two prefix sums are written straight into their destinations:
-        # each is one longer than its input by a leading zero, which the
-        # `torch.cat` form this replaces built with a fresh allocation plus a
-        # copy. Measured at the two decode shapes
-        # (`test/test_decode_host_segments.py`): a four-call step 250-265 us
-        # before, and this form removes two of the eight launches each call
-        # issues. The lean form is byte-exact at both shapes.
-        updates = (
-            ("cache_seqlens_int32_cpu", cache, cache.shape),
-            ("dsa_seqlens_expanded_cpu", expanded, expanded.shape),
-            ("cu_seqlens_k_cpu", cache, cu_shape),
-            ("dsa_cu_seqlens_k_cpu", capped, dsa_cu_shape),
-        )
-        # Validate every destination before touching any of them: a different
-        # layout must fall back to the device producer's mirrors as a whole.
-        if any(
-            (host := getattr(self, name, None)) is None
-            or host.device.type != "cpu"
-            or tuple(host.shape) != tuple(shape)
-            for name, _, shape in updates
-        ):
-            return False
-        for name, values, _ in updates[:2]:
-            getattr(self, name).copy_(values)
-        for name, src, _ in updates[2:]:
-            dst = getattr(self, name)
-            dst[0].zero_()
-            torch.cumsum(src, dim=0, dtype=torch.int32, out=dst[1:])
-        return True
-
-    def _mirror_pairs(self, *, fixed_query_lod: bool = False):
-        """Return the cached ``(host, dev)`` list, rebuilding when shapes change.
-
-        Returns ``None`` when a rebuild happened: the rebuild path already
-        refreshed every mirror, so the caller is done. The signature includes
-        each device tensor's ``data_ptr`` so a producer that swaps a buffer
-        (rather than writing into it) invalidates the list.
-        """
-        mirrored = tuple(
-            (host_name, dev_name)
-            for host_name, dev_name in self._MIRRORED
-            if not fixed_query_lod
-            or dev_name not in ("cu_seqlens_q", "dsa_cu_seqlens_q", "cum_q_lod")
-        )
-        signature = tuple(
-            None if (dev := getattr(self, dev_name, None)) is None
-            else (dev_name, tuple(dev.shape), dev.dtype, dev.data_ptr())
-            for _, dev_name in mirrored
-        )
-        cached = getattr(self, "_mirror_staging", None)
-        if cached is not None and cached[0] == signature:
-            return cached[1]
-
-        pairs = []
-        for host_name, dev_name in mirrored:
+        for host_name, dev_name in self._MIRRORED:
             dev = getattr(self, dev_name, None)
             if dev is None:
                 object.__setattr__(self, host_name, None)
