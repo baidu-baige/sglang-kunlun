@@ -488,8 +488,6 @@ def moe_post(
     output = torch.empty(output_shape, dtype=down.dtype, device=down.device)
     moe_index = sorted_tokens_idx.view_as(topk_weights)
     owned = moe_index >= 0
-    # Unconditional elementwise ops, no host sync, safe for CUDA graph capture.
-    normed_scale = topk_weights.to(torch.float32) * owned
     # Masked lanes are multiplied by 0, so which row they read cannot change the
     # result -- but it does change the cost. clamp_min(0) sent all of them to row
     # 0: on P800 that turns 86016 of the 98304 gathers (EP8) into requests for one
@@ -527,6 +525,8 @@ def moe_post(
             y=output,
         )
     else:
+        # Elementwise only, no host sync, safe for CUDA graph capture.
+        normed_scale = topk_weights.to(torch.float32) * owned
         moe_index = torch.where(owned, moe_index, _lane_ids(moe_index) % n_written)
         dequant_scale = torch.ones_like(topk_weights, dtype=torch.float32)
         kunlun_ops.moe_post(
