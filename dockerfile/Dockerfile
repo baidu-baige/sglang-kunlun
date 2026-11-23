@@ -46,9 +46,11 @@ ARG XSPEEDGATE_OPS_ADDR=https://aihc-private-hcd.bj.bcebos.com/xspeedgate_releas
 ARG COCOPOD_ADDR=https://aihc-private-hcd.bj.bcebos.com/zhz/cocopod-1.7.0%2Bf98939a.torch29.dev-cp312-cp312-linux_x86_64.whl
 ARG DEEPEP_ADDR=https://klx-sdk-release-public.su.bcebos.com/xccl/release/3.2.8.0/deep_ep-cp312-cp312-linux_x86_64_cuda12.tar.gz
 ARG XMOONCAKE_ADDR=https://aihc-private-hcd.bj.bcebos.com/tangshiwen/kvcache/mooncake_transfer_engine-0.3.12.post1-cp312-cp312-manylinux_2_31_x86_64.whl
+ARG PROTEUS_ADDR=https://klx-sdk-release-public.su.bcebos.com/guoxiaokang/mega_moe/1113situ/proteus-0.1.0-cp312-cp312-linux_x86_64.whl
+
 # hydrax (Hydra): MegaMoE 的融合 MoE 算子。xpytorch 的 .run 里自带一个旧版，
 # 这里要用 daily 包覆盖它，见下面单独那一步。
-ARG HYDRAX_ADDR=https://klx-sdk-release-public.su.bcebos.com/Hydra/daily/20261105/hydrax_py312_torch290.tar.gz
+ARG HYDRAX_ADDR=https://klx-sdk-release-public.su.bcebos.com/guoxiaokang/mega_moe/1113situ/hydrax-0.1.0-cp312-cp312-linux_x86_64.whl
 ARG XTRITON_ADDR=https://su.bcebos.com/v1/klx-sdk-release-public/DS_PD/xtriton/20250624/output.tar.gz
 ARG XFLASH_MLA_ADDR=https://su.bcebos.com/v1/klx-sdk-release-public/DS_PD/flash_mla/20250529/output.tar.gz
 
@@ -277,7 +279,7 @@ RUN set -eux; \
     # URL-install loop. Putting it in the tar loop below makes `tar -xzf`
     # fail with "gzip: stdin has more than one entry".
     for spec in "kunlun_ops=${KUNLUN_OPS_ADDR}" "xspeedgate_ops=${XSPEEDGATE_OPS_ADDR}" \
-                "chen_ops=${CHEN_OPS_ADDR}" "cocopod=${COCOPOD_ADDR}" \
+                "chen_ops=${CHEN_OPS_ADDR}" "cocopod=${COCOPOD_ADDR}" "proteus=${PROTEUS_ADDR}"\
                 "xdll_ops=${XDLL_ADDR}" "xmooncake=${XMOONCAKE_ADDR}"; do \
         name="${spec%%=*}"; url="${spec#*=}"; \
         # Install straight from the URL: pip derives the real wheel filename.
