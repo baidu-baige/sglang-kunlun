@@ -20,6 +20,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+from contextvars import ContextVar
 from typing import Optional, Tuple
 
 import torch
@@ -28,12 +29,35 @@ from sglang.srt.plugins.hook_registry import HookType, plugin_hook
 
 logger = logging.getLogger(__name__)
 
+_ERNIE_EAGER_PREFILL = ContextVar("ernie_eager_prefill", default=False)
+
+
+@plugin_hook(
+    "sglang.srt.model_executor.runner.eager_runner.EagerRunner._execute_extend",
+    type=HookType.AROUND,
+)
+def _ernie_eager_prefill(original_fn, self, forward_batch, *args, **kwargs):
+    from sglang.srt.model_executor.forward_mode import ForwardMode
+    from sglang.srt.models.ernie55 import Ernie5_5_MoeForCausalLM
+
+    if (
+        forward_batch.forward_mode != ForwardMode.EXTEND
+        or forward_batch._original_forward_mode not in (None, ForwardMode.EXTEND)
+        or not isinstance(self.model_runner.model, Ernie5_5_MoeForCausalLM)
+    ):
+        return original_fn(self, forward_batch, *args, **kwargs)
+
+    token = _ERNIE_EAGER_PREFILL.set(True)
+    try:
+        return original_fn(self, forward_batch, *args, **kwargs)
+    finally:
+        _ERNIE_EAGER_PREFILL.reset(token)
+
 
 # Set to False on the first failure of the corresponding op.
 _OK = {"prenorm": True, "sinkhorn": True, "combine": True, "norm": True}
 
 # Set KUNLUN_MHC_FUSE_FLEET_SINKHORN=0 to fall back to the torch loop.
-# todo：when new op is available, KUNLUN_MHC_FUSE_FLEET_SINKHORN will be removed
 _FUSE_FLEET_SINKHORN = os.environ.get("KUNLUN_MHC_FUSE_FLEET_SINKHORN", "1") == "1"
 _LOGGED: dict = {}
 
@@ -351,6 +375,7 @@ def _mhc_pre_fused(
     norm_weight: Optional[torch.Tensor] = None,
     norm_eps: Optional[float] = None,
     mhc_align_fleet: bool = False,
+    eps_outside_sqrt: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Same contract as `_mhc_pre_torch` plus the optional tail RMSNorm.
 
@@ -368,23 +393,39 @@ def _mhc_pre_fused(
         )
 
     k = hc * h
-    if dtype is not torch.float32:
-        x_flat = _xflat_f32(residual, s, k)
-    else:
-        x_flat = residual.reshape(s, k).float()
+    if (
+        _ERNIE_EAGER_PREFILL.get()
+        and eps_outside_sqrt
+        and s <= 32768
+        and (hc, h) == (4, 4096)
+        and dtype == torch.float16
+        and residual.is_contiguous()
+        and fn.shape == (24, k)
+        and fn.dtype == torch.float32
+        and fn.is_contiguous()
+        and fn.device == residual.device
+    ):
+        import xdll_ops  # Registers the native operator on torch.ops.
 
-    mixes = None if mhc_align_fleet else _prenorm_gemm(
-        x_flat, _fp32_cached(fn), rms_eps
-    )
-    if mixes is None:
-        mapping_rms = (
-            1.0 / (torch.sqrt(x_flat.square().mean(-1, keepdim=True)) + rms_eps)
-            if mhc_align_fleet
-            else _row_rms_recip(x_flat, rms_eps)
+        mixes = torch.ops.xdll_ops.hc_mix_stats_fast(residual.view(s, k), fn, rms_eps, True)
+    else:
+        x_flat = (
+            _xflat_f32(residual, s, k)
+            if dtype is not torch.float32
+            else residual.reshape(s, k)
         )
-        mixes = torch.nn.functional.linear(
-            x_flat, _fp32_cached(fn)
-        ) * mapping_rms
+        mixes = None if eps_outside_sqrt else _prenorm_gemm(
+            x_flat, _fp32_cached(fn), rms_eps
+        )
+        if mixes is None:
+            mapping_rms = (
+                1.0 / (torch.sqrt(x_flat.square().mean(-1, keepdim=True)) + rms_eps)
+                if eps_outside_sqrt
+                else _row_rms_recip(x_flat, rms_eps)
+            )
+            mixes = torch.nn.functional.linear(
+                x_flat, _fp32_cached(fn)
+            ) * mapping_rms
 
     pre, post, comb = _split_sinkhorn_flat(
         mixes,
@@ -497,6 +538,7 @@ def get_mhc_ops_kunlun():
             norm_weight=norm_weight,
             norm_eps=norm_eps,
             mhc_align_fleet=mhc_align_fleet,
+            eps_outside_sqrt=mhc_align_fleet,
         )
 
     return MhcOps(
@@ -534,9 +576,7 @@ def mhc_pre_kunlun(
     """Fused replacement for the TileLang public ``mhc_pre``.
 
     ``n_splits``/``n_splits_pre`` only tile the TileLang kernel and have no
-    meaning here. ``eps_outside_sqrt`` is ignored for the same reason the
-    upstream torch reference ignores it: the reference spelling keeps eps inside
-    the sqrt, and the fused chain is exact against that spelling.
+    meaning here. The XDLL prenorm requires the ERNIE outside-sqrt convention.
     """
     return _mhc_pre_fused(
         residual=residual,
@@ -551,6 +591,7 @@ def mhc_pre_kunlun(
         norm_weight=norm_weight,
         norm_eps=norm_eps,
         mhc_align_fleet=mhc_align_fleet,
+        eps_outside_sqrt=eps_outside_sqrt,
     )
 
 
