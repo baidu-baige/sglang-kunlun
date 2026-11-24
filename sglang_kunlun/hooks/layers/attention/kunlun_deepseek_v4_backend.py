@@ -1876,7 +1876,7 @@ class KunlunDeepseekV4AttnBackend(DeepseekV4AttnBackend):
             cand_mask = cm[:, :window].contiguous()
         else:
             # Ignored when `is_consume` is False, but the op still type-checks it.
-            cand_mask = torch.zeros((rows, window), dtype=torch.bool, device=q.device)
+            cand_mask = torch.empty((rows, window), dtype=torch.bool, device=q.device)
 
         page_out, published = getattr(torch.ops.xspeedgate_ops, op_name)(
             q,
@@ -3406,13 +3406,13 @@ class KunlunDeepseekV4AttnBackend(DeepseekV4AttnBackend):
             ).contiguous()
             effective_ratio = compress_ratio
 
-        out = torch.zeros_like(q_3d)
-        max_logits = torch.zeros(
+        out = torch.empty_like(q_3d)
+        max_logits = torch.empty(
             (q_3d.shape[0], q_3d.shape[1]),
             dtype=torch.float32,
             device=q_3d.device,
         )
-        lse = torch.zeros_like(max_logits)
+        lse = torch.empty_like(max_logits)
         q_op = _as_packed(q_3d, "compressed_attention.q")
         win_cache_op = _as_packed(win_cache, "compressed_attention.win_cache")
         win_indices_op = _as_packed(win_indices, "compressed_attention.win_indices")

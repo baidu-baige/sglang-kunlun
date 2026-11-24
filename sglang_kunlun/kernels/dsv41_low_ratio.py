@@ -24,7 +24,7 @@ Registered symbols:
 from __future__ import annotations
 
 import ctypes
-from typing import Optional, Tuple
+from typing import Any, Optional, Tuple
 
 import numpy as np
 import torch
@@ -116,16 +116,63 @@ def fake_quant_compressed_kv_kunlun(x: torch.Tensor) -> torch.Tensor:
     return _fake_quant_compressed_kv_torch(x)
 
 
-@register_jit_op(
-    "sglang.kernels.ops.attention.dsv4.fp4_rope_fake_quant",
-    "rope_tail_fake_quant_fp4",
-)
-def rope_tail_fake_quant_fp4_kunlun(
+def _rope_fq4_fused(
     x: torch.Tensor,
     freqs: torch.Tensor,
     rope_dim: int,
-    inverse: bool = False,
-    block_size: int = 32,
+    compressed_kv: bool,
+) -> Optional[torch.Tensor]:
+    """Tail RoPE + FP4 round-trip on the XSpeedGate operator, or None if it
+    cannot take these inputs and the caller should use the torch form.
+
+    ``freqs`` must already be per-token: the operator ABI predates the
+    ``positions`` contract and does no gathering of its own.
+
+    The operator is instantiated for bf16 only (``<D, COMPRESSED_KV>``, four
+    specializations), but everything inside it runs in fp32 -- bf16 is just its
+    LM storage format. An fp16 server therefore borrows it through a cast, at
+    the cost of the three mantissa bits bf16 drops before the FP4 rounding. Both
+    ``.to`` calls are no-ops on a bf16 input.
+
+    ``inverse`` is False and the UE8M0 block is 32 because ``_rope_fq4`` has no
+    parameter for either; the operator still takes both, its ABI being the inner
+    Triton kernel's.
+    """
+    if not (
+        x.is_cuda
+        and x.dtype in (torch.bfloat16, torch.float16)
+        and x.shape[-1] in (128, 512)
+        and rope_dim == 64
+        and hasattr(torch.ops.xspeedgate_ops, "rope_tail_fake_quant_fp4_kernel")
+    ):
+        return None
+
+    from sglang.kernels.ops.attention.dsv4.torch_quant import FP4_AMAX_FLOOR
+
+    packed = x.to(torch.bfloat16).contiguous()
+    out = torch.empty_like(packed)
+    if packed.numel() == 0:
+        return out.to(x.dtype)
+    x_rows = packed.reshape(-1, packed.shape[-1])
+    out_rows = out.reshape_as(x_rows)
+    f = torch.view_as_real(freqs).contiguous()
+    torch.ops.xspeedgate_ops.rope_tail_fake_quant_fp4_kernel(
+        x_rows, f, out_rows, x_rows.stride(0), out_rows.stride(0),
+        f.stride(0), x_rows.shape[0] // packed.shape[0],
+        packed.shape[-1], rope_dim, 16 if compressed_kv else 32,
+        FP4_AMAX_FLOOR, False, compressed_kv, x_rows.shape[0],
+    )
+    return out.to(x.dtype)
+
+
+@register_jit_op(
+    "sglang.srt.layers.attention.dsv4.dsv41_sparse",
+    "_rope_fq4",
+)
+def _rope_fq4_kunlun(
+    x: torch.Tensor,
+    freqs: torch.Tensor,
+    rope_dim: int,
     *,
     compressed_kv: bool = False,
     positions: Optional[torch.Tensor] = None,
@@ -143,10 +190,7 @@ def rope_tail_fake_quant_fp4_kunlun(
     table's leading entries.
     """
     from sglang.srt.layers.attention.dsv4.dsv41_sparse import rope_tail
-    from sglang.kernels.ops.attention.dsv4.torch_quant import (
-        FP4_AMAX_FLOOR,
-        fake_quant_fp4,
-    )
+    from sglang.kernels.ops.attention.dsv4.torch_quant import fake_quant_fp4
 
     if positions is not None:
         assert positions.dim() == 1 and positions.shape[0] == x.shape[0], (
@@ -154,34 +198,13 @@ def rope_tail_fake_quant_fp4_kunlun(
             x.shape,
         )
         freqs = freqs[positions]
-    if (
-        x.is_cuda
-        and x.dtype == torch.bfloat16
-        and x.shape[-1] in (128, 512)
-        and rope_dim == 64
-        and (compressed_kv or block_size == 32)
-        and hasattr(torch.ops.xspeedgate_ops, "rope_tail_fake_quant_fp4_kernel")
-    ):
-        # Gather positions at the new wrapper boundary before invoking the old
-        # operator ABI, which receives per-token frequencies.
-        packed = x.contiguous()
-        out = torch.empty_like(packed)
-        if packed.numel() == 0:
-            return out
-        x_rows = packed.reshape(-1, packed.shape[-1])
-        out_rows = out.reshape_as(x_rows)
-        f = torch.view_as_real(freqs).contiguous()
-        torch.ops.xspeedgate_ops.rope_tail_fake_quant_fp4_kernel(
-            x_rows, f, out_rows, x_rows.stride(0), out_rows.stride(0),
-            f.stride(0), x_rows.shape[0] // packed.shape[0],
-            packed.shape[-1], rope_dim, 16 if compressed_kv else block_size,
-            FP4_AMAX_FLOOR, inverse, compressed_kv, x_rows.shape[0],
-        )
-        return out
-    rotated = rope_tail(x, freqs, rope_dim, inverse)
+    fused = _rope_fq4_fused(x, freqs, rope_dim, compressed_kv)
+    if fused is not None:
+        return fused
+    rotated: Any = rope_tail(x, freqs, rope_dim)
     if compressed_kv:
         return _fake_quant_compressed_kv_torch(rotated)
-    return fake_quant_fp4(rotated, block_size)
+    return fake_quant_fp4(rotated)
 
 
 # Keep the 0.5.22 RoPE wrapper above: it owns the new positions contract.
