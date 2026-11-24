@@ -29,7 +29,7 @@ from sglang.srt.plugins.hook_registry import HookType, plugin_hook
 
 logger = logging.getLogger(__name__)
 
-_ERNIE_EAGER_PREFILL = ContextVar("ernie_eager_prefill", default=False)
+_ERNIE_XDLL_PRENORM = ContextVar("ernie_xdll_prenorm", default=False)
 
 
 @plugin_hook(
@@ -47,11 +47,28 @@ def _ernie_eager_prefill(original_fn, self, forward_batch, *args, **kwargs):
     ):
         return original_fn(self, forward_batch, *args, **kwargs)
 
-    token = _ERNIE_EAGER_PREFILL.set(True)
+    token = _ERNIE_XDLL_PRENORM.set(True)
     try:
         return original_fn(self, forward_batch, *args, **kwargs)
     finally:
-        _ERNIE_EAGER_PREFILL.reset(token)
+        _ERNIE_XDLL_PRENORM.reset(token)
+
+
+@plugin_hook(
+    "sglang.srt.models.ernie55.Ernie5_5_MoeForCausalLM.forward",
+    type=HookType.AROUND,
+)
+def _ernie_decode_or_verify(original_fn, self, input_ids, positions, forward_batch, *args, **kwargs):
+    mode = forward_batch.forward_mode
+    if not (mode.is_decode() or mode.is_target_verify()):
+        return original_fn(self, input_ids, positions, forward_batch, *args, **kwargs)
+
+    # During graph capture this scopes the model forward whose kernels will replay.
+    token = _ERNIE_XDLL_PRENORM.set(True)
+    try:
+        return original_fn(self, input_ids, positions, forward_batch, *args, **kwargs)
+    finally:
+        _ERNIE_XDLL_PRENORM.reset(token)
 
 
 # Set to False on the first failure of the corresponding op.
@@ -394,7 +411,7 @@ def _mhc_pre_fused(
 
     k = hc * h
     if (
-        _ERNIE_EAGER_PREFILL.get()
+        _ERNIE_XDLL_PRENORM.get()
         and eps_outside_sqrt
         and s <= 32768
         and (hc, h) == (4, 4096)
