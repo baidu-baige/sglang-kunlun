@@ -502,3 +502,74 @@ def low_ratio_compress_torch_kunlun(
     self._low_ratio_write_group(
         layer, pooled, slots, group_pos, fuse_index_store=fuse_index_store
     )
+
+
+_LOGGED_FUSED_LOW_RATIO: set = set()
+
+
+def _fused_low_ratio_enabled() -> bool:
+    """Fused low-ratio compress is on by default, decode side only.
+
+    The fused ops implement decode / target-verify only; a prefill worker that
+    turned them on would reach ``c2_prefill_norm_rope_store``, which has no
+    implementation and raises. Keep prefill on the decomposed path even when
+    the switch keeps its default.
+    """
+    enabled = os.environ.get(
+        "SGLANG_OPT_USE_FUSED_LOW_RATIO_COMPRESS", "1"
+    ).strip().lower() in ("1", "true", "yes", "on")
+    if not enabled:
+        return False
+    try:
+        from sglang_kunlun.compat import server_arg
+
+        mode = str(server_arg("disaggregation_mode", None) or "null")
+    except Exception:  # unpublished runtime / non-server context
+        mode = "null"
+    return mode != "prefill"
+
+
+@plugin_hook(
+    "sglang.srt.layers.attention.dsv4.dsv41_sparse.DeepseekV41Compressor.__init__",
+    type=HookType.AROUND,
+)
+def dsv41_compressor_init_fused_kunlun(original_fn, self, *args, **kwargs):
+    """Force ``fused_compress`` on when the fused low-ratio path is enabled.
+
+    ``use_fused_compress`` otherwise comes from ``fused_low_ratio_compress_supported()``,
+    which requires sm100 and is therefore always False on Kunlun. Injecting the
+    flag at construction (not at call time) keeps the two things it controls in
+    sync: the ratio-2 weight layout becomes a single ``wkv_gate`` (the loader
+    concatenates the checkpoint's ``wkv``/``wgate``), and the runtime branches to
+    ``_low_ratio_compress_fused``.
+
+    Default off: with the env var unset this hook is a no-op and the decomposed
+    torch path stays in place.
+    """
+    global _LOGGED_FUSED_LOW_RATIO
+    enabled = _fused_low_ratio_enabled()
+    # Experiment/rollback knob: keep ratio-1 (c1) on the decomposed path while
+    # ratio-2 stays fused. c1 is the only op needing a per-step fp16->bf16 cast.
+    skip_ratio1 = os.environ.get(
+        "SGLANG_KUNLUN_FUSED_SKIP_RATIO1", "0"
+    ).strip().lower() in ("1", "true", "yes", "on")
+    ratio_arg = kwargs.get("compress_ratio")
+    if ratio_arg is None and len(args) >= 3:
+        ratio_arg = args[2]
+    if enabled and "fused_compress" not in kwargs:
+        kwargs["fused_compress"] = False if (skip_ratio1 and ratio_arg == 1) else True
+    result = original_fn(self, *args, **kwargs)
+    # Log after __init__ ran: compress_ratio / use_fused_compress only exist now.
+    # One line per compress_ratio so ratio-1 and ratio-2 both show up.
+    ratio = getattr(self, "compress_ratio", None)
+    if ratio not in _LOGGED_FUSED_LOW_RATIO:
+        _LOGGED_FUSED_LOW_RATIO.add(ratio)
+        logger.warning(
+            "[kunlun] low-ratio compressor ratio=%s env=%s -> "
+            "use_fused_compress=%s use_fused_gate=%s",
+            ratio,
+            "ON" if enabled else "OFF",
+            getattr(self, "use_fused_compress", None),
+            getattr(self, "use_fused_gate", None),
+        )
+    return result
