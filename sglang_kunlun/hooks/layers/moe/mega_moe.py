@@ -55,19 +55,36 @@ INT4_SCALE_MULT = 7.0
 _SYMM_BUFFERS = {}
 
 
-def mega_moe_enabled() -> bool:
-    """Whether to route MoE through MegaMoE. On by default.
+# 用户用 `--moe-a2a-backend megamoe` 表达"要走 MegaMoE"，
+# `hooks/server_args.py: handle_a2a_moe_*_kunlun` 在 arg 解析阶段把它记在这个环境
+# 变量里，然后把解析结果改写成 `deepep`（MegaMoE 的 forward 钩子挂在 DeepEPMoE 上，
+# 且上游 `megamoe` 后端走的是 NV 自己那条路，kunlun 用不了）。
+_BACKEND_ENV = "SGLANG_KUNLUN_MEGA_MOE_BACKEND"
 
-    Set `SGLANG_KUNLUN_MEGA_MOE=0` to fall back to the DeepEP path, which also
-    restores the `moe_fc_v3` weight layout -- the two layouts differ by the
-    gate/up 256-row interleave and a process keeps only one, so this is a
-    start-up decision, not a per-forward one.
+
+def requested_backend() -> str:
+    """用户实际请求的 a2a 后端（改写前的原值），没记就返回空串。"""
+    return os.environ.get(_BACKEND_ENV, "").strip().lower()
+
+
+def mega_moe_enabled() -> bool:
+    """是否把 MoE 路由到 MegaMoE。
+
+    默认只认 `--moe-a2a-backend megamoe`：
+      * 传 `megamoe`  -> 开（真正的 a2a 由 MegaMoE 算子自己做）
+      * 传 `deepep`   -> 不开，就是纯 DeepEP（两者不再混在一起）
+      * `SGLANG_KUNLUN_MEGA_MOE=1/0` 可以强制开/关，`=1` 是给还在用
+        `--moe-a2a-backend deepep` 的老脚本留的过渡开关
+
+    注意这是**启动期**决定：MegaMoE 的权重布局和 `moe_fc_v3` 的不一样，
+    专家权重太大存不了两份，所以不能按 batch 回退。
     """
-    return os.environ.get("SGLANG_KUNLUN_MEGA_MOE", "1").strip().lower() not in (
-        "0",
-        "false",
-        "no",
-    )
+    force = os.environ.get("SGLANG_KUNLUN_MEGA_MOE", "").strip().lower()
+    if force in ("0", "false", "no"):
+        return False
+    if force in ("1", "true", "yes"):
+        return True
+    return requested_backend() == "megamoe"
 
 
 def interleave_granularity() -> int:
@@ -198,8 +215,10 @@ def mega_moe_reachable() -> Tuple[bool, str]:
     backend = str(server_arg("moe_a2a_backend", None) or "none")
     if backend != "deepep":
         return False, (
-            f"moe_a2a_backend={backend!r}，MegaMoE 的 forward 钩子只挂在 DeepEP "
-            "的 forward_impl 上，转了权重就没人用，会静默算错"
+            f"moe_a2a_backend={backend!r}（用户请求的是 {requested_backend()!r}）。"
+            "MegaMoE 的 forward 钩子只挂在 DeepEPMoE 的 forward_impl 上，"
+            "所以 `--moe-a2a-backend megamoe` 会在 arg 解析阶段被改写成 deepep；"
+            "解析结果不是 deepep 说明改写没生效，转了权重就没人用、会静默算错"
         )
     mode = str(server_arg("disaggregation_mode", None) or "null")
     if mode == "prefill" and not prefill_enabled():
