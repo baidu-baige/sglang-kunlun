@@ -38,7 +38,7 @@ ARG DEBIAN_FRONTEND=noninteractive
 # https://ku.baidu-int.com/knowledge/HFVrC7hq1Q/BeQck0ZK7s/wsEROHhNNf/_mpWzFJuSciXhX
 ARG XRE_ADDR=https://klx-sdk-release-public.su.bcebos.com/xre/kl3-release/5.49.0.0/peermem/xre-Linux-x86_64-5.49.0.0.tar.gz
 ARG XCCL_ADDR=https://su.bcebos.com/v1/klx-sdk-release-public/xccl/release/3.1.8.1/xccl_Linux_x86_64_cuda12.tar.gz
-ARG XDLL_ADDR=https://aihc-private-hcd.bj.bcebos.com/xdll_release/kl3/torch29_cp312/20261112_164624/xdll_ops-1.0.0%2B8bf033d.torch29-cp312-cp312-linux_x86_64.whl
+ARG XDLL_ADDR=http://aihc-private-hcd.bj.bcebos.com/xdll_release/kl3/torch29_cp312/20261123_185840/xdll_ops-1.0.0+da9d995.torch29-cp312-cp312-linux_x86_64.whl
 ARG XPYTORCH_ADDR=https://klx-sdk-release-public.su.bcebos.com/kunlun2jituan/20261123/xpytorch-cp312-torch290-ubuntu2004-x64.run
 ARG KUNLUN_OPS_ADDR=https://klx-sdk-release-public.su.bcebos.com/kunlun2jituan/20261123/kunlun_ops-0.1.287%2B6ec65e75-cp312-cp312-linux_x86_64.whl
 ARG CHEN_OPS_ADDR=https://aihc-private-hcd.bj.bcebos.com/zhz/chen_ops-0.2.0%2Bflashmla.20261028-cp312-cp312-linux_x86_64.whl
