@@ -474,29 +474,8 @@ def _kunlun_pre_shim() -> None:
     if _driver_mod is None or not hasattr(_driver_mod, "_create_driver"):
         return
 
-    try:
-        from triton.backends.compiler import GPUTarget
-    except Exception:  # noqa: BLE001 - degrade to a plain object if unavailable
-        GPUTarget = object
-
-    # Must be a GPUTarget subclass: triton 3.x ``compile()`` asserts
-    # ``isinstance(target, GPUTarget)``, and ``parse_options`` reads
-    # ``target.arch`` unless TRITON_OVERRIDE_ARCH short-circuits it.
-    class _CudaTarget(GPUTarget):
+    class _CudaTarget:
         backend = "cuda"
-        arch = 80
-        warp_size = 32
-
-        def __init__(self):
-            # GPUTarget is a frozen dataclass requiring (backend, arch,
-            # warp_size) at construction, but triton serializes the compiled
-            # target with vars() -- instance __dict__ must carry the fields or
-            # the cached metadata json has an empty target dict and crashes on
-            # reload with KeyError('backend'). frozen blocks plain assignment,
-            # so go through object.__setattr__.
-            object.__setattr__(self, "backend", "cuda")
-            object.__setattr__(self, "arch", 80)
-            object.__setattr__(self, "warp_size", 32)
 
     def _patch_driver(drv):
         try:
