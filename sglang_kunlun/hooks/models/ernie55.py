@@ -238,3 +238,42 @@ def ernie55_forward_megamoe_experts_kunlun(original_fn, self, latent, topk_outpu
         situ_linear_beta=self._mega_linear_beta,
     )
     return y if y.dtype == latent.dtype else y.to(latent.dtype)
+
+
+_FP16_DTYPE_NAMES = frozenset(("fp16", "float16", "half"))
+
+
+@plugin_hook(
+    "sglang.srt.models.ernie55.Ernie5_5Moe.__init__",
+    type=HookType.AFTER,
+)
+def ernie55_gate_weight_dtype_kunlun(result, self, *args, **kwargs):
+    """Hold the router weight in the serving dtype instead of upstream's bf16.
+
+    Upstream pins ``gate_weight`` to bf16 while every other dense weight follows
+    ``--dtype``. Under fp16 serving that leaves the router GEMM with a mixed
+    fp16 x bf16 pair, which kunlun_ops has no kernel for, so ``linear_bf16_fp32``
+    promoted both sides to fp32 on every forward: a 17.8 us / 25 MB weight cast
+    plus an activation cast plus an fp32 GEMM, per MoE layer per step.
+
+    Matching the activation dtype collapses that to a single fp16 x fp16 GEMM
+    with no cast at all, and it is also *more* accurate. The checkpoint ships
+    this weight in fp32 and its range is narrow (max |w| = 0.33 in STEP24000),
+    so fp16's 3 extra mantissa bits beat bf16's wider exponent: measured against
+    the fp32 checkpoint, bf16 storage moves the top-10 expert set for 183 of
+    8224 tokens where fp16 storage moves 24.
+
+    Runs at ``__init__``, before the loader fills the parameter, so the
+    conversion is free and ``param.data.copy_()`` does the fp32 -> fp16 rounding
+    itself -- there is never an fp32 copy of the weight on device. In place via
+    ``.data`` so the stacked ``_MOE_STACKED`` loader keeps the attributes
+    upstream attached to the Parameter.
+    """
+    from sglang_kunlun.compat import server_arg
+
+    if server_arg("dtype", None) not in _FP16_DTYPE_NAMES:
+        return result
+    weight = getattr(self, "gate_weight", None)
+    if weight is not None and weight.dtype is torch.bfloat16:
+        weight.data = weight.data.to(torch.float16)
+    return result

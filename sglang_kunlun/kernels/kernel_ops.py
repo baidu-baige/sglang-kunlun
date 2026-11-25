@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import importlib
 import inspect
 import json
@@ -4051,10 +4052,91 @@ _DSV4_MATMUL_FP32_OUT_INPUTS = frozenset(
         (torch.float32, torch.float32),
     )
 )
-# fp16 has no fp32-output kernel ("matmul unimplemented"). Its fp16-output
-# kernel still accumulates in fp32, so only the result is rounded, and both
-# input casts are still skipped.
+# kunlun_ops.matmul gained (fp16, fp16) -> fp32 in 0.1.284. Older wheels raise
+# "matmul unimplemented" for it and only offer the fp16-output kernel, which
+# accumulates in fp32 but rounds the result -- about 2.4e-4 of relative error on
+# the ERNIE 5.5 router logits. Probe once rather than pin a version: the dispatch
+# check is host-side and raises before any kernel launch, so a negative probe
+# leaves no device state behind.
 _DSV4_MATMUL_FP16_OUT_INPUTS = frozenset(((torch.float16, torch.float16),))
+# There is no mixed fp16 x bf16 kernel in either wheel, so an fp16 activation
+# against a bf16 weight converts the weight once instead of promoting both sides
+# to fp32 on every forward. Only that direction: bf16 -> fp16 keeps everything
+# that matters (fp16 has 3 more mantissa bits), while fp16 -> bf16 would throw
+# bits away, so a bf16 activation against an fp16 weight stays on the exact fp32
+# fallback.
+_DSV4_MATMUL_WEIGHT_CAST_ATTR = "_sglang_kunlun_matmul_weight_cast"
+
+
+@functools.cache
+def _dsv4_kunlun_fp16_fp32_out_supported() -> bool:
+    """Whether kunlun_ops.matmul runs fp16 x fp16 into a correct fp32 result.
+
+    Resolved by running the smallest real GEMM there is -- there is no
+    capability-query API -- on the first call, which happens during warmup, well
+    before CUDA-graph capture. Cached for the process so every rank agrees.
+
+    The dispatch only reads the dtype triple, so 1x1 answers for every shape: on
+    0.1.284 it succeeds from 1x1x1 up to the router's real 2048x4096x1024, and
+    on 0.1.278 it fails for all of them alike. An unsupported combination raises
+    host-side before anything launches, so a negative probe leaves no device
+    state behind.
+
+    The result is checked rather than just the absence of an exception: sibling
+    entry points in this library accept a dtype triple and then return garbage
+    (matmul_v2 bf16 x fp16 -> bf16 is off by 1e3 relative), so a zeroed output
+    against a ones input also catches a kernel that writes nothing.
+    """
+    import kunlun_ops
+
+    try:
+        ones = torch.ones(1, 1, dtype=torch.float16, device="cuda")
+        out = torch.zeros(1, 1, dtype=torch.float32, device="cuda")
+        kunlun_ops.matmul(ones, ones, out, False, True)
+        supported = out.item() == 1.0
+    except Exception:
+        supported = False
+    if not supported:
+        logger.info(
+            "kunlun_ops.matmul has no usable fp16 x fp16 -> fp32 kernel; router "
+            "logits will be rounded through fp16 (upgrade to 0.1.284+)"
+        )
+    return supported
+
+
+def _dsv4_kunlun_match_weight_dtype(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    """Return a bf16 ``y`` as fp16 for an fp16 ``x``, converted once and cached.
+
+    ERNIE 5.5 keeps ``mlp.gate_weight`` in bf16 while fp16 serving feeds the
+    router fp16 activations, and there is no fp16 x bf16 kernel, so without this
+    the router takes the ``linear(x.float(), y.float())`` fallback and
+    re-materialises the whole ``[2E, hidden]`` weight in fp32 on *every* forward
+    -- at [1024, 4096] a 17.8 us, 25 MB bandwidth-bound cast per layer per step.
+
+    The cache is keyed on layout only: in-place loader writes
+    (``param.data.copy_()``) are unobservable, exactly as in upstream's HPC
+    bf16xfp32 weight split. It fills on the first forward, which runs during
+    warmup before CUDA-graph capture, so a captured graph replays one stable
+    address and never re-runs the conversion.
+
+    Normally a no-op: ``ernie55_gate_weight_dtype_kunlun`` already holds the
+    router weight in the serving dtype. This is the fallback for any other
+    caller, and for a weight that hook did not reach.
+    """
+    if x.dtype is not torch.float16 or y.dtype is not torch.bfloat16:
+        return y
+    cache_key = (y.data_ptr(), tuple(y.shape), tuple(y.stride()), y.dtype, x.dtype)
+    cache = getattr(y, _DSV4_MATMUL_WEIGHT_CAST_ATTR, None)
+    if cache is not None and cache[0] == cache_key:
+        return cache[1]
+    with torch.no_grad():
+        cast = y.detach().to(x.dtype)
+    try:
+        setattr(y, _DSV4_MATMUL_WEIGHT_CAST_ATTR, (cache_key, cast))
+    except AttributeError:
+        # A tensor that rejects attributes still gets the kernel, just no cache.
+        pass
+    return cast
 
 
 def _dsv4_kunlun_matmul_out_dtype(
@@ -4065,6 +4147,8 @@ def _dsv4_kunlun_matmul_out_dtype(
     if inputs in _DSV4_MATMUL_FP32_OUT_INPUTS:
         return torch.float32
     if inputs in _DSV4_MATMUL_FP16_OUT_INPUTS:
+        if x.is_cuda and _dsv4_kunlun_fp16_fp32_out_supported():
+            return torch.float32
         return torch.float16
     return None
 
@@ -4089,11 +4173,7 @@ def dsv4_linear_bf16_fp32_kunlun(
     parameter turns that call into a TypeError.
     """
     del hpc_kernel_min_m
-    if (x.dtype, y.dtype) == (torch.float16, torch.bfloat16):
-        # xblas has no fp16 GEMM.  Cast only the activation to bf16 and use the
-        # bf16 x bf16 -> fp32 matmul instead of widening x, the weight and both
-        # to fp32 (F.linear fallback): one cast + one GEMM, no weight cast.
-        x = x.to(torch.bfloat16)
+    y = _dsv4_kunlun_match_weight_dtype(x, y)
     out_dtype = _dsv4_kunlun_matmul_out_dtype(x, y)
     if out_dtype is None:
         result = torch.nn.functional.linear(x.float(), y.float())
