@@ -40,10 +40,9 @@ ARG XRE_ADDR=https://klx-sdk-release-public.su.bcebos.com/xre/kl3-release/5.49.0
 ARG XCCL_ADDR=https://su.bcebos.com/v1/klx-sdk-release-public/xccl/release/3.1.8.1/xccl_Linux_x86_64_cuda12.tar.gz
 ARG XDLL_ADDR=http://aihc-private-hcd.bj.bcebos.com/xdll_release/kl3/torch29_cp312/20261123_185840/xdll_ops-1.0.0+da9d995.torch29-cp312-cp312-linux_x86_64.whl
 ARG XPYTORCH_ADDR=https://klx-sdk-release-public.su.bcebos.com/kunlun2jituan/20261123/xpytorch-cp312-torch290-ubuntu2004-x64.run
-ARG KUNLUN_OPS_ADDR=https://klx-sdk-release-public.su.bcebos.com/kunlun2jituan/20261123/kunlun_ops-0.1.287%2B6ec65e75-cp312-cp312-linux_x86_64.whl
+ARG KUNLUN_OPS_ADDR=https://aihc-private-hcd.bj.bcebos.com/zhouzhengsen/tmp_kunlun_ops/kunlun_ops-0.1.288%2B6c7e920d-cp312-cp312-linux_x86_64.whl
 ARG CHEN_OPS_ADDR=https://aihc-private-hcd.bj.bcebos.com/zhz/chen_ops-0.2.0%2Bflashmla.20261028-cp312-cp312-linux_x86_64.whl
 ARG XSPEEDGATE_OPS_ADDR=https://aihc-private-hcd.bj.bcebos.com/xspeedgate_release/torch29-cp312-xpy38/20261124_125226/xspeedgate_ops-1.7.0%2B7af894a.torch29-cp312-cp312-linux_x86_64.whl
-ARG COCOPOD_ADDR=https://vllm-ai-models.bj.bcebos.com/aiak_share/latest/torch29/cocopod-0.0.0+torch29-cp312-cp312-linux_x86_64.whl
 ARG DEEPEP_ADDR=https://klx-sdk-release-public.su.bcebos.com/xccl/release/3.2.8.0/deep_ep-cp312-cp312-linux_x86_64_cuda12.tar.gz
 ARG XMOONCAKE_ADDR=https://aihc-private-hcd.bj.bcebos.com/tangshiwen/kvcache/mooncake_transfer_engine-0.3.12.post1-cp312-cp312-manylinux_2_31_x86_64.whl
 ARG PROTEUS_ADDR=https://klx-sdk-release-public.su.bcebos.com/guoxiaokang/mega_moe/1113situ/proteus-0.1.0-cp312-cp312-linux_x86_64.whl
@@ -289,7 +288,7 @@ RUN set -eux; \
     # URL-install loop. Putting it in the tar loop below makes `tar -xzf`
     # fail with "gzip: stdin has more than one entry".
     for spec in "kunlun_ops=${KUNLUN_OPS_ADDR}" "xspeedgate_ops=${XSPEEDGATE_OPS_ADDR}" \
-                "chen_ops=${CHEN_OPS_ADDR}" "cocopod=${COCOPOD_ADDR}" "proteus=${PROTEUS_ADDR}"\
+                "chen_ops=${CHEN_OPS_ADDR}" "proteus=${PROTEUS_ADDR}"\
                 "xdll_ops=${XDLL_ADDR}" "xmooncake=${XMOONCAKE_ADDR}"; do \
         name="${spec%%=*}"; url="${spec#*=}"; \
         pip install --no-deps --force-reinstall --retries 5 "${url}"; \
@@ -317,6 +316,8 @@ RUN set -eux; \
     for so in libapiinfer.so libinnerinfer.so; do \
         ln -sf "${sp}/kunlun_ops/${so}" "${sp}/torch_xmlir/${so}"; \
     done; \
+    # kunlun_ops 0.1.288 起 libxpuapi.so 只是 link/ 下的 ld script，dlopen 用不了。
+    ln -sf "${sp}/kunlun_ops/libxpu_klops_api.so" "${sp}/torch_xmlir/libxpuapi.so"; \
     # 临时过渡：补齐 kunlun_ops 目录下的 JIT 工具链。
     # kunlun_ops 的 libxpujitc_cudnn_xblas.so 用 RUNPATH=$ORIGIN 找编译器，即
     # 要求 clang / ld.lld / *_builtins_p800.enc 与它同目录；但 kunlun_ops wheel
