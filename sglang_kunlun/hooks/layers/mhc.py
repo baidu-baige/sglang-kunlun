@@ -18,8 +18,6 @@ disables itself on the first exception rather than per call.
 from __future__ import annotations
 
 import logging
-import math
-import os
 from contextvars import ContextVar
 from typing import Optional, Tuple
 
@@ -72,10 +70,7 @@ def _ernie_decode_or_verify(original_fn, self, input_ids, positions, forward_bat
 
 
 # Set to False on the first failure of the corresponding op.
-_OK = {"prenorm": True, "sinkhorn": True, "combine": True, "norm": True}
-
-# Set KUNLUN_MHC_FUSE_FLEET_SINKHORN=0 to fall back to the torch loop.
-_FUSE_FLEET_SINKHORN = os.environ.get("KUNLUN_MHC_FUSE_FLEET_SINKHORN", "1") == "1"
+_OK = {"prenorm": True, "combine": True, "norm": True}
 _LOGGED: dict = {}
 
 
@@ -244,64 +239,48 @@ def _split_sinkhorn_flat(
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Split-Sinkhorn on a flat `[n, hc*(2+hc)]` mix tensor.
 
-    Returns `pre [n, hc]`, `post [n, hc]`, `comb [n, hc, hc]`. The fused op
-    carries one epsilon and a hardcoded post multiplier, so it only runs when
-    the caller's two epsilons agree and the multiplier is 2.0, as ERNIE 5.5 does.
-    """
-    rows = mixes.shape[0]
-    fused = (
-        (not mhc_align_fleet or _FUSE_FLEET_SINKHORN)
-        and _OK["sinkhorn"]
-        and rows > 0
-        and float(pre_eps) == float(sinkhorn_eps)
-        and float(post_mult) == 2.0
-    )
-    if fused:
-        try:
-            m = mixes if mixes.is_contiguous() else mixes.contiguous()
-            dev = mixes.device
-            pre = torch.empty((rows, hc), dtype=torch.float32, device=dev)
-            post = torch.empty((rows, hc), dtype=torch.float32, device=dev)
-            comb = torch.empty((rows, hc * hc), dtype=torch.float32, device=dev)
-            kunlun_ops.mhc_split_sinkhorn(
-                m,
-                _fp32_cached(hc_scale),
-                _fp32_cached(hc_base),
-                pre,
-                post,
-                comb,
-                hc,
-                int(sinkhorn_iters),
-                float(sinkhorn_eps),
-            )
-            _once(
-                "sinkhorn",
-                f"mhc: mhc_split_sinkhorn fusion active (hc={hc}, "
-                f"align_fleet={bool(mhc_align_fleet)})",
-            )
-            return pre, post, comb.view(rows, hc, hc)
-        except Exception as exc:
-            _disable("sinkhorn", exc)
+    Returns `pre [n, hc]`, `post [n, hc]`, `comb [n, hc, hc]` straight from
+    `xspeedgate_ops.hc_split_sinkhorn`, which replaces the torch reference
+    outright; there is no fallback left, so a broken contract raises here.
 
-    flat = mixes.float()
-    scale = hc_scale.float()
-    base = hc_base.float()
-    pre = torch.sigmoid(flat[:, :hc] * scale[0] + base[:hc]) + pre_eps
-    post = post_mult * torch.sigmoid(
-        flat[:, hc : 2 * hc] * scale[1] + base[hc : 2 * hc]
-    )
-    comb = (flat[:, 2 * hc :] * scale[2] + base[2 * hc :]).view(-1, hc, hc)
-    if mhc_align_fleet:
-        comb = torch.exp2(
-            (comb - comb.amax(dim=-1, keepdim=True)) * math.log2(math.e)
+    The op follows the reference step for step, epsilon inside every row and
+    column sum included, but it carries a single epsilon, hardcodes the post
+    multiplier to 2.0 and implements `hc == 4` with fp32 `mixes` only -- hence
+    the checks below, all of which ERNIE 5.5 satisfies.
+
+    It also always spells the first softmax `exp(x)`, so the `mhc_align_fleet`
+    variant `exp2(x * log2(e))` is no longer reproduced. KUNLUN_TODO: that
+    drops bit-alignment with fleet and is accepted only while this path is the
+    faster one.
+    """
+    if hc != 4:
+        raise ValueError(f"hc_split_sinkhorn implements hc == 4 only, got {hc}")
+    if float(pre_eps) != float(sinkhorn_eps):
+        raise ValueError(
+            "hc_split_sinkhorn carries one epsilon, got "
+            f"pre_eps={pre_eps} sinkhorn_eps={sinkhorn_eps}"
         )
-        comb = comb / comb.sum(dim=-1, keepdim=True) + sinkhorn_eps
-    else:
-        comb = comb.softmax(-1) + sinkhorn_eps
-    comb = comb / (comb.sum(-2, keepdim=True) + sinkhorn_eps)
-    for _ in range(max(int(sinkhorn_iters) - 1, 0)):
-        comb = comb / (comb.sum(-1, keepdim=True) + sinkhorn_eps)
-        comb = comb / (comb.sum(-2, keepdim=True) + sinkhorn_eps)
+    if float(post_mult) != 2.0:
+        raise ValueError(
+            f"hc_split_sinkhorn hardcodes post_mult 2.0, got {post_mult}"
+        )
+    if not 1 <= int(sinkhorn_iters) <= 32:
+        raise ValueError(
+            f"hc_split_sinkhorn implements 1..32 iterations, got {sinkhorn_iters}"
+        )
+    pre, post, comb = torch.ops.xspeedgate_ops.hc_split_sinkhorn(
+        mixes.float().contiguous(),
+        _fp32_cached(hc_scale),
+        _fp32_cached(hc_base),
+        hc,
+        int(sinkhorn_iters),
+        float(sinkhorn_eps),
+    )
+    _once(
+        "sinkhorn",
+        f"mhc: hc_split_sinkhorn active (hc={hc}, "
+        f"align_fleet={bool(mhc_align_fleet)})",
+    )
     return pre, post, comb
 
 
