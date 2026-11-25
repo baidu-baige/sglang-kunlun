@@ -141,22 +141,37 @@ def _view(base: torch.Tensor, shape, slot: str) -> torch.Tensor:
     return v
 
 
+def _hwm_buf(cache, key, rows: int, cols: int, dtype, device) -> torch.Tensor:
+    """`torch.empty((rows, cols))` carved from one high-water-mark buffer per key.
+
+    Keying these memos on ``rows`` and never evicting retained one fp32 buffer
+    per distinct per-forward row count, which a long-context multi-turn workload
+    never stops producing: measured 5.7 GiB/card each for `_XFLAT_BUF` and
+    `_GEMM_SCRATCH` after ~900 requests, and the card ran out hours later with
+    the OOM surfacing in an unrelated prefill allocation. Keying on the row width
+    and slicing ``[:rows]`` keeps a single buffer grown to the largest row count
+    seen, which ``max_prefill_tokens`` bounds. A leading slice of a contiguous
+    tensor is contiguous, so callers can still ``view()`` it, and the rows a
+    caller reads are the rows it just wrote.
+    """
+    buf = cache.get(key)
+    if buf is None or buf.shape[0] < rows:
+        with _neutral_ctx(), torch.no_grad():
+            buf = torch.empty((rows, cols), dtype=dtype, device=device)
+        cache[key] = buf
+    return buf[:rows]
+
+
 def _xflat_f32(residual_flat: torch.Tensor, rows: int, k: int) -> torch.Tensor:
     """`residual_flat.reshape(rows, k).float()` into a run-long fp32 buffer.
 
     `copy_` widens straight from the strided source, so the GEMM sees identical
     bits and the intermediate reshape copy disappears.
     """
-    key = (rows, k, residual_flat.device)
-    buf = _XFLAT_BUF.get(key)
-    if buf is None:
-        with _neutral_ctx(), torch.no_grad():
-            buf = torch.empty(
-                rows, k, dtype=torch.float32, device=residual_flat.device
-            )
-        _XFLAT_BUF[key] = buf
+    dev = residual_flat.device
+    buf = _hwm_buf(_XFLAT_BUF, (k, dev), rows, k, torch.float32, dev)
     with _neutral_ctx(), torch.no_grad():
-        _view(buf, residual_flat.shape, "xflat").copy_(residual_flat)
+        buf.view(residual_flat.shape).copy_(residual_flat)
     return buf
 
 
@@ -197,27 +212,19 @@ def _prenorm_gemm(
             if gamma is None:
                 gamma = torch.ones(k, dtype=torch.float32, device=dev)
                 _GAMMA_ONES[(k, dev)] = gamma
-            scratch = _GEMM_SCRATCH.get((rows, k, dev))
-            if scratch is None:
-                scratch = torch.empty(
-                    (1, rows, k), dtype=torch.float32, device=dev
-                )
-                _GEMM_SCRATCH[(rows, k, dev)] = scratch
-            out = _GEMM_OUT_BUF.get((rows, n, dev))
-            if out is None:
-                out = torch.empty((1, rows, n), dtype=torch.float32, device=dev)
-                _GEMM_OUT_BUF[(rows, n, dev)] = out
+        scratch = _hwm_buf(_GEMM_SCRATCH, (k, dev), rows, k, torch.float32, dev)
+        out = _hwm_buf(_GEMM_OUT_BUF, (n, dev), rows, n, torch.float32, dev)
         kunlun_ops.rms_qkv_gemm(
             _view(x_flat, (1, rows, k), "gemm_in"),
             w_f32,
             gamma,
             float(eps),
             True,
-            out,
-            scratch,
+            out.view(1, rows, n),
+            scratch.view(1, rows, k),
         )
         _once("prenorm", f"mhc: rms_qkv_gemm fusion active (rows={rows} k={k} n={n})")
-        return _view(out, (rows, n), "gemm_out")
+        return out
     except Exception as exc:  # disable once, not per call
         _disable("prenorm", exc)
         return None
