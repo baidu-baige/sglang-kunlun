@@ -341,30 +341,6 @@ RUN set -eux; \
     rm -rf /root/.cache/pip; \
     echo "hydrax=${HYDRAX_ADDR}" >> /versions
 
-# cocopod / xdll_ops 的 DT_NEEDED 里还是老名字的 libxpuapi.so，但 20261123 的
-# xpytorch 已经不再往 torch_xmlir 放这个文件：xmlir wheel 只剩 libxpu_blas /
-# libxpu_dnn / libxpu_flash_attention / libxpu_cudnn_xblas / libxpujitc，api 库
-# 改名成 libxpu_klops_api.so 由 kunlun_ops 提供。xpytorch .run 里唯一一份
-# libxpuapi.so 打在它自带的旧 hydrax wheel（hydrax/libxpuapi.so，354M）里，上面
-# 那步 --force-reinstall hydrax 会把它一起卸掉，于是镜像里一份都不剩。
-#
-# kunlun_ops/link/libxpuapi.so 不是 ELF，是 ld 的链接脚本
-# （INPUT(libxpu_klops_api.so)），ld.so 不认。缺了软链，启动期依次是：
-#   ImportError: libxpuapi.so: cannot open shared object file
-#   → Failed to execute general plugin: kunlun_hooks
-#   → sglang serve: error: argument --mm-attention-backend: invalid choice: 'kunlun'
-#
-# torch_xmlir 在 LD_LIBRARY_PATH 上，别名放这里即可。libxpu_klops_api.so 的
-# SONAME 是它自己，加载器按 dev/inode 去重，不会映射出两份实现。
-# 等 cocopod / xdll_ops 换成新名字后删掉本步。
-RUN set -eux; \
-    sp="$(python -c 'import sysconfig;print(sysconfig.get_paths()["purelib"])')"; \
-    if [ ! -e "${sp}/torch_xmlir/libxpuapi.so" ]; then \
-        test -e "${sp}/kunlun_ops/libxpu_klops_api.so"; \
-        ln -sfn "${sp}/kunlun_ops/libxpu_klops_api.so" "${sp}/torch_xmlir/libxpuapi.so"; \
-    fi; \
-    ls -l "${sp}/torch_xmlir/libxpuapi.so"
-
 # SGLang and this plugin are used from source through PYTHONPATH, so only the
 # plugin is installed (for its entry points) and SGLang itself is not.
 RUN rm -rf /workspace/* /workspace/.[!.]* 2>/dev/null || true
@@ -389,10 +365,11 @@ RUN set -eux; \
 #     get_deepep_buffer() with
 #     "AttributeError: 'NoneType' object has no attribute
 #      get_low_latency_rdma_size_hint".
-#   - libxpuapi.so: cocopod / xdll_ops link it by that name, but 20261123
-#     xpytorch no longer ships it. The alias step above symlinks it to
-#     kunlun_ops's libxpu_klops_api.so inside torch_xmlir, so torch_xmlir is the
-#     only place it can be resolved from.
+#   - libxpuapi.so: cocopod / xdll_ops link it by that name. kunlun_ops now
+#     ships kunlun_ops/libxpuapi.so, and kunlun_ops/__init__.py ctypes-loads
+#     libxops_blocks.so (RUNPATH=$ORIGIN) first, which pulls the api library in
+#     under its own SONAME before cocopod / xdll_ops are imported. So it needs
+#     neither an alias in torch_xmlir nor an entry on this list.
 #
 # Do NOT reorder this ahead of ${VENV}/xcudart: torch_xmlir carries no
 # libcudart, so it cannot shadow the Kunlun shim described below.

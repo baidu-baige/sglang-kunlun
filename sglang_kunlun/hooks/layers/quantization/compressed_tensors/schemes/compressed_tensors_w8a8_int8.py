@@ -80,7 +80,7 @@ class KunlunCompressedTensorsW8A8Int8(CompressedTensorsW8A8Int8):
         )
         if x_q.shape[0] == 0:
             return out
-        kunlun_ops.matmul(
+        kunlun_ops.matmul_v2(
             x_q,
             layer.weight.data,
             out,
