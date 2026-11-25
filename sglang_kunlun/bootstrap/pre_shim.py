@@ -7,6 +7,47 @@ import logging
 logger = logging.getLogger(__name__)
 
 
+# xpytorch 的符号重写注册表里这两个是**训练**框架，推理镜像根本不装。
+# 只在拿不到活注册表（hook 还没 START，SYMBOL_REWRITE_REGISTER 仍是 None）时当兜底用。
+_XPYTORCH_TRAINING_REWRITE_TARGETS = ("deepspeed", "megatron")
+
+
+def _mute_xpytorch_absent_rewrite_targets() -> None:
+    """把「没装的」符号重写目标提前塞进 xpytorch 的 SKIP_LIST。
+
+    xpytorch（torch_xmlir.pth）会替换 ``builtins.__import__``：凡是 import 的模块
+    命中 ``SYMBOL_REWRITE_REGISTER.reg`` 的键，它就先自己
+    ``importlib.import_module(top_module)`` 一把去挂重写；模块不存在时它
+    ``traceback.print_exc()`` 再打一条 ``WARNING: hook error!``，然后才落到真正的
+    import。上游 sglang 的可用性探测就是裸的 ``try: import megatron ... except
+    ImportError``（``srt/debug_utils/dumper.py`` 的 ``_MegatronPlugin``，被
+    ``model_runner`` 无条件导入），于是每个 worker 进程启动时都要在日志里吐一段
+    megatron 的假 traceback —— 功能没事，纯噪音。
+
+    ``SKIP_LIST`` 里的 top module 会被 hook 直接跳过，交回原生 import。对**没装**
+    的模块来说这没有副作用（本来也没东西可重写），而 ``find_spec`` 走 meta_path、
+    不经过被替换的 ``__import__``，探测本身是静默的。装了的目标（torch /
+    torchaudio）照旧走重写，不受影响。
+    """
+    import importlib.util
+    import sys
+
+    hook = sys.modules.get("xpytorch_import_hook")
+    skip_list = getattr(hook, "SKIP_LIST", None)
+    if skip_list is None:
+        return
+
+    register = getattr(hook, "SYMBOL_REWRITE_REGISTER", None)
+    targets = set(_XPYTORCH_TRAINING_REWRITE_TARGETS)
+    targets.update(getattr(register, "reg", None) or ())
+
+    for name in sorted(targets):
+        if name in skip_list:
+            continue
+        if importlib.util.find_spec(name) is None:
+            skip_list.append(name)
+
+
 def _install_import_stub(names: tuple[str, ...]) -> None:
     """Replace ``names`` with empty stub modules in ``sys.modules``."""
     import sys
@@ -401,6 +442,12 @@ def _kunlun_pre_shim() -> None:
     if not is_kunlun:
         return
 
+    # 先做：下面的 shim 自己会 import 一堆东西，命中 xpytorch 重写键就会打噪音。
+    try:
+        _mute_xpytorch_absent_rewrite_targets()
+    except Exception:
+        pass
+
     try:
         _patch_optional_tilelang_import()
     except Exception:
@@ -432,7 +479,7 @@ def _kunlun_pre_shim() -> None:
     try:
         _stub_deep_gemm_if_missing()
     except Exception:
-        logger.warning("Kunlun: deep_gemm 兜底 stub 安装失败", exc_info=True)
+        logger.warning("Kunlun: deep_gemm fallback stub installation failed", exc_info=True)
 
     try:
         _patch_torch_cuda_symm_mem_apis()
@@ -550,7 +597,7 @@ def _stub_deep_gemm_if_missing() -> None:
     if importlib.util.find_spec("deep_gemm") is not None:
         return
     logger.info(
-        "Kunlun: deep_gemm 未安装；安装空 stub 以通过上游 "
-        "`if is_cuda(): import deep_gemm` 这类裸 import。"
+        "Kunlun: deep_gemm is not installed; installing an empty stub so upstream's "
+        "unguarded `if is_cuda(): import deep_gemm` keeps working."
     )
     _install_import_stub(("deep_gemm",))

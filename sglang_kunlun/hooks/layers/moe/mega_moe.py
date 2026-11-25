@@ -105,8 +105,9 @@ def interleave_granularity() -> int:
         return max(1, int(gran))
     except Exception as exc:  # 老算子包没导出，或者 hydrax 根本 import 不起来
         logger.warning(
-            "MegaMoE 读不到 hydrax 的 MEGA_MOE_L1_INTERLEAVE_GRANULARITY（%s: %s），"
-            "回退到 %d。手动设置 SGLANG_KUNLUN_MEGA_MOE_INTERLEAVE_GRAN 覆盖默认值",
+            "MegaMoE cannot read MEGA_MOE_L1_INTERLEAVE_GRANULARITY from hydrax "
+            "(%s: %s); falling back to %d. Set "
+            "SGLANG_KUNLUN_MEGA_MOE_INTERLEAVE_GRAN to override.",
             type(exc).__name__, exc, _FALLBACK_INTERLEAVE_GRANULARITY,
         )
         return _FALLBACK_INTERLEAVE_GRANULARITY
@@ -246,6 +247,72 @@ def _moe_ep_world() -> Optional[int]:
             return None
 
 
+# Per-layer conversion detail is debug-only; one summary line is emitted when the
+# first symmetric buffer is built. That point is after every expert layer has been
+# loaded and it is reached on both the prefill and the decode server, so it does not
+# need a capture hook (the prefill server runs with --disable-cuda-graph).
+_CONVERTED: dict = {}
+_SKIPPED: dict = {}
+_SUMMARY_LOGGED = False
+_SKIP_WARNED = False
+
+
+def _note_convert(num_experts: int, local_experts: int, layer_world: int) -> None:
+    key = (num_experts, local_experts, layer_world)
+    _CONVERTED[key] = _CONVERTED.get(key, 0) + 1
+
+
+def _note_skip(reason: str, layer_id=None) -> None:
+    """Record a skip with its layer id: the summary has to say *which* layer was
+    skipped, otherwise acting on it means re-running with debug logging."""
+    _SKIPPED.setdefault(reason, []).append(layer_id)
+
+
+def _fmt_ids(ids) -> str:
+    """`[1, 2, 3, 7, None]` -> `"1-3,7,?"`."""
+    known = sorted(i for i in ids if isinstance(i, int))
+    unknown = len(ids) - len(known)
+    parts = []
+    for i in known:
+        if parts and parts[-1][1] == i - 1:
+            parts[-1][1] = i
+        else:
+            parts.append([i, i])
+    out = [str(a) if a == b else "%d-%d" % (a, b) for a, b in parts]
+    if unknown:
+        out.append("?" if unknown == 1 else "?x%d" % unknown)
+    return ",".join(out)
+
+
+def _log_conversion_summary() -> None:
+    """One line per rank describing what MegaMoE took over in this process.
+
+    Deliberately not rank-0-only: a rank that converted fewer layers than its
+    peers is the failure worth catching, and one line from rank 0 would hide it.
+    Eight lines still replace the 344 per-layer records.
+    """
+    global _SUMMARY_LOGGED
+    if _SUMMARY_LOGGED or not (_CONVERTED or _SKIPPED):
+        return
+    _SUMMARY_LOGGED = True
+    shapes = ", ".join(
+        "experts=%d local=%d ep=%d x%d" % (k[0], k[1], k[2], n)
+        for k, n in sorted(_CONVERTED.items())
+    )
+    skipped = ", ".join(
+        "%s x%d [layers %s]" % (reason, len(ids), _fmt_ids(ids))
+        for reason, ids in sorted(_SKIPPED.items())
+    )
+    logger.info(
+        "MegaMoE: converted %d layers (%s), interleave=%d, skipped %d%s",
+        sum(_CONVERTED.values()),
+        shapes or "none",
+        interleave_granularity(),
+        sum(len(v) for v in _SKIPPED.values()),
+        " (%s)" % skipped if skipped else "",
+    )
+
+
 def convert_layer_weights(layer) -> bool:
     """Rewrite one MoE layer's expert weights into the MegaMoE layout, in place.
 
@@ -262,14 +329,14 @@ def convert_layer_weights(layer) -> bool:
     """
     ok, why = mega_moe_reachable()
     if not ok:
-        logger.warning(
-            "MegaMoE 不转换权重（保持 moe_fc_v3 布局）：%s", why
-        )
+        _note_skip("unreachable", getattr(layer, "layer_id", None))
+        logger.warning("MegaMoE keeps the moe_fc_v3 layout (not converting): %s", why)
         return False
 
     num_experts = int(getattr(layer, "num_experts", 0) or 0)
     if num_experts < min_experts_for_mega():
-        logger.info(
+        _note_skip("below min_experts", getattr(layer, "layer_id", None))
+        logger.debug(
             "MegaMoE skips a %d-expert layer (threshold %d); it keeps the DeepEP "
             "path and the moe_fc_v3 weight layout",
             num_experts, min_experts_for_mega(),
@@ -284,12 +351,17 @@ def convert_layer_weights(layer) -> bool:
     local_experts = int(getattr(layer, "w13_weight_packed").shape[0])
     layer_world = max(1, num_experts // max(1, local_experts))
     if group_world is not None and layer_world != group_world:
-        logger.warning(
-            "MegaMoE 跳过这一层（%d experts，本 rank %d 个 ⇒ ep=%d），因为 MoE EP "
-            "group 只有 %d 个 rank：group 对不上会静默算错，这一层保持 DeepEP 和 "
-            "moe_fc_v3 布局",
-            num_experts, local_experts, layer_world, group_world,
-        )
+        global _SKIP_WARNED
+        _note_skip("ep group mismatch", getattr(layer, "layer_id", None))
+        if not _SKIP_WARNED:
+            _SKIP_WARNED = True
+            logger.warning(
+                "MegaMoE skips this layer (%d experts, %d local => ep=%d): the MoE EP "
+                "group has %d ranks. A group mismatch computes silently wrong output, "
+                "so the layer keeps DeepEP and the moe_fc_v3 layout. Further skips are "
+                "counted in the MegaMoE summary line.",
+                num_experts, local_experts, layer_world, group_world,
+            )
         return False
 
     for name, scale_name in (
@@ -319,17 +391,11 @@ def convert_layer_weights(layer) -> bool:
         scale.data = sf.contiguous()
 
     layer._mega_moe_layout = True
-    logger.info(
-        "MegaMoE 已转换一层：experts=%d（本 rank %d 个 ⇒ ep=%d），MoE EP group=%s",
+    _note_convert(num_experts, local_experts, layer_world)
+    logger.debug(
+        "MegaMoE converted a layer: experts=%d local=%d ep=%d moe_ep_group=%s",
         num_experts, local_experts, layer_world, group_world,
     )
-    if not getattr(convert_layer_weights, "_logged_gran", False):
-        convert_layer_weights._logged_gran = True
-        logger.info(
-            "MegaMoE weight layout: gate/up interleave granularity = %d "
-            "(from hydrax MEGA_MOE_L1_INTERLEAVE_GRANULARITY)",
-            interleave_granularity(),
-        )
     return True
 
 
@@ -370,10 +436,10 @@ def symm_buffer(
     # 不会报错、只会算错，所以这里宁可抛。
     if expected_world is not None and group.size() != expected_world:
         raise RuntimeError(
-            f"MegaMoE symmetric buffer: 这一层按权重推出的 EP 并行度是 "
-            f"{expected_world}（num_experts={num_experts}），但拿到的 MoE EP group "
-            f"只有 {group.size()} 个 rank。两者不一致就会算错；要么让这一层和 "
-            "target 用同一个 ep_size，要么先把 per-layer 的 group 传进来。"
+            f"MegaMoE symmetric buffer: this layer's weights imply ep={expected_world} "
+            f"(num_experts={num_experts}), but the MoE EP group has {group.size()} "
+            "ranks. A mismatch computes wrong output, so refuse instead: either give "
+            "this layer the same ep_size as the target, or pass in a per-layer group."
         )
 
     buf = get_symm_buffer(
@@ -387,8 +453,15 @@ def symm_buffer(
         use_fp8_dispatch=False,
     )
     _SYMM_BUFFERS[key] = buf
+    # Every expert layer is loaded before the first MoE call, so this is where the
+    # conversion summary is complete. Both lines are off the per-step path: the
+    # cached-buffer lookup above returns first on every later call.
+    _log_conversion_summary()
+    # Every rank logs this one: existing runbooks grep it to tell whether MegaMoE
+    # is active, and they do not all read rank 0's log.
     logger.info(
-        "MegaMoE symmetric buffer #%d: experts=%d topk=%d hidden=%d ffn=%d max_tokens=%d",
+        "MegaMoE symmetric buffer #%d: experts=%d topk=%d hidden=%d ffn=%d "
+        "max_tokens=%d",
         len(_SYMM_BUFFERS), num_experts, topk, hidden, intermediate,
         max_tokens_per_rank(),
     )

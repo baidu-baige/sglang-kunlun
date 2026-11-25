@@ -54,18 +54,20 @@ class KunlunVisionAttention(nn.Module):
 
         if envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get():
             raise NotImplementedError(
-                "KunlunVisionAttention 还不支持 SGLANG_VIT_ENABLE_CUDA_GRAPH；"
-                "该模式要求 caller 传 output_ws 并把 cu_seqlens 拆成三张张量"
+                "KunlunVisionAttention does not support SGLANG_VIT_ENABLE_CUDA_GRAPH "
+                "yet: that mode requires the caller to pass output_ws and to split "
+                "cu_seqlens into three tensors"
             )
         if kwargs.get("flatten_batch"):
             raise NotImplementedError(
-                "KunlunVisionAttention 只实现非 flatten 布局；"
-                "DeepSeek ViT 走的是 [b, s] 矩形布局，flatten_batch 为 False"
+                "KunlunVisionAttention only implements the non-flattened layout; "
+                "DeepSeek ViT uses the rectangular [b, s] layout with "
+                "flatten_batch=False"
             )
         if kwargs.get("softmax_in_single_precision"):
             raise NotImplementedError(
-                "KunlunVisionAttention 没有实现 softmax_in_single_precision "
-                "那条显式 fp32 路径"
+                "KunlunVisionAttention does not implement the explicit fp32 "
+                "softmax_in_single_precision path"
             )
         self.head_size = kwargs.get("head_dim")
         self.num_heads = kwargs.get("num_heads")
@@ -88,20 +90,21 @@ class KunlunVisionAttention(nn.Module):
         """forward"""
         if kwargs.get("output_ws") is not None:
             raise NotImplementedError(
-                "KunlunVisionAttention 不支持 output_ws（ViT CUDA graph 模式）"
+                "KunlunVisionAttention does not support output_ws (the ViT CUDA "
+                "graph mode)"
             )
         window = kwargs.get("window_size", (-1, -1))
         if window != (-1, -1) or kwargs.get("s_aux") is not None:
             # The kernel call below is full-context and non-causal; silently dropping either one
             # would compute wrong results.
             raise NotImplementedError(
-                "KunlunVisionAttention 不支持滑窗/sink：window_size=%s s_aux=%s"
-                % (window, kwargs.get("s_aux") is not None)
+                "KunlunVisionAttention does not support sliding window or sink: "
+                "window_size=%s s_aux=%s" % (window, kwargs.get("s_aux") is not None)
             )
         if isinstance(cu_seqlens, list):
             raise RuntimeError(
-                "KunlunVisionAttention 不支持 list 形式的 cu_seqlens："
-                "kunlun_ops.flash_attn_varlen_func 需要 CPU 侧的 cu_seqlens 元数据"
+                "KunlunVisionAttention does not support list-form cu_seqlens: "
+                "kunlun_ops.flash_attn_varlen_func needs host-side cu_seqlens metadata"
             )
 
         # Prefer metadata: DeepSeek ViT passes forward_metadata into every layer.
@@ -113,7 +116,7 @@ class KunlunVisionAttention(nn.Module):
         cu_seqlens = resolve_seqlens(cu_seqlens, bsz, seq_len, device=q.device)
         if cu_seqlens.device != q.device:
             raise RuntimeError(
-                "KunlunVisionAttention 要求 cu_seqlens 在 %s，实际在 %s"
+                "KunlunVisionAttention needs cu_seqlens on %s, got %s"
                 % (q.device, cu_seqlens.device)
             )
         # The kernel needs two copies of the offsets: device-side int32 for addressing, host-side for the
@@ -164,7 +167,7 @@ def allow_kunlun_mm_backend(original_fn, parser, *args, **kwargs):
             choices = getattr(action, "choices", None)
             if choices is not None and "kunlun" not in choices:
                 action.choices = list(choices) + ["kunlun"]
-                logger.info("已把 kunlun 加入 --mm-attention-backend 的 choices")
+                logger.info("added 'kunlun' to the --mm-attention-backend choices")
     return result
 
 
@@ -173,18 +176,19 @@ def install_kunlun_vision_backend() -> None:
     try:
         from sglang.srt.layers.attention import vision as vision_mod
     except Exception as e:  # noqa: BLE001 - must not stall startup when vision deps are missing
-        logger.warning("Kunlun vision backend: 无法 import vision 模块: %s", e)
+        logger.warning("Kunlun vision backend: cannot import the vision module: %s", e)
         return
     impl = getattr(vision_mod, "QKV_BACKEND_IMPL", None)
     if not isinstance(impl, dict):
         logger.warning(
-            "Kunlun vision backend: vision.QKV_BACKEND_IMPL 不存在（上游布局漂移？）"
+            "Kunlun vision backend: vision.QKV_BACKEND_IMPL is missing (upstream "
+            "layout drift?)"
         )
         return
     impl["kunlun"] = KunlunVisionAttention
     logger.info(
-        "Kunlun vision backend 已装到 QKV_BACKEND_IMPL[kunlun]（kunlun_ops "
-        "flash attention）；多模态加 --mm-attention-backend kunlun",
+        "Kunlun vision backend installed at QKV_BACKEND_IMPL[kunlun] (kunlun_ops "
+        "flash attention); pass --mm-attention-backend kunlun for multimodal",
     )
 
 

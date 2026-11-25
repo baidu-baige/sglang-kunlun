@@ -273,9 +273,11 @@ def align_dspark_quant_ignore_kunlun(original_fn, self, *args, **kwargs):
     ignore = getattr(quant_config, "ignore", None)
     if isinstance(ignore, list):
         if _quant_config_targets_draft_attn(quant_config):
-            logger.info(
-                "[DSPARK_QUANT_IGNORE] checkpoint 已量化 draft 的 wq_a/wkv，跳过补 ignore"
-            )
+            if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
+                logger.info(
+                    "[DSPARK_QUANT_IGNORE] checkpoint already quantizes the draft "
+                    "wq_a/wkv; not extending the ignore list"
+                )
         else:
             for pattern in _DSPARK_EXTRA_QUANT_IGNORE:
                 if pattern not in ignore:
@@ -369,7 +371,7 @@ def _attach_correction(model, stage_id: int, kind: str, weight: torch.Tensor) ->
     else:
         norm = stage.norm
         if isinstance(norm, _NormWithBlockCorrection):
-            raise RuntimeError("final_correction 被加载了两次")
+            raise RuntimeError("final_correction was loaded twice")
         stage.norm = _NormWithBlockCorrection(norm, weight)
 
 
@@ -385,7 +387,8 @@ def _strip_correction_blocks(model, weights):
         found.append(name)
     if found:
         logger.info(
-            "[DSPARK_R1] 已挂上 %d 个旋转补偿矩阵: %s", len(found), ", ".join(sorted(found))
+            "[DSPARK_R1] attached %d rotation-correction matrices: %s",
+            len(found), ", ".join(sorted(found)),
         )
 
 

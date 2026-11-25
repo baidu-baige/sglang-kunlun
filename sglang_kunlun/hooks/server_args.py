@@ -119,9 +119,10 @@ def _translate_megamoe_backend(server_args) -> None:
         server_args, "kunlun_megamoe_backend", moe_a2a_backend="deepep"
     )
     logger.info(
-        "moe_a2a_backend='megamoe'：Kunlun 的 MegaMoE 挂在 DeepEPMoE 的 forward 上，"
-        "所以内部按 'deepep' 解析（层类/ep_size=tp_size/deepep_mode 都沿用），"
-        "真正的 MoE all-to-all 由 MegaMoE 算子自己做，DeepEP 的 dispatch/combine 不会被调用。"
+        "moe_a2a_backend='megamoe' resolves to 'deepep' internally: Kunlun's MegaMoE "
+        "hangs off DeepEPMoE.forward, so the layer class, ep_size=tp_size and "
+        "deepep_mode are reused. The MoE all-to-all is done inside the MegaMoE op; "
+        "DeepEP dispatch/combine is never called."
     )
 
 

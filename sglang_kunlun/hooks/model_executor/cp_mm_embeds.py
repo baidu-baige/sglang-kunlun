@@ -121,8 +121,8 @@ def _cp_extend_with_mm_embeds(original_fn, self, forward_batch, kwargs):
         if not _warned:
             _warned = True
             logger.warning(
-                "[kunlun] CP extend 收到图片请求，但 %s 没有 _prepare_mm_embeddings，"
-                "图片特征仍会被丢掉",
+                "[kunlun] CP extend got an image request but %s has no "
+                "_prepare_mm_embeddings, so image features are still dropped",
                 type(model).__name__,
             )
         return original_fn(self, forward_batch, kwargs)
@@ -134,8 +134,8 @@ def _cp_extend_with_mm_embeds(original_fn, self, forward_batch, kwargs):
     if not _warned:
         _warned = True
         logger.info(
-            "[kunlun] CP extend：已为图片请求补上 mm input_embeds"
-            "（上游 _execute_extend_cp 只做 token 查表，图片特征会被丢掉）"
+            "[kunlun] CP extend: filled in mm input_embeds for image requests "
+            "(upstream _execute_extend_cp only does a token lookup and drops them)"
         )
     return _with_mm_ids_remapped(original_fn, self, forward_batch, kwargs, model)
 
@@ -174,8 +174,9 @@ def _with_mm_ids_remapped(original_fn, self, forward_batch, kwargs, model):
     if not _remap_warned:
         _remap_warned = True
         logger.info(
-            "[kunlun] CP extend：把 %d/%d 行 mm 哈希 id 改写成 image_token_id=%s"
-            "（补上上游 ForCausalLM.forward:5103 那一步，engram 与 VL 路由都依赖它）",
+            "[kunlun] CP extend: rewrote %d/%d mm hash ids to image_token_id=%s "
+            "(the step at upstream ForCausalLM.forward:5103; engram and the VL "
+            "routing bias both depend on it)",
             int(mask.sum().item()), int(ids.shape[0]), img_id,
         )
     forward_batch.input_ids = ids.masked_fill(mask, img_id)

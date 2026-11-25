@@ -289,9 +289,9 @@ def mqa_forward_global_head_layout_kunlun(
     # does not produce an AttnOutput).
     if defer_all_reduce:
         raise NotImplementedError(
-            "Kunlun MQA forward 无法把 wo_b 的 TP all-reduce 交给 MHC post 融合"
-            "（all_reduce_mhc_post_combine_norm 是 Blackwell/ROCm 专有 kernel），"
-            "defer_all_reduce=True 不支持。"
+            "Kunlun MQA forward cannot defer the wo_b TP all-reduce to the MHC post "
+            "fusion (all_reduce_mhc_post_combine_norm is a Blackwell/ROCm-only "
+            "kernel), so defer_all_reduce=True is unsupported."
         )
 
     attn_backend = get_attn_backend()

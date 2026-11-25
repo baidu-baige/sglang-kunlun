@@ -134,11 +134,11 @@ def chain_speculative_sampling_kunlun(
         except TypeError as exc:
             if "block_verification" in str(exc):
                 raise NotImplementedError(
-                    "昆仑尚未实现 block verification（Algorithm 2，"
-                    "arXiv:2403.10444）：XSpeedGate 的 "
-                    f"{_OP_NAME} 只做 classic chain rejection sampling，"
-                    "kernel_ops 里的 torch 兜底也还没接这个开关。"
-                    "请去掉 --speculative-use-block-verification。"
+                    "Kunlun does not implement block verification (Algorithm 2, "
+                    f"arXiv:2403.10444): XSpeedGate's {_OP_NAME} only does classic "
+                    "chain rejection sampling, and the torch fallback in kernel_ops "
+                    "has not wired up this flag either. Drop "
+                    "--speculative-use-block-verification."
                 ) from exc
             raise
 
