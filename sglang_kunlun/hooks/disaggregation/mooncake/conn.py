@@ -10,14 +10,13 @@ from __future__ import annotations
 
 import logging
 
+from sglang.srt.environ import envs
 from sglang.srt.plugins.hook_registry import HookType, plugin_hook
 
 from .. import ALIGNMENT_2M
 
-# mooncake's batch_register return codes we have to tell apart (seen in its own
-# log via MC_LOG_DIR): -7 = "Transfer Engine does not support overlapped memory region", i.e. the range is already covered by an earlier MR, which is a no-op
-# rather than a loss; -202 = ibv_reg_mr "Cannot allocate memory" for the
-# 2MiB-expanded range, which the exact-range retry below recovers.
+# Mooncake rejects overlapping MRs with -7. An overlap may leave some bytes
+# of the requested buffer outside all registered regions.
 _MC_RC_OVERLAPPED = -7
 
 logger = logging.getLogger(__name__)
@@ -40,68 +39,48 @@ def _remember(engine, lo: int, hi: int) -> None:
     _REGISTERED.setdefault(id(engine), []).append((lo, hi))
 
 
-def _register_region(engine, ptr, length):
-    """Register one buffer with a 2MiB-aligned start and length.
+def _try_register(engine, ptr: int, length: int):
+    try:
+        rc = engine.batch_register([ptr], [length])
+    except Exception as exc:  # noqa: BLE001
+        return exc
+    if rc == 0 or rc is None:
+        _remember(engine, ptr, ptr + length)
+    return rc
 
-    The start is rounded *down* and the clipped prefix added back to the length,
-    so the registered range always covers the original buffer; mooncake
-    addresses are absolute, so the semantics do not change.
-    """
-    p0 = int(ptr)
-    base = p0 - (p0 % ALIGNMENT_2M)
-    span = int(length) + (p0 - base)
-    span = (span + ALIGNMENT_2M - 1) // ALIGNMENT_2M * ALIGNMENT_2M
-    try:
-        rc = engine.batch_register([base], [span])
-        if rc == 0 or rc is None:
-            _remember(engine, base, base + span)
-            return 0
-        if rc == _MC_RC_OVERLAPPED:
-            # KUNLUN_FIX(ERNIE55 1123): do not take -7 on faith. If an earlier MR
-            # covers this buffer, it is a real no-op; if it does not, the buffer has
-            # no resolvable segment and every peer write into it fails -- which is
-            # how greedy draft "broke" the PD aux transfer: it shifts the host-side
-            # allocation layout, so a metadata buffer lands in a 2MiB page whose
-            # registration was swallowed as overlapped without covering it.
-            if _covered(engine, p0, p0 + int(length)):
-                return 0
-            logger.warning(
-                "kunlun mooncake: overlapped rc=-7 for ptr=0x%x len=%d is NOT covered "
-                "by an earlier MR; retrying with the exact range",
-                p0,
-                int(length),
+
+def _register_region(engine, ptr, length, *, align: bool = True) -> bool:
+    """Register an entire buffer or verify an existing MR contains it."""
+    ptr, length = int(ptr), int(length)
+    end = ptr + length
+    if _covered(engine, ptr, end):
+        return True
+
+    aligned_rc = None
+    if align:
+        base = ptr - ptr % ALIGNMENT_2M
+        span = (end - base + ALIGNMENT_2M - 1) // ALIGNMENT_2M * ALIGNMENT_2M
+        aligned_rc = _try_register(engine, base, span)
+        if aligned_rc == 0 or aligned_rc is None:
+            return True
+        if (base, span) == (ptr, length):
+            logger.error(
+                "kunlun mooncake: register ptr=0x%x len=%d failed rc=%s",
+                ptr, length, aligned_rc,
             )
-    except Exception as exc:  # noqa: BLE001
-        rc = exc
-    # KUNLUN_FIX(ERNIE55 1121): when the 2MiB-expanded range is refused, retry with
-    # the exact buffer range. A real-PD run on 1121 lost 7-9 regions per rank this
-    # way (only an INFO summary was logged, so it was invisible): the lost ones are
-    # the low-address host-side aux/state regions, and the prefill side then cannot
-    # find a buffer for those addresses -> "Failed to get segment descriptor" plus a
-    # full metadata dump on P, and "Failed to get kvcache from prefill instance, it
-    # might be dead" on D, for every request whose KV lands there. The 2MiB
-    # alignment is a device-memory requirement, so registering host memory with its
-    # exact range is safe. Log both attempts: the rc tells us why the aligned one
-    # was refused.
-    try:
-        rc2 = engine.batch_register([p0], [int(length)])
-    except Exception as exc:  # noqa: BLE001
-        rc2 = exc
-    ok2 = rc2 == 0 or rc2 is None or rc2 == _MC_RC_OVERLAPPED
-    if ok2:
-        _remember(engine, p0, p0 + int(length))
-    logger.warning(
-        "kunlun mooncake: aligned register base=0x%x span=%d rc=%s -> exact "
-        "ptr=0x%x len=%d rc=%s (%s)",
-        base,
-        span,
-        rc,
-        p0,
-        int(length),
-        rc2,
-        "recovered" if ok2 else "still failed",
-    )
-    return 0 if ok2 else 1
+            return False
+
+    exact_rc = _try_register(engine, ptr, length)
+    ok = exact_rc == 0 or exact_rc is None
+    if exact_rc == _MC_RC_OVERLAPPED:
+        ok = _covered(engine, ptr, end)
+    if aligned_rc is not None or not ok:
+        log = logger.warning if ok else logger.error
+        log(
+            "kunlun mooncake: register ptr=0x%x len=%d aligned_rc=%s exact_rc=%s covered=%s",
+            ptr, length, aligned_rc, exact_rc, ok,
+        )
+    return ok
 
 
 @plugin_hook(
@@ -117,10 +96,19 @@ def register_buffer_to_engine_kunlun(self):
     resolve the remote address (``cannot get mmapped addr`` -> ``Failed to send
     kv chunk``). One at a time isolates failures.
     """
-    ok = fail = 0
-    for ptr, length in self._registerable_regions():
-        if _register_region(self.engine, ptr, length) == 0:
-            ok += 1
-        else:
-            fail += 1
+    # MetadataBuffers uses CPU tensors for RDMA. Aligning these small host
+    # allocations can overlap the next buffer without covering its far end.
+    # INTRA_NODE_NVLINK can allocate aux tensors on the device.
+    host_aux = set()
+    if envs.SGLANG_MOONCAKE_CUSTOM_MEM_POOL.get() != "INTRA_NODE_NVLINK":
+        host_aux = set(zip(self.kv_args.aux_data_ptrs, self.kv_args.aux_data_lens))
+    regions = self._registerable_regions()
+    regions = sorted(regions, key=lambda region: region not in host_aux)
+    ok = sum(
+        _register_region(self.engine, ptr, length, align=(ptr, length) not in host_aux)
+        for ptr, length in regions
+    )
+    fail = len(regions) - ok
     logger.info("kunlun mooncake: per-buffer registration ok=%d fail=%d", ok, fail)
+    if fail:
+        raise RuntimeError(f"Mooncake could not register {fail} required KV or metadata buffers")
