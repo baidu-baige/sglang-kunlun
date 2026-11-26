@@ -513,6 +513,12 @@ def _kunlun_pre_shim() -> None:
         pass
 
     try:
+        from sglang_kunlun.bootstrap import sse_ascii_compat
+        sse_ascii_compat.install()
+    except Exception:
+        logger.warning("Kunlun: sse_ascii_compat installation failed", exc_info=True)
+
+    try:
         import triton.runtime.driver as _driver_cfg
     except Exception:
         return

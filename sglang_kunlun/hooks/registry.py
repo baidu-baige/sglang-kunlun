@@ -33,6 +33,7 @@ HOOK_MODULES = (
     "sglang_kunlun.hooks.ragged_draft_extend",
     "sglang_kunlun.hooks.function_call",
     "sglang_kunlun.hooks.parser",
+    "sglang_kunlun.hooks.entrypoints",
 )
 
 # Diagnostics live outside ``sglang_kunlun``. They register last so that no
