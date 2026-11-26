@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from typing import Any, AsyncGenerator
 
@@ -54,6 +55,16 @@ def is_empty_sse_data_frame(chunk: str | bytes) -> bool:
     return False
 
 
+def _is_enabled() -> bool:
+    """Whether the ASCII/empty-frame shim is active; off only when explicitly disabled.
+
+    ``SGLANG_KUNLUN_ASCII_SSE=0`` restores upstream's frames verbatim, which is the
+    only way to tell an escaping bug apart from a genuine payload difference.
+    """
+    val = os.environ.get("SGLANG_KUNLUN_ASCII_SSE", "1").strip().lower()
+    return val not in ("0", "false", "no", "off")
+
+
 @plugin_hook(
     "sglang.srt.entrypoints.openai.sse_utils.build_sse_content",
     type=HookType.AROUND,
@@ -61,7 +72,9 @@ def is_empty_sse_data_frame(chunk: str | bytes) -> bool:
 def build_sse_content_ascii(original_fn, *args, **kwargs) -> str:
     """Escape non-ASCII characters in SSE content strings."""
     res = original_fn(*args, **kwargs)
-    return ensure_ascii_sse_str(res) if isinstance(res, str) else res
+    if not _is_enabled() or not isinstance(res, str):
+        return res
+    return ensure_ascii_sse_str(res)
 
 
 @plugin_hook(
@@ -97,7 +110,8 @@ async def _filter_sse_stream(
 )
 def generate_chat_stream_ascii(original_fn, self, *args, **kwargs):
     """Wrap OpenAI chat SSE generator with ASCII escaping and empty-frame filtering."""
-    return _filter_sse_stream(original_fn(self, *args, **kwargs))
+    stream = original_fn(self, *args, **kwargs)
+    return _filter_sse_stream(stream) if _is_enabled() else stream
 
 
 @plugin_hook(
@@ -106,4 +120,5 @@ def generate_chat_stream_ascii(original_fn, self, *args, **kwargs):
 )
 def generate_completion_stream_ascii(original_fn, self, *args, **kwargs):
     """Wrap OpenAI completion SSE generator with ASCII escaping and empty-frame filtering."""
-    return _filter_sse_stream(original_fn(self, *args, **kwargs))
+    stream = original_fn(self, *args, **kwargs)
+    return _filter_sse_stream(stream) if _is_enabled() else stream
