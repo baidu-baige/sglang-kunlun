@@ -16,10 +16,10 @@ frequently straddles a TCP read boundary, crashing the client with::
     unexpected end of data
 
 Escaping all non-ASCII code points (``>= 0x80``) in outgoing SSE ``data:`` JSON
-frames to standard RFC 8259 ``\uXXXX`` (or UTF-16 surrogate pairs for non-BMP
+frames to standard RFC 8259 (or UTF-16 surrogate pairs for non-BMP
 code points) guarantees every wire byte in the SSE stream is ``< 0x7f``. No TCP
 segment boundary can ever split a multi-byte UTF-8 sequence, while every
-compliant ``json.loads()`` consumer decodes the ``\uXXXX`` escapes back to the
+compliant ``json.loads()`` consumer decodes the escapes back to the
 exact original Unicode string transparently.
 
 In addition, empty ``data:`` SSE frames (``"data:\n\n"`` / ``"data: \n\n"``)
@@ -56,14 +56,14 @@ def _escape_char_to_json_ascii(match: re.Match[str]) -> str:
 
 
 def ensure_ascii_sse_str(chunk: str) -> str:
-    """Escape non-ASCII characters in an SSE ``str`` frame using JSON ``\uXXXX``."""
+    """Escape non-ASCII characters in an SSE ``str`` frame using JSON."""
     if not chunk or chunk.isascii():
         return chunk
     return _NON_ASCII_STR_RE.sub(_escape_char_to_json_ascii, chunk)
 
 
 def ensure_ascii_sse_bytes(chunk: bytes) -> bytes:
-    """Escape non-ASCII UTF-8 sequences in an SSE ``bytes`` frame using JSON ``\uXXXX``."""
+    """Escape non-ASCII UTF-8 sequences in an SSE ``bytes`` frame using JSON."""
     if not chunk or _NON_ASCII_BYTES_RE.search(chunk) is None:
         return chunk
     text = chunk.decode("utf-8", errors="replace")
