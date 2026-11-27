@@ -285,7 +285,7 @@ def align_dspark_quant_ignore_kunlun(original_fn, self, *args, **kwargs):
 
 
 @plugin_hook(
-    "sglang.srt.models.deepseek_v4_dspark.DSparkV4Stage.__init__",
+    "sglang.srt.models.deepseek_v4_dspark.DSparkV4StageMixin.__init__",
     type=HookType.AROUND,
 )
 def align_dspark_stage_prefix_kunlun(original_fn, self, *args, **kwargs):
@@ -391,50 +391,23 @@ def _strip_correction_blocks(model, weights):
 
 @plugin_hook(
     "sglang.srt.models.deepseek_v4_dspark.DeepseekV4ForCausalLMDSpark."
-    "write_target_hidden_kv",
-    type=HookType.REPLACE,
+    "project_commit_kv",
+    type=HookType.AROUND,
 )
-def write_target_hidden_kv_with_correction_kunlun(
-    self, *, main_hidden, swa_loc, positions, pool
+def project_commit_kv_with_correction_kunlun(
+    original_fn, self, *, main_hidden, pool
 ):
-    """写 target hidden 的 KV 时按 stage 施加 context_correction。
-
-    这条路径的输入是 main_x（走 main_proj + main_norm，**没有 attn_norm**），所以要撤掉
-    折进旋转后 wkv 的 attn_norm gamma、重新施加 main_norm gamma，即
-    C_k = Q @ diag(gamma_main_norm / gamma_attn_norm_k) @ Q.T。每个 stage 的 C_k 不同，
-    而上游 ``CommitKvProj.execute`` 是三个 stage 共享一个 main_x 的融合实现，用不了；
-    有补偿时退回逐 stage 投影（复用已有的 ``kv_proj_only``），没有补偿时保持融合路径。
-    """
-    from sglang.kernels.ops.speculative.dspark.dspark_draft_model import CommitKvProj
-
-    main_x = self.project_target_hidden(main_hidden)
-    swa_loc = swa_loc.to(torch.int32)
+    """Apply per-stage context_correction before projecting DSpark commit KV."""
     corrections = [getattr(stage, "context_correction", None) for stage in self.stages]
-    if any(corr is not None for corr in corrections):
-        kvs = [
-            stage.self_attn.kv_proj_only(
-                main_x
-                if corr is None
-                else apply_block_correction(main_x, corr.blocks)
-            )
-            for stage, corr in zip(self.stages, corrections)
-        ]
-    else:
-        kvs = CommitKvProj.execute(
-            main_x=main_x,
-            wkv_linears=[stage.self_attn.wkv for stage in self.stages],
+    if not any(corr is not None for corr in corrections):
+        return original_fn(self, main_hidden=main_hidden, pool=pool)
+    main_x = self.project_target_hidden(main_hidden)
+    return [
+        stage.self_attn.kv_proj_only(
+            main_x if corr is None else apply_block_correction(main_x, corr.blocks)
         )
-    for stage, kv in zip(self.stages, kvs):
-        attn = stage.self_attn
-        pool.set_swa_key_buffer_radix_fused_norm_rope(
-            layer_id=attn.layer_id,
-            swa_loc=swa_loc,
-            kv=kv,
-            kv_weight=attn.kv_norm.weight.data,
-            eps=attn.eps,
-            freqs_cis=attn.freqs_cis,
-            positions=positions,
-        )
+        for stage, corr in zip(self.stages, corrections)
+    ]
 
 
 @plugin_hook(

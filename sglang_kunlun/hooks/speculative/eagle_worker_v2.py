@@ -63,26 +63,24 @@ def _dew_report(ms, bs):
     type=HookType.AROUND,
 )
 def _draft_extend_for_decode_kunlun(
-    original_fn, self, batch, batch_result, *, kv_loc_plan=None
+    original_fn, self, batch, batch_result, *, iteration_ids=None, **kwargs
 ):
-    # 0.5.22 added the keyword-only ``kv_loc_plan`` (the iteration's KVLocPlan,
-    # built by the draft and passed on as ``verify_input.kv_loc_plan``); this
-    # wrapper only patches ``skip_attn_backend_init``, so mirror the parameter
-    # and hand it to the original untouched.
     original_forward = self.draft_runner.forward
 
-    def patched_forward(*args, **kwargs):
+    def patched_forward(*args, **fkwargs):
         """Patched forward that ensures skip_attn_backend_init is False."""
-        if not kwargs.get("skip_attn_backend_init", False):
-            return original_forward(*args, **kwargs)
-        kwargs = dict(kwargs)
-        kwargs["skip_attn_backend_init"] = False
-        return original_forward(*args, **kwargs)
+        if not fkwargs.get("skip_attn_backend_init", False):
+            return original_forward(*args, **fkwargs)
+        fkwargs = dict(fkwargs)
+        fkwargs["skip_attn_backend_init"] = False
+        return original_forward(*args, **fkwargs)
 
     self.draft_runner.forward = patched_forward
     _t0 = time.perf_counter()
     try:
-        return original_fn(self, batch, batch_result, kv_loc_plan=kv_loc_plan)
+        return original_fn(
+            self, batch, batch_result, iteration_ids=iteration_ids, **kwargs
+        )
     finally:
         self.draft_runner.forward = original_forward
         if _DEW_ON:

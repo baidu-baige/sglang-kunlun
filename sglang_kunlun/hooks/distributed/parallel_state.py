@@ -54,17 +54,9 @@ def kunlun_init_model_parallel_group(
     backend: str,
     use_pynccl: Optional[bool] = None,
     use_custom_allreduce: Optional[bool] = None,
+    use_quick_allreduce: Optional[bool] = None,
     use_message_queue_broadcaster: bool = False,
     group_name: Optional[str] = None,
-    # 0.5.22 renamed this parameter: ``use_mscclpp_allreduce`` -> ``use_mscclpp``.
-    # The rename goes all the way down: the module default is now
-    # ``_ENABLE_MSCCLPP`` (was ``_ENABLE_MSCCLPP_ALL_REDUCE``) and
-    # ``GroupCoordinator.__init__`` takes ``use_mscclpp`` (was ``use_pymscclpp``).
-    # No in-tree caller passes it by keyword (every ``init_model_parallel_group``
-    # call site omits it, see parallel_state.py:2681/2697/2721), so the rename
-    # only matters for this body — but the old name would have made both the
-    # ``from ... import _ENABLE_MSCCLPP_ALL_REDUCE`` and the
-    # ``use_pymscclpp=`` kwarg fail.
     use_mscclpp: Optional[bool] = None,
     use_torch_symm_mem_allreduce: Optional[bool] = None,
     recovered_rank: bool = False,
@@ -72,6 +64,7 @@ def kunlun_init_model_parallel_group(
     max_world_size: Optional[int] = None,
 ):
     """Kunlun: init GroupCoordinator with XPU/HPU communicators."""
+    del use_quick_allreduce
     from sglang.srt.distributed.parallel_state import (
         _ENABLE_CUSTOM_ALL_REDUCE,
         _ENABLE_MSCCLPP,
@@ -93,12 +86,10 @@ def kunlun_init_model_parallel_group(
         use_pynccl=False,
         use_mscclpp=use_mscclpp,
         use_custom_allreduce=use_custom_allreduce,
+        use_quick_allreduce=False,
         use_torch_symm_mem_all_reduce=use_torch_symm_mem_allreduce,
         use_hpu_communicator=True,
         use_xpu_communicator=True,
-        # 0.5.23 dropped ``use_npu_communicator`` from both
-        # ``GroupCoordinator.__init__`` and upstream's own call here. Passing it
-        # is a TypeError on every rank during scheduler init.
         use_message_queue_broadcaster=use_message_queue_broadcaster,
         group_name=group_name,
         recovered_rank=recovered_rank,

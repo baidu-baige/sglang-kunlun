@@ -183,6 +183,7 @@ def prepare_for_draft_extend_kunlun(
     draft_model_runner,
     cuda_graph_runner,
     *,
+    iteration_ids=None,
     kv_loc_plan=None,
     write_cols=None,
 ):
@@ -265,16 +266,10 @@ def prepare_for_draft_extend_kunlun(
         else CaptureHiddenMode.FULL
     )
 
-    # 0.5.22 made the iteration's KV write window explicit: the draft builds a
-    # ``KVLocPlan`` and verify / draft extend bind the *same* plan through
-    # ``ForwardBatch.init_new(kv_loc_plan=..., write_cols=...)`` instead of each
-    # forward re-deriving its slots. Honour it when the caller has a plan;
-    # ``write_cols`` names the columns of that window this forward writes (the
-    # accepted-only flat index on the compacted path). With no plan the call is
-    # byte-for-byte the 0.5.19 one and ``init_new`` builds its own plan.
     plan_kwargs = {}
-    if kv_loc_plan is not None:
-        plan_kwargs["kv_loc_plan"] = kv_loc_plan
+    resolved_plan = iteration_ids if iteration_ids is not None else kv_loc_plan
+    if resolved_plan is not None:
+        plan_kwargs["iteration_ids"] = resolved_plan
         plan_kwargs["write_cols"] = write_cols
     forward_batch = ForwardBatch.init_new(
         batch,
@@ -440,7 +435,8 @@ def capture_cuda_graphs_kunlun(self):
     capture_bs, _ = upstream.get_batch_sizes_to_capture(self.draft_runner)
 
     device_to_draft_runner = {
-        "npu": upstream.EAGLEDraftNpuGraphRunner,
+        "xpu": upstream.EAGLEDraftCudaGraphRunner,
+        "npu": upstream.EAGLEDraftCudaGraphRunner,
         "cuda": upstream.EAGLEDraftCudaGraphRunner,
         "musa": upstream.EAGLEDraftCudaGraphRunner,
     }
@@ -473,9 +469,10 @@ def capture_cuda_graphs_kunlun(self):
         )
 
     device_to_extend_runner = {
-        "npu": upstream.EAGLEDraftExtendNpuGraphRunner,
+        "xpu": upstream.EAGLEDraftExtendCudaGraphRunner,
+        "npu": upstream.EAGLEDraftExtendCudaGraphRunner,
         "cuda": upstream.EAGLEDraftExtendCudaGraphRunner,
-        "musa": upstream.EAGLEDraftCudaGraphRunner,
+        "musa": upstream.EAGLEDraftExtendCudaGraphRunner,
     }
     supports_hip_aiter = False
     if upstream._is_hip:
@@ -617,10 +614,16 @@ def correct_draft_input_hidden(worker, batch_result):
     "sglang.srt.speculative.eagle_worker_v2.EagleDraftWorker._draft_extend_for_decode",
     type=HookType.REPLACE,
 )
-def draft_extend_for_decode_kunlun(self, batch, batch_result, *, kv_loc_plan=None):
+def draft_extend_for_decode_kunlun(
+    self, batch, batch_result, *, iteration_ids=None, kv_loc_plan=None
+):
     """Compact accepted request prefixes for synchronous DSV4 draft extend."""
     _dh("g0")
     import sglang.srt.speculative.eagle_worker_v2 as upstream
+
+    if getattr(self, "draft_runtime", None) is not None:
+        self.draft_runtime.note_draft_extend()
+    resolved_plan = iteration_ids if iteration_ids is not None else kv_loc_plan
 
     # GLM-5.3's MTP input correction (QuaRot/R1 compensation for the draft's
     # input hidden, ``model.norm.mtp_input_correction.blocks``) is attached to
@@ -676,15 +679,12 @@ def draft_extend_for_decode_kunlun(self, batch, batch_result, *, kv_loc_plan=Non
         # Full-width path: this forward writes the plan's whole window.
         write_cols = None
 
-    if kv_loc_plan is not None:
-        # The cols index above addresses the window as [bs, num_draft_tokens];
-        # a plan whose window is shaped differently would silently bind the
-        # wrong slots, so refuse it here instead of corrupting the draft KV.
-        window = kv_loc_plan.write_virtual
+    if resolved_plan is not None:
+        window = resolved_plan.write_virtual
         expected = len(batch.seq_lens) * self.speculative_num_draft_tokens
         if window is not None and window.numel() != expected:
             raise RuntimeError(
-                "kunlun draft-extend: kv_loc_plan window does not match the "
+                "kunlun draft-extend: iteration_ids window does not match the "
                 f"verify window (plan={window.numel()}, expected={expected}, "
                 f"batch_size={len(batch.seq_lens)}, "
                 f"num_draft_tokens={self.speculative_num_draft_tokens})"
@@ -708,7 +708,7 @@ def draft_extend_for_decode_kunlun(self, batch, batch_result, *, kv_loc_plan=Non
             self.speculative_num_draft_tokens,
             self.draft_runner,
             self.cuda_graph_runner_for_draft_extend,
-            kv_loc_plan=kv_loc_plan,
+            iteration_ids=resolved_plan,
             write_cols=write_cols,
         )
     _dh("g2")

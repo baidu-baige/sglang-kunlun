@@ -8,6 +8,7 @@ import importlib as _importlib
 from sglang.srt.plugins.hook_registry import HookType, plugin_hook
 
 _importlib.import_module("sglang.srt.layers.vocab_parallel_embedding")
+_importlib.import_module("sglang.srt.layers.rotary_embedding.base")
 
 
 @plugin_hook(

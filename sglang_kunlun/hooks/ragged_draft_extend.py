@@ -42,6 +42,7 @@ def build_ragged_draft_extend_metadata_kunlun(
     *,
     max_seq_len_override=None,
     use_prefill_cuda_graph: bool = False,
+    real_num_tokens=None,
 ):
     """Build compact per-token metadata for eager ragged Draft Extend."""
     if not getattr(forward_batch, "_kunlun_ragged_draft_extend", False):
@@ -50,6 +51,7 @@ def build_ragged_draft_extend_metadata_kunlun(
             forward_batch,
             max_seq_len_override=max_seq_len_override,
             use_prefill_cuda_graph=use_prefill_cuda_graph,
+            real_num_tokens=real_num_tokens,
         )
 
     from sglang.srt.layers.attention import deepseek_v4_backend as upstream
@@ -61,6 +63,7 @@ def build_ragged_draft_extend_metadata_kunlun(
             forward_batch,
             max_seq_len_override=max_seq_len_override,
             use_prefill_cuda_graph=use_prefill_cuda_graph,
+            real_num_tokens=real_num_tokens,
         )
     if use_prefill_cuda_graph:
         raise ValueError("ragged Draft Extend metadata cannot use a fixed-width graph")
@@ -76,7 +79,10 @@ def build_ragged_draft_extend_metadata_kunlun(
         and extend_seq_lens_cpu is not None
     )
     assert self.req_to_token_pool.req_to_token is self.req_to_token
-    assert self.swa_page_size % upstream.SWA_WINDOW == 0 and self.page_size % 128 == 0
+    swa_page_size = getattr(
+        self, "swa_page_size", getattr(self.token_to_kv_pool, "swa_page_size", 64)
+    )
+    assert swa_page_size % upstream.SWA_WINDOW == 0 and self.page_size % 128 == 0
 
     if max_seq_len_override is None:
         max_seq_len_override = getattr(forward_batch, "max_seq_len_override", None)

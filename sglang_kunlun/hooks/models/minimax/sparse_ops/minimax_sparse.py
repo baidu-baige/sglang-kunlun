@@ -64,37 +64,18 @@ def minimax_sparse_prefill_kunlun(
     idx_q_scale: Optional[float] = None,
     idx_k_scale: Optional[float] = None,
     idx_v_scale: Optional[float] = None,
-    # 0.5.22 在末尾追加了 5 个形参，``MiniMaxSparseAttnBackend._forward_prefill``
-    # （``srt/layers/attention/minimax_sparse_backend.py:1609``）**全部以关键字
-    # 无条件传入**，所以这里必须逐个镜像，否则每次 prefill 直接 TypeError。
     cached_topk_idx: Optional[torch.Tensor] = None,
     return_topk_idx: bool = False,
     loc_mapping: Optional[torch.Tensor] = None,
     page_size: int = 1,
     seq_lens_cpu: Optional[torch.Tensor] = None,
+    out_quant: str = "",
 ):
-    """Kunlun REPLACE hook，替换上游 ``minimax_sparse_prefill``。
-
-    流程与上游一致：index 分支（block score + top-k）-> 仅当 index head 多于
-    kv head 时做 top-k 归约 -> main 稀疏注意力，返回 ``(idx_o, o)``。
-    Kunlun 无 MSA 后端，``use_msa=True`` 直接抛异常。
-
-    0.5.22 新增形参的处理（语义见上游 docstring 与 minimax_sparse.py:118-290）：
-
-    * ``cached_topk_idx`` / ``return_topk_idx``：index top-k 复用。源层算完后用
-      ``return_topk_idx=True`` 把归约后的 top-k 作为第三个返回值交给 backend 缓存，
-      同组的 skip 层再用 ``cached_topk_idx`` 传回来，跳过 Step 1 + Step 2。
-      纯调度逻辑、与算子无关，这里照搬实现。
-    * ``page_size``：上游转发给 ``flash_prefill_with_topk_index``。Kunlun 的 leaf
-      不收这个参数，而是从 ``_get_metadata_and_page_size()``（即
-      ``backend.page_size``）自取——和 backend 传进来的 ``self.page_size`` 同源，
-      故此处接收但不转发。
-    * ``seq_lens_cpu``：上游只给 env 门控的 ROCm gfx95 Gluon prefill 路径用
-      （sync-free scratch page 定容），Kunlun 没有该路径，接收但不使用。
-    * ``loc_mapping``：HiSparse 的 pool slot 重映射表，上游一路传到
-      ``flash_prefill_with_gqa_share_sparse``。Kunlun 的 main leaf 没有这个入参，
-      静默忽略会读错 KV 页，故非 None 时显式拒绝。
-    """
+    """Kunlun REPLACE hook for minimax_sparse_prefill."""
+    if out_quant:
+        raise NotImplementedError(
+            f"Kunlun MiniMax prefill does not support out_quant={out_quant!r}"
+        )
     if loc_mapping is not None:
         raise NotImplementedError(
             "Kunlun MiniMax prefill does not implement the HiSparse loc_mapping "
@@ -223,42 +204,23 @@ def minimax_sparse_decode_kunlun(
     idx_q_scale: Optional[float] = None,
     idx_k_scale: Optional[float] = None,
     idx_v_scale: Optional[float] = None,
-    # 0.5.22 在末尾追加了 5 个形参，``MiniMaxSparseAttnBackend._forward_decode``
-    # （``srt/layers/attention/minimax_sparse_backend.py:1811``）**全部以关键字
-    # 无条件传入**，所以这里必须逐个镜像，否则每次 decode 直接 TypeError。
     cached_topk_idx: Optional[torch.Tensor] = None,
     topk_out: Optional[torch.Tensor] = None,
     hisparse_swap_in_fn: Optional[Callable] = None,
     indexer_cp=None,
     packed_queries: int = 1,
+    verify_num_draft: Optional[int] = None,
+    out_quant: str = "",
 ) -> Tuple[Optional[torch.Tensor], torch.Tensor]:
-    """Kunlun REPLACE hook，替换上游 ``minimax_sparse_decode``。
-
-    流程与上游一致：decode index 分支（block score + top-k）-> 走
-    dense-main-attn 回调，或仅当 index head 多于 kv head 时做 top-k 归约后走
-    main 稀疏注意力，返回 ``(idx_o, o)``。Kunlun 无 MSA 后端，``use_msa=True``
-    直接抛异常。
-
-    0.5.22 新增形参的处理（语义见上游 minimax_sparse.py:330-420）：
-
-    * ``cached_topk_idx`` / ``topk_out``：decode 侧的 index top-k 复用。组内源层
-      传 ``topk_out``（一块地址固定的持久 buffer，CUDA-graph 安全），把归约后的
-      top-k ``copy_`` 进去；skip 层把同一 buffer 当 ``cached_topk_idx`` 传回来，
-      跳过 Step 1 + Step 2。纯调度逻辑、与算子无关，这里照搬实现（含上游那条
-      shape 校验与 dense-main 互斥断言）。
-    * ``hisparse_swap_in_fn``：HiSparse 的换入回调，上游用它的返回值
-      ``hisparse_slots`` 替换 main leaf 的 KV 寻址。Kunlun 的 main leaf 没有这个
-      入参，忽略会读错 KV 页，故非 None 时显式拒绝。
-    * ``indexer_cp``：context-parallel 版 indexer（``MiniMaxIndexerCP``），在它
-      ``supports(...)`` 且一串硬条件成立时整体顶替 Step 1。Kunlun 的 indexer 没有
-      CP 实现，故只在上游真会选它的那套门槛下拒绝；``supports()`` 为假时上游也走
-      普通 indexer，这里同样继续往下走。
-    * ``packed_queries``：EAGLE verify 时每个 request 的 draft 行是连续排布的行数。
-      上游**只**把它交给 ``indexer_cp``（minimax_sparse.py:367），``indexer_cp``
-      为 None 时它在上游没有任何作用，普通 indexer 仍按逐行语义选块。因此这里接收
-      但不使用：唯一真正消费它的路径已被上面的 ``indexer_cp`` 门槛拒掉，额外再拒
-      反而会打断 0.5.19 下本来能跑的 verify。
-    """
+    """Kunlun REPLACE hook for minimax_sparse_decode."""
+    if out_quant:
+        raise NotImplementedError(
+            f"Kunlun MiniMax decode does not support out_quant={out_quant!r}"
+        )
+    if verify_num_draft is not None and verify_num_draft > 1:
+        raise NotImplementedError(
+            f"Kunlun MiniMax decode does not support verify_num_draft={verify_num_draft}"
+        )
     if hisparse_swap_in_fn is not None:
         raise NotImplementedError(
             "Kunlun MiniMax decode does not implement the HiSparse swap-in path "

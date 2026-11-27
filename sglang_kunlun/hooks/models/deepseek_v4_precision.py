@@ -33,7 +33,7 @@ _MLA_BMM_KEEP_BF16 = get_bool_env_var("KUNLUN_MLA_BMM_BF16")
 # Golden keeps this hook disabled so the upstream Torch hc_pre runs and the
 # mHC post/comb stay fp32; the Kunlun fused hc_pre returns fp16.
 @plugin_hook(
-    "sglang.srt.models.deepseek_v4.DeepseekV4DecoderLayer.hc_pre",
+    "sglang.srt.models.deepseek_v4.DeepseekV4DecoderLayerBase.hc_pre",
     type=HookType.REPLACE,
 )
 def hc_pre_reference_sinkhorn_kunlun(
@@ -74,7 +74,7 @@ def hc_pre_reference_sinkhorn_kunlun(
 
 
 @plugin_hook(
-    "sglang.srt.models.deepseek_v4.DeepseekV4DecoderLayer.hc_post",
+    "sglang.srt.models.deepseek_v4.DeepseekV4DecoderLayerBase.hc_post",
     type=HookType.REPLACE,
 )
 def hc_post_kunlun(
@@ -422,16 +422,25 @@ def mqa_forward_global_head_layout_kunlun(
         )
 
     attn_backend = get_attn_backend()
+    metadata = getattr(attn_backend, "forward_metadata", None)
+    real_num_tokens = getattr(metadata, "real_num_tokens", None)
+    if real_num_tokens is not None and x.shape[0] > real_num_tokens:
+        return self._forward_real_rows(
+            x,
+            positions,
+            forward_batch,
+            real_num_tokens=real_num_tokens,
+            defer_all_reduce=defer_all_reduce,
+        )
+
     enable_multi_stream = (
         upstream.envs.SGLANG_OPT_USE_MULTI_STREAM_OVERLAP.get()
         and self.alt_streams is not None
         and upstream.get_is_capture_mode()
         and x.shape[0] <= self._multi_stream_bs_limit
-        # 0.5.22 deleted the ``dsa_enable_prefill_cp`` snapshot on MQALayer;
-        # with its second argument left empty, ``dsa_use_prefill_cp`` calls
-        # ``is_dsa_enable_prefill_cp()`` itself, so ask it directly here.
         and not _dsa_use_prefill_cp(forward_batch)
         and not (upstream._is_hip and self.compressor is None)
+        and getattr(self, "compress_ratio", 0) not in (1, 2)
     )
 
     tp_slice = slice(None)
