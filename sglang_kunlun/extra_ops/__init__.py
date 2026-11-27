@@ -39,20 +39,19 @@ def _schema_names() -> set:
     }
 
 
-try:  # pragma: no cover - depends on whether the .so was built on this host
-    before = _schema_names()
-    from . import xspeedgate_ops  # noqa: F401  (the .so next to this file)
+from pathlib import Path
 
-    registered = sorted(_schema_names() - before)
-    loaded = True
-except ImportError as exc:
-    logger.warning(
-        "extra_ops.loaded=False (%s); the plugin falls back to the torch "
-        "implementations. Rebuild with `python setup.py --ops <stem> "
-        "build_ext --inplace` in the XSpeedGate tree if that is unexpected.",
-        exc,
-    )
-else:
-    logger.info(
-        "extra XSpeedGate operators registered: %s", registered or "none (already present)"
-    )
+if any(Path(__file__).parent.glob("xspeedgate_ops*.so")):
+    try:  # pragma: no cover - depends on whether the .so was built on this host
+        before = _schema_names()
+        from . import xspeedgate_ops  # noqa: F401
+
+        registered = sorted(_schema_names() - before)
+        loaded = True
+    except ImportError as exc:
+        logger.debug("extra_ops.loaded=False (%s); using torch fallbacks.", exc)
+    else:
+        logger.debug(
+            "extra XSpeedGate operators registered: %s",
+            registered or "none (already present)",
+        )

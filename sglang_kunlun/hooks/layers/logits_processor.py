@@ -21,24 +21,31 @@ surrounding logic (LoRA, quant-method, AMX, GGUF branches) is duplicated here.
 
 from __future__ import annotations
 
+import importlib
+
 import torch
 
 from sglang.srt.plugins.hook_registry import HookType, plugin_hook
+
+importlib.import_module("sglang.srt.layers.logits_processor")
 
 
 @plugin_hook(
     "sglang.srt.layers.logits_processor.LogitsProcessor._compute_lm_head",
     type=HookType.AROUND,
 )
-def compute_lm_head_kunlun(original_fn, self, hidden_states, lm_head, *args, **kwargs):
+def compute_lm_head_kunlun(
+    original_fn, self, hidden_states, lm_head, embedding_bias=None, *, out=None
+):
     """Route the fp32 LM head through upstream's explicit-cast branch."""
-    # Upstream's plain path reads `lm_head.weight` and does the matmul itself,
-    # which bypasses a custom module; a rotated int8 head has to own the whole
-    # chain (rotate -> quantise -> int8 GEMM -> dequantise).
     if lm_head.__class__.__name__ == "Int8RotatedHead":
-        return lm_head(hidden_states)
+        logits = lm_head(hidden_states)
+        if out is not None and out.shape == logits.shape:
+            out.copy_(logits)
+            return out
+        return logits
     if not getattr(self, "use_fp32_lm_head", False):
-        return original_fn(self, hidden_states, lm_head, *args, **kwargs)
+        return original_fn(self, hidden_states, lm_head, embedding_bias, out=out)
 
     from sglang.srt.layers.logits_processor import should_apply_lm_head_quant_method
 
@@ -49,6 +56,5 @@ def compute_lm_head_kunlun(original_fn, self, hidden_states, lm_head, *args, **k
         and hasattr(lm_head, "weight")
     )
     if plain_weight_path and hidden_states.dtype != torch.float32:
-        # Only the dtype changes; the cast is what closes the mm.dtype gate.
         hidden_states = hidden_states.to(torch.float32)
-    return original_fn(self, hidden_states, lm_head, *args, **kwargs)
+    return original_fn(self, hidden_states, lm_head, embedding_bias, out=out)

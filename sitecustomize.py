@@ -222,6 +222,7 @@ if (
     )
 ):
     try:
+        os.environ.setdefault("TVM_FFI_DISABLE_TORCH_C_DLPACK", "1")
         _enable_transformers_compatibility()
         os.environ.setdefault("SGLANG_OPT_USE_TOPK_V2", "0")
 

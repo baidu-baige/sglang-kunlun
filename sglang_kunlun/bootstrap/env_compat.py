@@ -31,6 +31,7 @@ def install() -> None:
     missing = {
         "SGLANG_OPT_USE_FUSED_STORE_CACHE": lambda: EnvBool(True),
         "SGLANG_TOPK_TRANSFORM_512_TORCH": lambda: EnvBool(False),
+        "SGLANG_OPT_USE_AITER_INDEXER": lambda: EnvBool(False),
     }
 
     added = []

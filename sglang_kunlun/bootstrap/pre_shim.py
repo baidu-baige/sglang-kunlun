@@ -7,6 +7,23 @@ import logging
 logger = logging.getLogger(__name__)
 
 
+def _mute_xpytorch_absent_rewrite_targets() -> None:
+    """Skip absent training packages in xpytorch's import rewrite hook."""
+    import importlib.util
+    import sys
+
+    hook = sys.modules.get("xpytorch_import_hook")
+    skip_list = getattr(hook, "SKIP_LIST", None)
+    if skip_list is None:
+        return
+    register = getattr(hook, "SYMBOL_REWRITE_REGISTER", None)
+    targets = {"deepspeed", "megatron"}
+    targets.update(getattr(register, "reg", None) or ())
+    for name in sorted(targets):
+        if name not in skip_list and importlib.util.find_spec(name) is None:
+            skip_list.append(name)
+
+
 def _install_import_stub(names: tuple[str, ...]) -> None:
     """Replace ``names`` with empty stub modules in ``sys.modules``."""
     import sys
@@ -411,7 +428,19 @@ def _stub_small_copy_fast_path() -> None:
     def try_small_copy(dsts, srcs):  # noqa: ARG001 - contract is "decline"
         return False
 
+    def write_host_ints(dsts, values):
+        import torch
+
+        if len(dsts) != len(values):
+            raise ValueError(f"write_host_ints got {len(dsts)} dsts and {len(values)} values")
+        for dst, row in zip(dsts, values):
+            if len(row) == 0:
+                continue
+            src = torch.tensor(row, dtype=dst.dtype, device="cpu")
+            dst.copy_(src, non_blocking=False)
+
     module.try_small_copy = try_small_copy
+    module.write_host_ints = write_host_ints
     module._sglang_kunlun_stub = True
     sys.modules[name] = module
 
@@ -566,6 +595,11 @@ def _kunlun_pre_shim() -> None:
     )
     if not is_kunlun:
         return
+
+    try:
+        _mute_xpytorch_absent_rewrite_targets()
+    except Exception:
+        pass
 
     try:
         _patch_optional_tilelang_import()

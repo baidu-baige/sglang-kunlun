@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import importlib
 import torch
 import kunlun_ops
 from sglang.srt.plugins.hook_registry import HookType, plugin_hook
+
+importlib.import_module("sglang.srt.models.deepseek_v4")
+importlib.import_module("sglang.srt.models.deepseek_v4_mhc")
 
 
 @plugin_hook(

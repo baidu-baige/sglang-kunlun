@@ -12,7 +12,10 @@ from sglang.srt.layers.quantization.compressed_tensors.schemes import (
     WNA16_SUPPORTED_BITS,
     CompressedTensorsMoEScheme,
 )
-from sglang.srt.utils import set_weight_attrs
+try:
+    from sglang.srt.layers.utils.common import set_weight_attrs
+except ImportError:
+    from sglang.srt.utils import set_weight_attrs
 
 from ..utils import (
     INT4_SIGNED_SCALE_MULT,

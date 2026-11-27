@@ -3,7 +3,11 @@
 Importing this package registers all layer-level ``@plugin_hook`` targets.
 """
 
+import importlib as _importlib
+
 from sglang.srt.plugins.hook_registry import HookType, plugin_hook
+
+_importlib.import_module("sglang.srt.layers.vocab_parallel_embedding")
 
 
 @plugin_hook(

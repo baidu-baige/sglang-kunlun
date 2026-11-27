@@ -12,7 +12,10 @@ from sglang.srt.layers.quantization.compressed_tensors.schemes import (
     CompressedTensorsMoEScheme,
 )
 from sglang.srt.environ import envs
-from sglang.srt.utils import set_weight_attrs
+try:
+    from sglang.srt.layers.utils.common import set_weight_attrs
+except ImportError:
+    from sglang.srt.utils import set_weight_attrs
 
 from ..utils import (
     INT8_SCALE_MULT,

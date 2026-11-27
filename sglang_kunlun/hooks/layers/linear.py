@@ -27,7 +27,10 @@ def column_parallel_linear_init_around(original_fn, self, *args, **kwargs):
 
     # Inline import to avoid circular import at hook-registration time.
     from sglang.srt.layers.quantization.w8a8_int8 import W8A8Int8LinearMethod
-    from sglang.srt.utils import set_weight_attrs
+    try:
+        from sglang.srt.layers.utils.common import set_weight_attrs
+    except ImportError:
+        from sglang.srt.utils import set_weight_attrs
 
     if not isinstance(getattr(self, "quant_method", None), W8A8Int8LinearMethod):
         return
