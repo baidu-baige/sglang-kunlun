@@ -416,61 +416,37 @@ def _hisparse_free_release_c4(original_fn, self, free_index, *args, **kwargs):
         pass
 
 
-# ---------------------------------------------------------------------------
-# DSV4 HiSparse C4 device-pool leak: release the request's orphaned C4 pages at
-# completion, BEFORE the coordinator clears the full->hisparse mapping.
-#
-# The per-step spec-decode allocation (``alloc_for_spec_decode`` -> hisparse
-# ``alloc_extend``) maps a fresh C4 device page for each draft token.  The DSV4
-# decode remap (``map_last_loc_to_buffer``) only re-points the *newest* entry at
-# the request's fixed device-buffer slot; the other draft pages keep their
-# freshly allocated mapping.  On completion the coordinator clears the whole
-# request's mapping (``full_to_hisparse_device_index_mapping[compressed_locs]=0``)
-# *before* ``release_kv_cache`` reaches ``allocator.free_full``/``free`` -- so by
-# the time the (leak-fix) free hooks run, the mapping is already zero and
-# ``free_hisparse`` is a no-op.  Those C4 pages are therefore never returned:
-# measured 2026-10-04 the C4 device pool drains monotonically (~20 tokens per
-# short ifeval request), exhausting the full/32-sized C4 pool after a few hundred
-# requests and fail-louding the scheduler in ``alloc_for_spec_decode``.
-#
-# Free them here instead, while the mapping is still live, excluding the device
-# buffer slots (freed separately by the coordinator's own ``request_finished``,
-# so re-freeing them would double-free).  A request's slots are dead at this
-# point, so -- unlike the mid-flight remap -- this is safe.
-#
-# Ordering matters: the coordinator's ``request_finished`` first waits for the
-# decode producer stream and any pending backup (its own lines ~891-893) before
-# it releases anything, because the previous overlapped batch may still be
-# reading this request's KV.  So *capture* the orphan set up front (the mapping
-# is still populated) but *free* it only after the original returns, i.e. after
-# that synchronisation.  Freeing before it (as an earlier revision did) races
-# the in-flight forward and corrupts generation.
-# ---------------------------------------------------------------------------
+# Free orphaned DSV4 C4 pages on request release before mapping is cleared,
+# excluding owned device-buffer slots freed by release_request itself.
 @plugin_hook(
-    "sglang.srt.managers.hisparse_coordinator.HiSparseCoordinator.request_finished",
+    "sglang.srt.managers.hisparse_coordinator.HiSparseCoordinator.release_request",
     type=HookType.AROUND,
 )
 def _hisparse_free_orphan_c4_on_finish(original_fn, self, req, *args, **kwargs):
     orphan = None
     try:
-        if getattr(self, "is_dsv4_hisparse", False):
+        if (
+            getattr(self, "is_dsv4_hisparse", False)
+            and not getattr(req, "hisparse_staging", False)
+        ):
             import torch
 
-            mapping = self.mem_pool_device.full_to_hisparse_device_index_mapping
+            req_idx = req.kv.req_pool_idx
+            cap = int(self.req_device_buffer_size[req_idx])
             allocated_len = int(req.kv.kv_allocated_len)
-            if allocated_len > 0:
-                locs = self.req_to_token_pool.req_to_token[
-                    req.kv.req_pool_idx, :allocated_len
-                ]
+            if cap > 0 and allocated_len > 0:
+                mapping = self.mem_pool_device.full_to_hisparse_device_index_mapping
+                locs = self.req_to_token_pool.req_to_token[req_idx, :allocated_len]
                 compressed_locs = (
                     self.mem_pool_device.translate_loc_from_full_to_compressed(locs)
                 )
                 mapped = mapping[compressed_locs]
+                owned = self.req_device_buffer_token_locs[:, req_idx, :cap].reshape(-1)
+                owned = self.spec_swap.extend_owned_locs(req_idx, owned)
+                owned = torch.unique(owned[owned > 0])
                 keep = mapped == 0
-                cap = int(self.req_device_buffer_size[req.kv.req_pool_idx])
-                if cap > 0:
-                    devbuf = self.req_to_device_buffer[req.kv.req_pool_idx, :cap]
-                    keep = keep | torch.isin(mapped, devbuf)
+                if owned.numel() > 0:
+                    keep = keep | torch.isin(mapped, owned)
                 orphan = torch.unique(mapped[~keep])
     except Exception:
         orphan = None
@@ -481,7 +457,6 @@ def _hisparse_free_orphan_c4_on_finish(original_fn, self, req, *args, **kwargs):
         if orphan is not None and orphan.numel() > 0:
             self.token_to_kv_pool_allocator.free_hisparse_indices(orphan)
     except Exception:
-        # Never let the leak-fix break request teardown.
         pass
     return out
 

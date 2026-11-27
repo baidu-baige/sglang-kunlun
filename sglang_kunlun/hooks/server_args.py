@@ -129,41 +129,11 @@ def handle_a2a_moe_deepep_normal_kunlun(original, server_args, *args, **kwargs):
 
 
 @plugin_hook(
-    "sglang.srt.arg_groups.model_hook._dsa_kv_cache_dtype_default",
-    type=HookType.AROUND,
-)
-@plugin_hook(
     "sglang.srt.arg_groups.overrides._dsa_kv_cache_dtype_default",
     type=HookType.AROUND,
 )
 def tolerate_kunlun_int8_kv_cache(original, view, *args, **kwargs):
-    """Let the Kunlun int8 KV cache through the DSA dtype gate.
-
-    ``_dsa_kv_cache_dtype_default`` asserts bf16/fp8_e4m3 because that is what
-    the CUDA DSA kernels accept. Kunlun's ``KunlunDSAAttnBackend`` carries its
-    own int8 KV path -- the 0.5.8 fork serves GLM-5.3 w4a8 with
-    ``--kv-cache-dtype int8`` -- so on this platform the value is legal and
-    needs no defaulting; returning ``{}`` leaves it untouched. This mirrors
-    what upstream already does for XPU and NPU (``overrides.py:500-508``),
-    which Kunlun cannot use because it registers as ``PlatformEnum.OOT`` with
-    ``device_type="cuda"``, so ``get_platform().is_xpu`` is False.
-
-    **Two targets on purpose.** ``arg_groups/model_hook.py:11-14`` does
-    ``from sglang.srt.arg_groups.overrides import _dsa_kv_cache_dtype_default``
-    at import time and then calls that captured reference
-    (``run_post_process_pass(server_args, _dsa_kv_cache_dtype_default)``,
-    ``model_hook.py:343``). Patching only the defining module left that stale
-    binding pointing at the original, and the boot died with
-    ``AssertionError: DeepSeek DSA only supports bf16/bfloat16 or fp8_e4m3
-    kv_cache_dtype`` even though the log showed the hook applied. The registry's
-    ``_propagate_patch`` is supposed to rebind such references, but it only
-    walks modules already in ``sys.modules`` when the hook lands, and whether
-    ``model_hook`` is imported by then depends on import order. Registering the
-    consumer's own attribute as a second target makes it order-independent.
-    """
-    # Both values `configure_kv_cache_dtype_kunlun` can map onto a Kunlun pool
-    # (`hooks/mem_cache/common.py`): int8 (the 0.5.8 production value) and fp16
-    # (the model dtype). Anything else keeps upstream's verdict.
+    """Let Kunlun int8/fp16 KV cache through the DSA dtype gate."""
     if getattr(view, "kv_cache_dtype", None) in ("int8", "fp16"):
         return {}
     return original(view, *args, **kwargs)

@@ -141,25 +141,22 @@ class KunlunSRTPlatform(KunlunDeviceMixin, SRTPlatform):
         # ``copy_items``).  Keep the captured path, which is what the HiSparse
         # work summary validated (cuda graph=True, 64/64 concurrent prompts).
         if getattr(server_args, "enable_hisparse", False) and getattr(
-            server_args, "disable_cuda_graph", False
+            server_args, "disable_decode_cuda_graph", False
         ):
             logging.getLogger(__name__).warning(
-                "sglang-kunlun: --enable-hisparse with --disable-cuda-graph is "
+                "sglang-kunlun: --enable-hisparse with --disable-decode-cuda-graph is "
                 "unsupported; the device-resident cold pool swap-in needs the "
                 "captured decode graph."
             )
 
-        # DeepSeek-V4's upstream defaults run after this hook and select
-        # ``dsv4`` unconditionally. Preserve the user's public Kunlun name
-        # through that later model-specific adjustment.
+        # Preserve public Kunlun backend and fp16/int8 KV dtype across upstream DSV4 defaults.
         if getattr(server_args, "attention_backend", None) == "kunlun_compressed":
             from sglang.srt.arg_groups import deepseek_v4_hook
 
             original = deepseek_v4_hook.apply_deepseek_v4_defaults
             if not getattr(original, "_kunlun_compressed", False):
                 def apply_deepseek_v4_defaults(args, model_arch):
-                    # 新解析管线禁止在这里写 server_args 字段，决策要声明进 stash，
-                    # 同一字段以最后一次声明为准。
+                    # Declare resolutions via stash rather than mutating server_args directly.
                     from sglang.srt.arg_groups.overrides import (
                         declare_resolution,
                         resolving_view,
@@ -171,9 +168,8 @@ class KunlunSRTPlatform(KunlunDeviceMixin, SRTPlatform):
                         original(args, model_arch)
                         return
 
-                    if requested_kv_dtype == "fp16":
-                        # `_deepseek_v4_kv_cache_dtype` 只接受 fp8_e4m3/bfloat16，
-                        # 先把 fp16 藏起来，跑完再声明回去。
+                    if requested_kv_dtype in ("fp16", "int8"):
+                        # Upstream validator only accepts fp8_e4m3/bfloat16; stash bfloat16 first.
                         declare_resolution(
                             args,
                             "kunlun_compressed",
@@ -233,20 +229,34 @@ class KunlunSRTPlatform(KunlunDeviceMixin, SRTPlatform):
 
         return KunlunFlashAttentionMultiStepBackend
 
-    def get_mha_kv_pool_cls(self) -> type:
-        from sglang_kunlun.hooks.mem_cache.kunlun_pools import KunlunMHATokenToKVPool
+    def get_default_speculative_draft_attention_backend(self, algorithm: str) -> str:
+        """Return the default Kunlun draft attention backend for speculative decoding."""
+        return "kunlun"
 
-        return KunlunMHATokenToKVPool
+    def get_kv_pool_cls(self, *, kind: str) -> type | None:
+        """Return the Kunlun KV pool class for ``kind`` ('mha', 'mla', or 'dsa')."""
+        from sglang_kunlun.hooks.mem_cache.kunlun_pools import (
+            KunlunMHATokenToKVPool,
+            KunlunMLATokenToKVPool,
+            KunlunNSATokenToKVPool,
+        )
 
-    def get_mla_kv_pool_cls(self) -> type:
-        from sglang_kunlun.hooks.mem_cache.kunlun_pools import KunlunMLATokenToKVPool
+        pool_map = {
+            "mha": KunlunMHATokenToKVPool,
+            "mla": KunlunMLATokenToKVPool,
+            "dsa": KunlunNSATokenToKVPool,
+        }
+        return pool_map.get(kind)
 
-        return KunlunMLATokenToKVPool
+    def get_group_coordinator_device(self, local_rank: int):
+        """Bind GroupCoordinator to the rank's CUDA-mapped Kunlun device."""
+        import torch
+        from sglang.srt.environ import envs
 
-    def get_dsa_kv_pool_cls(self) -> type:
-        from sglang_kunlun.hooks.mem_cache.kunlun_pools import KunlunNSATokenToKVPool
-
-        return KunlunNSATokenToKVPool
+        device_id = (
+            0 if envs.SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS.get() else local_rank
+        )
+        return torch.device(f"cuda:{device_id}")
 
     def get_graph_runner_cls(self) -> type:
         from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
