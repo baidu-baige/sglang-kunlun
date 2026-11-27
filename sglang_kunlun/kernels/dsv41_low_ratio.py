@@ -484,11 +484,22 @@ def engram_hash_ids_kunlun(
     block: int = 1,
     row: "torch.Tensor | None" = None,
     starts: "torch.Tensor | None" = None,
+    extend_bs: int = 0,
     image_token_id: "int | None" = None,
     mm_pad_shift: int = 0,
     block_t: int = 32,
 ):
-    """0519 vendor dispatch with the unchanged 0522 Torch body as fallback."""
+    """Run XSpeedGate engram_hash_ids with Torch fallback supporting extend_bs."""
+    if mode == 2 and extend_bs > 0 and row is None and starts is not None:
+        total = input_ids.shape[0]
+        real = total if num_real is None else num_real
+        row = torch.zeros(total, dtype=torch.int64, device=input_ids.device)
+        if real > 0:
+            t_idx = torch.arange(real, device=input_ids.device, dtype=torch.int64)
+            s_idx = starts[:extend_bs].to(torch.int64).contiguous()
+            row[:real] = (
+                torch.searchsorted(s_idx, t_idx, right=True) - 1
+            ).clamp_min(0)
     args = _engram_hash_ids_op_args(
         input_ids, positions, mode=mode, history=history, token_map=token_map,
         multipliers=multipliers, primes=primes, offsets=offsets,
@@ -931,35 +942,20 @@ def engram_gather_kunlun(
     row_lo: int = 0,
     row_hi: int = 2**62,
     sort_ids: bool = False,
+    mxfp4: bool = False,
 ) -> torch.Tensor:
-    """Gather fp8 rows over a host pointer and dequantize with e8m0 block scales.
-
-    `weight_ptr`/`scale_ptr` address host memory (the engram host table), so the
-    rows are read through ctypes and only the gathered values cross to the
-    device. Ids outside [row_lo, row_hi) produce a zero row.
-
-    0.5.23 added ``sort_ids``, which makes the Triton kernel read rows in address
-    order to improve host-page locality and scatter each row back to its original
-    position. It does not change the result, and this implementation already
-    walks ``ids`` row by row on the host, so the flag is accepted and ignored.
-    """
+    """Gather fp8/mxfp4/int8 rows over a host pointer and dequantize."""
     del sort_ids
     n = ids.numel()
     if n == 0:
         return out
     ids_cpu = ids.detach().to("cpu", torch.int64).reshape(-1).tolist()
     nblocks = dim // block_size
-    # `block_size == dim` means one scale per row: the W8A8-INT8 table layout
-    # (int8 payload + bf16 per-row scale). Otherwise it is the fp8 layout with
-    # e8m0 scales, one per `block_size` elements (DIM // BLK per row).
     int8_layout = block_size == dim
     w_t = np.zeros((n, dim), dtype=np.float32)
     s_t = np.zeros((n, 1 if int8_layout else nblocks), dtype=np.float32)
     u8 = ctypes.c_ubyte
-    # Both formats are decoded from their bits: XPU implements neither the fp8
-    # dtype cast nor `float8_e8m0fnu`.
-    # The pointer is the base of this rank's shard: the kernel reads
-    # `w + (idx - row_lo) * DIM`, so subtract row_lo before addressing.
+    row_bytes = dim // 2 if mxfp4 else dim
     for i, rid in enumerate(ids_cpu):
         if rid < row_lo or rid >= row_hi:
             continue
@@ -971,12 +967,17 @@ def engram_gather_kunlun(
             sbits = np.frombuffer(
                 (u8 * 2).from_address(scale_ptr + local * 2), dtype=np.uint16
             )
-            # bf16 -> fp32 is a 16-bit left shift of the bit pattern.
             s_t[i, 0] = (sbits.astype(np.uint32) << 16).view(np.float32)[0]
             continue
         wb = np.frombuffer(
-            (u8 * dim).from_address(weight_ptr + local * dim), dtype=np.uint8
+            (u8 * row_bytes).from_address(weight_ptr + local * row_bytes),
+            dtype=np.uint8,
         )
+        if mxfp4:
+            nib = np.stack([wb & 0xF, wb >> 4], axis=-1).reshape(-1)
+            mag = nib & 0x7
+            bits = np.where(mag >= 2, mag * 4 + 48, mag * 48).astype(np.uint8)
+            wb = bits | (((nib & 0x8) << 4).astype(np.uint8))
         sb = np.frombuffer(
             (u8 * nblocks).from_address(scale_ptr + local * nblocks), dtype=np.uint8
         )
@@ -989,6 +990,22 @@ def engram_gather_kunlun(
     )
     out.view(n, dim).copy_(values.to(out.device).to(out.dtype))
     return out
+
+
+@register_jit_op(
+    "sglang.kernels.ops.embeddings.engram_gather",
+    "engram_rows_to_token_major",
+)
+def engram_rows_to_token_major_kunlun(
+    recv: torch.Tensor, world: int
+) -> torch.Tensor:
+    """Reorder all-to-all output [world * n, chunk] into [n, world * chunk]."""
+    assert recv.dim() == 2 and recv.is_contiguous(), (recv.shape, recv.stride())
+    assert recv.shape[0] % world == 0, (recv.shape, world)
+    n, chunk = recv.shape[0] // world, recv.shape[1]
+    if n == 0 or chunk == 0:
+        return recv.new_empty((n, world * chunk))
+    return recv.view(world, n, chunk).transpose(0, 1).contiguous().view(n, world * chunk)
 
 
 @register_jit_op(
