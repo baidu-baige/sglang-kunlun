@@ -410,3 +410,88 @@ def align_dsv41_sparse_weight_dtype_kunlun(result, self, *args, **kwargs):
             dtype,
         )
 
+
+@plugin_hook(
+    "sglang.srt.layers.attention.dsv4.dsv41_sparse.DeepseekV41Compressor.pool_pairs",
+    type=HookType.REPLACE,
+)
+def pool_pairs_kunlun(kv2, score2):
+    """Pool a [n, 2, D] pair into [n, D] via sigmoid(s0 - s1) lerp."""
+    if kv2.ndim != 3 or kv2.shape[1] != 2 or score2.shape[1] != 2:
+        return (kv2 * score2.softmax(dim=1)).sum(dim=1)
+    w0 = torch.sigmoid((score2[:, 0] - score2[:, 1]).float())
+    lo = kv2[:, 1].float()
+    out = lo + (kv2[:, 0].float() - lo) * w0
+    return out.to(kv2.dtype)
+
+
+@plugin_hook(
+    "sglang.srt.layers.attention.deepseek_v4_backend"
+    ".DeepseekV4AttnBackend._low_ratio_compress_torch",
+    type=HookType.AROUND,
+)
+def low_ratio_compress_torch_kunlun(
+    original_fn, self, layer, x, req, pos, projected=None, *, fuse_index_store=False
+):
+    """Blend the ratio-2 pair directly without torch.stack slice copies."""
+    if getattr(layer, "compress_ratio", None) != 2:
+        return original_fn(
+            self, layer, x, req, pos, projected, fuse_index_store=fuse_index_store
+        )
+    num_tokens = pos.shape[0]
+    if not num_tokens:
+        return
+    core = self.forward_metadata.core_metadata
+    kv, score = projected if projected is not None else layer.compressor.project(x)
+    partner_kv, partner_score = self._low_ratio_pair_partners(
+        layer_id=layer.layer_id,
+        kv=kv,
+        score=score,
+        req=req,
+        pos=pos,
+        pad=core.raw_out_loc[:num_tokens] == 0,
+    )
+    w = torch.sigmoid((partner_score - score).float())
+    cur = kv.float()
+    pooled = (cur + (partner_kv.float() - cur) * w).to(kv.dtype)
+    group_pos = torch.where(pos % 2 == 1, pos - 1, pos)
+    out_loc = core.c2_out_loc[:num_tokens]
+    slots = torch.where(out_loc >= 0, out_loc, torch.zeros_like(out_loc))
+    self._low_ratio_write_group(
+        layer, pooled, slots, group_pos, fuse_index_store=fuse_index_store
+    )
+
+
+def _fused_low_ratio_enabled() -> bool:
+    """Return True when decode-side fused low-ratio compress is enabled."""
+    from sglang.srt.environ import envs
+
+    if not envs.SGLANG_OPT_USE_FUSED_LOW_RATIO_COMPRESS.get():
+        return False
+    try:
+        from sglang_kunlun.compat import server_arg
+
+        mode = str(server_arg("disaggregation_mode", None) or "null")
+    except Exception:
+        mode = "null"
+    return mode != "prefill"
+
+
+@plugin_hook(
+    "sglang.srt.layers.attention.dsv4.dsv41_sparse.fused_low_ratio_compress_supported",
+    type=HookType.AROUND,
+)
+def fused_low_ratio_compress_supported_kunlun(original_fn) -> bool:
+    """Report Kunlun XSpeedGate fused low-ratio compress support on decode."""
+    del original_fn
+    if not torch.cuda.is_available() or not _fused_low_ratio_enabled():
+        return False
+    ops = getattr(torch.ops, "xspeedgate_ops", None)
+    return bool(
+        ops is not None
+        and hasattr(ops, "c1_decode_norm_rope_store")
+        and hasattr(ops, "c2_decode_norm_rope_store")
+        and hasattr(ops, "index_k_norm_rope_pack_store")
+    )
+
+

@@ -10,14 +10,90 @@ import torch
 
 from sglang.srt.plugins.hook_registry import HookType, plugin_hook
 from sglang.srt.utils import get_num_new_pages, next_power_of_2
+from sglang_kunlun.kernels.dsv4_mixed_kv import (
+    mixed_int8_bytes_per_token as dsv4_mixed_int8_bytes_per_token,
+)
 
 
 logger = logging.getLogger(__name__)
 
 
+def _model_is_dsv41() -> bool | None:
+    """Return whether the served checkpoint is DeepSeek-V4.1, or None if unreadable."""
+    try:
+        from sglang.srt.arg_groups.overrides import model_config_of
+        from sglang.srt.runtime_context import get_server_args
+
+        model_type = getattr(
+            model_config_of(get_server_args()).hf_config, "model_type", None
+        )
+    except Exception:
+        return None
+    return (
+        None
+        if model_type is None
+        else model_type in ("deepseek_v41", "deepseek_v41_text")
+    )
+
+
+def _index_k_int8_op_available() -> bool:
+    """Probe the scatter op used by the 132 B int8 low-ratio index-K layout."""
+    try:
+        import xspeedgate_ops  # noqa: F401
+
+        return hasattr(torch.ops.xspeedgate_ops, "set_k_and_s_paged_quant")
+    except Exception:
+        return False
+
+
+def _resolve_index_k_int8() -> tuple[bool, bool]:
+    """Resolve the low-ratio index-K layout as (int8?, settled?)."""
+    requested = os.environ.get("DSV4_LOW_RATIO_INDEX_KCACHE", "").strip().lower()
+    if requested and requested not in ("int8", "fp4"):
+        logger.warning(
+            "DSV4_LOW_RATIO_INDEX_KCACHE=%r is neither int8 nor fp4; ignoring",
+            requested,
+        )
+        requested = ""
+    if requested == "fp4":
+        return False, True
+    if requested != "int8":
+        is_dsv41 = _model_is_dsv41()
+        if is_dsv41 is None:
+            return False, False
+        if not is_dsv41:
+            return False, True
+    if not _index_k_int8_op_available():
+        logger.warning(
+            "int8 low-ratio index-K needs xspeedgate_ops.set_k_and_s_paged_quant; using fp4"
+        )
+        return False, True
+    return True, True
+
+
 def low_ratio_index_k_int8_enabled() -> bool:
     """Select the int8 low-ratio index cache consistently for sizing and IO."""
-    return os.environ.get("DSV4_LOW_RATIO_INDEX_KCACHE", "fp4").lower() == "int8"
+    cached = getattr(low_ratio_index_k_int8_enabled, "_resolved", None)
+    if cached is not None:
+        return cached
+    value, settled = _resolve_index_k_int8()
+    if settled:
+        low_ratio_index_k_int8_enabled._resolved = value
+    return value
+
+
+def _freeze_index_k_int8() -> bool:
+    """Pin the low-ratio index-K layout before pool allocation."""
+    cached = getattr(low_ratio_index_k_int8_enabled, "_resolved", None)
+    if cached is None:
+        value, settled = _resolve_index_k_int8()
+        if not settled:
+            logger.warning(
+                "low-ratio index-K layout frozen before model config readable; using fp4"
+            )
+        low_ratio_index_k_int8_enabled._resolved = value
+        return value
+    return cached
 
 
 @plugin_hook(
@@ -25,53 +101,15 @@ def low_ratio_index_k_int8_enabled() -> bool:
     type=HookType.AROUND,
 )
 def configure_kv_cache_dtype_kunlun(original_fn, **kwargs):
-    """把 `--kv-cache-dtype fp16` / `int8` 解析成昆仑自己的 KV dtype。
-
-    昆仑的 DSV4 池子是 fp16/bf16 的"半 cache"（见下面 `dsv4_create_buffer_kunlun`），
-    所以本平台跑 fp16 KV cache。上游的解析表没有 fp16 分支，会落到
-    `raise ValueError(f"Unsupported kv_cache_dtype: ...")`，因此在这里拦掉。字符串槽返回
-    None —— 上游用 None 表示未量化池（auto 分支就不设这个标记，backend 靠它判断是否 descale）。
-
-    `int8` 同理：GLM-5.3 w4a8 的生产口径是 `--kv-cache-dtype int8`（NSA/DSA 的混合
-    KV layout：per-tile INT8 nope + FP32 scales + BF16 rope），0.5.8 产线分支在
-    `model_runner.configure_kv_cache_dtype` 里自带这个分支，0.5.23 的上游解析表没有，
-    于是 boot 阶段就 `ValueError: Unsupported kv_cache_dtype: int8.`。`sitecustomize.py`
-    已经把 int8 加回 argparse choices、`hooks/server_args.py` 已经让它过了 DSA 的
-    dtype 断言，所以这里是最后一道缺口。
-
-    speculative draft 保持平铺的 model-dtype 池，和 0.5.8 产线一致：draft 只有一层 MTP，
-    容量代价可忽略，而 draft attention 没有 dequant / mixed-row 处理。字符串槽给
-    `"auto"` —— 上游自己的 DFLASH 分支就用这个值标记"未量化池"（`kv_cache_dtype.py`），
-    而 0.5.23 的 `kv_cache_dtype_str` 是 per-runner 的，draft 不能继承 target 的 `int8`。
-
-    配套改动：`sitecustomize.py` 把 fp16/int8 加回 argparse choices；`platform/srt.py`
-    在上游 DeepSeek-V4 hook 断言这个值时先换成 bfloat16、跑完再声明回来。
-    """
+    """Map --kv-cache-dtype fp16 and int8 to Kunlun label and torch dtype."""
     requested = kwargs.get("server_args_kv_cache_dtype")
     draft_override = kwargs.get("speculative_draft_kv_cache_dtype")
     if kwargs.get("is_draft_worker") and draft_override is not None:
-        # Mirror upstream's precedence: an explicit draft dtype wins.
         requested = draft_override
     if requested == "fp16":
-        return None, torch.float16
+        return "fp16", torch.float16
     if requested == "int8":
-        # The draft worker gets the same int8 mixed row as the target. It used
-        # to be given a flat model-dtype pool ("auto", model_dtype) on the
-        # theory that the one-layer MTP draft was too small to matter, but that
-        # is both unlike the 0.5.8 line (its draft stores through the same
-        # `nsa_kv_cache_store_int8` path) and actively harmful here:
-        #   * the fp16 draft pool is 1152 B/token against int8's 656 B/token,
-        #     i.e. it costs memory rather than saving it;
-        #   * an fp16 draft pool cannot use `write_mixed_int8_rows`, so its
-        #     writes fall through to upstream's `_scatter_mla_rows` -> the
-        #     platform has no Triton -> `set_mla_kv_buffer_naive`, which during
-        #     decode-CUDA-graph capture asks for a 7.5 GiB transient and OOMs
-        #     (measured 2026-11-11: `Capture cuda graph failed: CUDA out of
-        #     memory. Tried to allocate 7.57 GiB`, frame
-        #     `mla_buffer.py:154 set_mla_kv_buffer_naive` -> `__floordiv__`).
-        # The draft attention is the same KunlunNSA backend class, so it reads
-        # the mixed row through `dequant_mixed_kv_table` exactly like the target.
-        return None, torch.int8
+        return "int8", torch.int8
     return original_fn(**kwargs)
 
 
@@ -80,41 +118,9 @@ def configure_kv_cache_dtype_kunlun(original_fn, **kwargs):
     type=HookType.AROUND,
 )
 def calculate_mla_kv_cache_dim_kunlun(original_fn, *, model_config, kv_cache_dtype):
-    """Report the int8 mixed row's per-token width to every sizing site.
-
-    Port of the 0.5.17 hook of the same name. 0.5.23 shrank the signature
-    (``server_args`` is gone; every caller passes keywords:
-    ``kv_cache_configurator.py:2383``, ``pool_configurator.py:380/684``,
-    ``page_interleave.py:193``), and it still special-cases only fp8: int8
-    falls through to ``kv_lora_rank + qk_rope_head_dim`` (576), which is 80
-    bytes short of the 656-byte row the int8 write path consumes
-    (``kernels/mixed_int8_kv.py``). Every consumer multiplies the result by
-    ``element_size(kv_cache_dtype)``, and that is 1 for int8, so the byte count
-    is the element count here.
-
-    Three places need the number and each one breaks differently without it:
-
-    * the MLA/DSA pool sizers price a token from it
-      (``pool_configurator.py:380/684``, ``page_interleave.py:193``), so 576
-      under-counts the pool by 12% and the sizer hands out ~1.14x more tokens
-      than the buffers hold;
-    * the MTP/NextN geometry check (``kv_cache_configurator.py:2024``) compares
-      it against ``target_pool.kv_cache_dim``, which the Kunlun DSA pool now
-      sets to the mixed width -- without this hook the boot dies on
-      "MTP and target must use matching DSA cache geometry";
-    * ``_page_shard_row_bytes`` adds the indexer bytes on top of it.
-
-    Keyed off ``kv_lora_rank`` -- the DSA pool stores the compressed latent as
-    its noPE part -- and off ``DSATokenToKVPool.quant_block_size``, so the width
-    cannot drift away from the tile size the writer quantizes with. Gated on
-    ``is_deepseek_dsa``: it is the predicate upstream itself uses to pick the
-    layout, and it excludes ``DeepseekV4ForCausalLM``, whose single-KV pool has
-    its own 604-byte tiling (``dsv4_get_bytes_per_token_kunlun``) and must not
-    be priced with the DSA row.
-    """
+    """Report the DSA int8 mixed row's per-token width to pool sizers."""
     from sglang.srt.configs.model_config import is_deepseek_dsa
     from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
-
     from sglang_kunlun.kernels.mixed_int8_kv import mixed_int8_bytes_per_token
 
     if kv_cache_dtype == torch.int8 and is_deepseek_dsa(model_config.hf_config):
@@ -180,7 +186,13 @@ def paged_alloc_decode_kunlun(self, seq_lens, seq_lens_cpu, last_loc):
     type=HookType.AROUND,
 )
 def dsv4_get_bytes_per_token_kunlun(original_fn, self):
-    """Return the Kunlun half-cache byte footprint for one token."""
+    """Return the Kunlun half-cache or 604 B mixed INT8 byte footprint per token."""
+    if self.store_dtype == torch.int8:
+        return dsv4_mixed_int8_bytes_per_token(
+            self.qk_nope_head_dim,
+            self.qk_rope_head_dim,
+            self.quantize_block_size,
+        )
     if self.store_dtype in (torch.bfloat16, torch.float16):
         return (self.qk_nope_head_dim + self.qk_rope_head_dim) * self.store_dtype.itemsize
     return original_fn(self)
@@ -191,7 +203,20 @@ def dsv4_get_bytes_per_token_kunlun(original_fn, self):
     type=HookType.AROUND,
 )
 def dsv4_create_buffer_kunlun(original_fn, self, *, num_pages: int):
-    """Allocate the Kunlun half-precision KV cache buffer."""
+    """Allocate the Kunlun half-precision or 604 B mixed INT8 KV cache buffer."""
+    if self.store_dtype == torch.int8:
+        bytes_per_token = dsv4_mixed_int8_bytes_per_token(
+            self.qk_nope_head_dim,
+            self.qk_rope_head_dim,
+            self.quantize_block_size,
+        )
+        self.kv_cache_total_dim = bytes_per_token
+        bytes_per_page = self.page_size * bytes_per_token
+        self.bytes_per_page_padded = bytes_per_page
+        return _alloc_2m_aligned(
+            num_pages * bytes_per_page, torch.int8, self.device
+        ).reshape(num_pages, bytes_per_page)
+
     if self.store_dtype not in (torch.bfloat16, torch.float16):
         return original_fn(self, num_pages=num_pages)
 
@@ -200,21 +225,6 @@ def dsv4_create_buffer_kunlun(original_fn, self, *, num_pages: int):
     self.bytes_per_page_padded = (
         self.page_size * dim_per_token * self.store_dtype.itemsize
     )
-    if (
-        os.environ.get("DSV4_MTP_PROBE") == "1"
-        and os.environ.get("RANK", "0") == "0"
-        and not getattr(dsv4_create_buffer_kunlun, "_probe_logged", False)
-    ):
-        logger.warning(
-            "[DSV4_CALLSTACK] half-cache pool buffer store_dtype=%s "
-            "shape=(%d, %d) page_size=%d dim_per_token=%d",
-            self.store_dtype,
-            num_pages,
-            self.page_size * dim_per_token,
-            self.page_size,
-            dim_per_token,
-        )
-        dsv4_create_buffer_kunlun._probe_logged = True
     dim_per_page = self.page_size * dim_per_token
     total_bytes = num_pages * dim_per_page * self.store_dtype.itemsize
     return _alloc_2m_aligned(total_bytes, self.store_dtype, self.device).reshape(
@@ -226,16 +236,7 @@ _ALIGNMENT_2M = 2 * 1024 * 1024
 
 
 def _alloc_2m_aligned(total_bytes: int, dtype: torch.dtype, device: str):
-    """Allocate a tensor whose ``data_ptr()`` is 2MB-aligned with 2MB-aligned
-    backing pages.
-
-    The Kunlun peermem/XDR path maps device memory at 2MB granularity, so
-    ``ibv_reg_mr`` on a host VA that is not 2MB-aligned fails with EINVAL(22).
-    Allocating ``ALIGN_2M(total_bytes) + 2MB`` guarantees both that the returned
-    view starts on a 2MB boundary and that physical pages cover the full
-    ``ALIGN_2M(total_bytes)`` MR registration range from that boundary. The view
-    itself exposes exactly ``total_bytes`` so callers can reshape as expected.
-    """
+    """Allocate a tensor whose data_ptr() and backing range are 2MB-aligned."""
     element_size = torch.tensor([], dtype=dtype).element_size()
     assert total_bytes % element_size == 0
     aligned_bytes = (total_bytes + _ALIGNMENT_2M - 1) // _ALIGNMENT_2M * _ALIGNMENT_2M
@@ -249,18 +250,26 @@ def _alloc_2m_aligned(total_bytes: int, dtype: torch.dtype, device: str):
 
 
 def _kunlun_half_cache_applies(cfg) -> bool:
-    """Whether this DSV4 pool is the Kunlun plain-fp16/bf16 "half cache"."""
-    if cfg.kv_cache_dtype_str not in ("fp16", "float16", "bf16", "bfloat16"):
+    """Whether this DSV4 pool uses Kunlun fp16/bf16 half-cache or 604 B mixed int8."""
+    if cfg.kv_cache_dtype_str not in (
+        "fp16",
+        "float16",
+        "bf16",
+        "bfloat16",
+        "int8",
+    ):
         return False
-    # unified_kv already prices a plain latent row, and trtllm uses its own
-    # uniform-FP8 pool; neither is the Kunlun half cache.
     if getattr(cfg, "_unified", False):
         return False
     return True
 
 
 def _kunlun_paged_kv_bytes_per_token(cfg) -> int:
-    """One Kunlun KV slot in bytes: ``(qk_nope + qk_rope)`` fp16 elements."""
+    """One Kunlun DSV4 KV slot in bytes (604 B for int8, 1024 B for fp16/bf16)."""
+    if cfg.kv_cache_dtype_str == "int8":
+        return dsv4_mixed_int8_bytes_per_token(
+            cfg.qk_nope_head_dim, cfg.qk_rope_head_dim
+        )
     return (cfg.qk_nope_head_dim + cfg.qk_rope_head_dim) * 2
 
 
@@ -270,24 +279,7 @@ def _kunlun_paged_kv_bytes_per_token(cfg) -> int:
     type=HookType.AROUND,
 )
 def dsv4_paged_kv_bytes_per_token_kunlun(original_fn, self, compress_ratio: int = 0):
-    """Price a paged DSV4 KV token at the Kunlun slot size.
-
-    0.5.22 moved the per-token KV byte count out of ``self.kv_bytes`` and into
-    this method, which derives it from the *reader's* page layout
-    (``select_dsv4_kv_layout()`` -> ``KVLayout.V4.page_bytes(page_size)``, i.e.
-    448 B fp8 nope + 128 B bf16 rope + 8 B ue8m0 scales = 584 B/token, padded to
-    the TMA row stride). That is the NVIDIA FlashMLA packing. The Kunlun pool
-    stores a plain fp16/bf16 latent instead -- ``(qk_nope + qk_rope)`` halves,
-    1024 B/token -- and ``kernel_ops._assert_v4_kv_layout`` refuses every packed
-    layout, so the slot width is the same at every compression ratio.
-
-    Under-counting by 1.75x is not a rounding error: the configurator hands out
-    1.72x more tokens than fit, which OOMs while building the pool (and made
-    ``full token usage`` read 0.00 when it did squeeze through). Correcting it
-    here instead of patching ``bytes_per_full_token`` afterwards means the SWA
-    term, the c4/c128 terms and the ratio-1/2 term all pick it up from upstream's
-    own formulas, so they keep tracking upstream drift.
-    """
+    """Price a paged DSV4 KV token at the Kunlun slot size."""
     if not _kunlun_half_cache_applies(self):
         return original_fn(self, compress_ratio)
     return _kunlun_paged_kv_bytes_per_token(self)
@@ -298,17 +290,9 @@ def dsv4_paged_kv_bytes_per_token_kunlun(original_fn, self, compress_ratio: int 
     type=HookType.AFTER,
 )
 def dsv4_pool_configurator_kv_bytes_kunlun(result, self, kvc):
-    """Re-price the DSV4 pool coefficients at the Kunlun slot size.
+    """Re-price the DSV4 pool coefficients at the Kunlun slot and index-K sizes."""
+    from sglang.srt.utils.common import log_info_on_rank0
 
-    ``_get_paged_kv_bytes_per_token`` above covers the SWA and c4/c128 terms, but
-    ``_compressed_bytes_per_full_token`` prices ratio 1 and 2 straight off
-    ``self.kv_bytes`` (the FlashMLA 584 B constant), and both coefficients were
-    already computed by the time this AFTER hook runs. Correct ``kv_bytes`` and
-    re-derive the two coefficients through upstream's own methods, re-applying
-    the speculative inflation it stored in ``_spec_infl`` -- rather than adding a
-    hand-rolled delta, which is what the 0.5.19 version of this hook did and
-    which stopped matching the formula in 0.5.22.
-    """
     del kvc
     if low_ratio_index_k_int8_enabled():
         from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
@@ -326,24 +310,18 @@ def dsv4_pool_configurator_kv_bytes_kunlun(result, self, kvc):
     old_kv_bytes = self.kv_bytes
     self.kv_bytes = _kunlun_paged_kv_bytes_per_token(self)
     if getattr(self, "encoder_replay", False):
-        # request_window_bytes is a fixed-byte bias computed from kv_bytes before
-        # this hook runs; recomputing it would mean duplicating that formula.
         logger.warning(
-            "Kunlun half-cache DSV4 sizing: --enable-encoder-swa-bounded-replay "
-            "prices its request window from kv_bytes before this hook runs, so "
-            "request_window_bytes still carries the %d B FlashMLA slot.",
+            "Kunlun DSV4 sizing: encoder_replay request_window_bytes still uses %d B.",
             old_kv_bytes,
         )
     self.bytes_per_swa_token = self._get_bytes_per_swa_token() * self._spec_infl
     self.bytes_per_full_token = self._get_bytes_per_full_token() * self._spec_infl
 
-    logger.info(
-        "Kunlun half-cache DSV4 pool sizing: kv_bytes %d -> %d, "
-        "bytes_per_swa_token %.2f, bytes_per_full_token %.2f",
-        old_kv_bytes,
-        self.kv_bytes,
-        self.bytes_per_swa_token,
-        self.bytes_per_full_token,
+    log_info_on_rank0(
+        logger,
+        f"Kunlun DSV4 pool sizing: kv_bytes {old_kv_bytes} -> {self.kv_bytes}, "
+        f"bytes_per_swa_token {self.bytes_per_swa_token:.2f}, "
+        f"bytes_per_full_token {self.bytes_per_full_token:.2f}",
     )
     return result
 
@@ -353,23 +331,23 @@ def dsv4_pool_configurator_kv_bytes_kunlun(result, self, kvc):
     type=HookType.AROUND,
 )
 def dsv4_indexer_pool_init_kunlun(original_fn, self, *args, **kwargs):
-    """Use 132-byte int8 rows for explicitly forced low-ratio pools.
-
-    C4 leaves use_fp4_indexer unspecified in 0.5.22 and retains its own layout.
-    Bind the signature to support both positional and keyword callers.
-    """
+    """Use 132-byte int8 rows for explicitly forced low-ratio pools on V4.1."""
     import inspect
+    from sglang.srt.utils.common import log_info_on_rank0
 
     bound = inspect.signature(original_fn).bind(self, *args, **kwargs)
     self.index_k_int8 = (
-        low_ratio_index_k_int8_enabled()
+        _freeze_index_k_int8()
         and bound.arguments.get("use_fp4_indexer") is True
     )
     if self.index_k_int8:
         bound.arguments["use_fp4_indexer"] = False
     result = original_fn(*bound.args, **bound.kwargs)
     if self.index_k_int8:
-        logger.info("Low-ratio index-K cache: int8, %d B/token", self.get_bytes_per_token())
+        log_info_on_rank0(
+            logger,
+            f"Low-ratio index-K cache: int8, {self.get_bytes_per_token()} B/token",
+        )
     return result
 
 
@@ -430,12 +408,7 @@ def dsv4_indexer_pool_create_buffer_kunlun(original_fn, self):
 def compress_state_alloc_kv_score_buffer_kunlun(
     original_fn, self, *, dtype, device, enable_memory_saver
 ):
-    """Allocate the compress-state kv+score buffer with RDMA-safe 2MB pages.
-
-    ``kv_score_buffer.kv_score`` is published to the PD peer through
-    ``DeepSeekV4TokenToKVPool.get_state_buf_infos()``, so it has to satisfy the
-    same 2MB alignment constraint as the KV and indexer pools.
-    """
+    """Allocate the compress-state kv+score buffer with RDMA-safe 2MB pages."""
     from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
     from sglang.srt.mem_cache.deepseek_v4_compress_state import KVAndScore
     from sglang.srt.mem_cache.memory_pool import (
@@ -480,12 +453,7 @@ def compress_state_alloc_kv_score_buffer_kunlun(
     type=HookType.AROUND,
 )
 def disable_fused_mamba_slot_ops(original_fn, self) -> bool:
-    """Disable fused slot operations only on the Kunlun platform.
-
-    Returns:
-        ``False`` on Kunlun so the upstream Torch clear/copy fallback runs;
-        ``True`` elsewhere so native fused operations remain unchanged.
-    """
+    """Disable fused slot operations on Kunlun so Torch clear/copy runs."""
     from sglang.srt.platforms import current_platform
 
     if getattr(current_platform, "device_name", None) == "kunlun":
@@ -498,35 +466,9 @@ def disable_fused_mamba_slot_ops(original_fn, self) -> bool:
     type=HookType.AROUND,
 )
 def decline_packed_hicache_mtp_kunlun(original_fn, self, *args, **kwargs):
-    """Keep the model-dtype draft KV pool out of the target's packed host row.
+    """Switch PACKED hicache draft plan to SIDECAR when target/draft dtypes differ."""
+    from sglang.srt.utils.common import log_info_on_rank0
 
-    `configure_kv_cache_dtype_kunlun` above gives the target an int8 KV pool and
-    the EAGLE draft a flat model-dtype (fp16) pool, matching the 0.5.8
-    production split: the draft attention has no dequant / mixed-row handling,
-    and one MTP layer costs little.
-
-    0.5.23's hicache assembler packs the draft layers into the target's host
-    page envelope, and `check_packed_kv_rows`
-    (`mem_cache/hybrid_cache/host_pool_config.py:255-270`) requires identical
-    device row shape AND dtype, so the boot dies on every rank with
-    `ValueError: packed draft KV row (576, torch.float16) differs from target
-    KV row (576, torch.int8)`.
-
-    Upstream already has the right fallback: `HiCacheDraftMode.SIDECAR` --
-    "draft KV pools that share the target KV slots but are stored apart from
-    it" (`cache_init_params.py:72-73`), the legacy non-packed hicache
-    behaviour, which skips the packed-row check entirely
-    (`base_spec_worker.py:335-340`). So this hook lets upstream decide and only
-    rewrites a PACKED verdict into the SIDECAR one when the pools actually
-    disagree.
-
-    The decision is driven by `store_dtype` -- the same fact the upstream check
-    itself compares (`host_pool_config.py:249-253` `_kv_row_signature`) -- and
-    not by `server_args.kv_cache_dtype`. The earlier version of this fix read
-    the arg, registered successfully, and silently delegated: by the time the
-    scheduler builds the KV cache the arg no longer read `int8`, so the guard
-    never fired while the crash kept happening.
-    """
     plan = original_fn(self, *args, **kwargs)
 
     from sglang.srt.speculative.base_spec_worker import (
@@ -539,7 +481,7 @@ def decline_packed_hicache_mtp_kunlun(original_fn, self, *args, **kwargs):
     try:
         target_pool = self.target_worker.model_runner.token_to_kv_pool
         drafts = tuple(r.token_to_kv_pool for r in self._draft_model_runners())
-    except Exception:  # layout not reachable; leave upstream's verdict alone
+    except Exception:
         return plan
     target_dtype = getattr(target_pool, "store_dtype", None)
     if not drafts or all(
@@ -547,20 +489,11 @@ def decline_packed_hicache_mtp_kunlun(original_fn, self, *args, **kwargs):
     ):
         return plan
 
-    logger.info(
-        "Kunlun: declining packed hicache MTP -- target KV row dtype %s, draft "
-        "%s; upstream requires them equal. Falling back to the SIDECAR draft "
-        "plan (draft pools stored apart from the target, which is the legacy "
-        "non-packed hicache behaviour).",
-        target_dtype,
-        [getattr(d, "store_dtype", None) for d in drafts],
+    log_info_on_rank0(
+        logger,
+        f"Kunlun: declining packed hicache MTP (target {target_dtype}, "
+        f"draft {[getattr(d, 'store_dtype', None) for d in drafts]}); using SIDECAR.",
     )
-    # Upstream assigns these *before* returning the PACKED plan
-    # (`base_spec_worker.py:302-304`), and the KV-cache builder consumes the
-    # field directly (`kv_cache_builder.py:113`), independently of the plan this
-    # hook returns. Leaving them set keeps the pack alive and the boot dies
-    # exactly as before -- measured: the hook logged its decline at 00:08:55 and
-    # the packed-row ValueError still followed 57 lines later.
     target_model_runner = self.target_worker.model_runner
     target_model_runner.mtp_draft_device_pools = ()
     target_model_runner.mtp_draft_mamba_pools = ()

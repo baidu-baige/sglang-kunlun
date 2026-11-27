@@ -14,6 +14,7 @@ from typing import Callable, Dict, List, Mapping, Optional, Tuple
 import torch
 
 from sglang.srt.plugins.hook_registry import HookType, plugin_hook
+from sglang_kunlun.kernels import dsv4_mixed_kv
 
 logger = logging.getLogger(__name__)
 _ENABLE_DSV4_ACCURACY_DUMPS = False
@@ -1772,6 +1773,18 @@ def dsv4_compress_norm_rope_store_v2_kunlun(
     plan_raw = plan[1].contiguous()
     if plan_raw.shape[0] == 0:
         return
+    int8_mixed_cache = kvcache.shape[1] == page_size * dsv4_mixed_kv.STRIDE
+    if int8_mixed_cache and kv.shape[-1] != (
+        dsv4_mixed_kv.NOPE_DIM + dsv4_mixed_kv.ROPE_DIM
+    ):
+        raise ValueError(
+            f"int8 mixed KV cache ({dsv4_mixed_kv.STRIDE} B/token) but "
+            f"compressor produced {kv.shape[-1]} cols"
+        )
+    if not int8_mixed_cache and kvcache.dtype == torch.int8:
+        raise ValueError(
+            f"int8 KV cache stride {kvcache.shape[1]} != {page_size * dsv4_mixed_kv.STRIDE}"
+        )
     freq_real = (
         torch.view_as_real(freq_cis).flatten(-2)
         if freq_cis.is_complex()
@@ -1789,7 +1802,8 @@ def dsv4_compress_norm_rope_store_v2_kunlun(
         plan.is_decode,
         plan.compress_ratio,
         page_size,
-        bf16_store,
+        False if int8_mixed_cache else bf16_store,
+        int8_mixed_cache,
     )
 
 
@@ -1839,26 +1853,37 @@ def dsv4_set_k_and_s_kunlun(
     nope_fp8_rope_bf16_pack,
     page_size: int,
 ):
-    """Store an unquantized DSV4 key through the Kunlun cache wrapper."""
+    """Store an unquantized or 604 B mixed INT8 DSV4 key through Kunlun ops."""
+    if (
+        getattr(nope_fp8_rope_bf16_pack, "kv_cache_dtype", None) == torch.int8
+        or (
+            buf.dtype == torch.int8
+            and buf.shape[1] == page_size * dsv4_mixed_kv.STRIDE
+        )
+    ):
+        import kunlun_ops
+
+        packed = nope_fp8_rope_bf16_pack.k_nope_fp8.to(
+            dsv4_mixed_kv.ROPE_DTYPE
+        ).contiguous()
+        flat = buf.view(torch.int8).reshape(-1, dsv4_mixed_kv.STRIDE)
+        loc_i32 = (
+            loc.clamp(min=0, max=flat.shape[0] - 1).to(torch.int32).contiguous()
+            if loc.numel()
+            else loc.to(torch.int32).contiguous()
+        )
+        kunlun_ops.quantize_mla_kv_cache_split_v2(
+            packed,
+            loc_i32,
+            flat,
+            dsv4_mixed_kv.NOPE_DIM,
+            dsv4_mixed_kv.ROPE_DIM,
+            dsv4_mixed_kv.GROUP_SIZE,
+        )
+        return
 
     max_valid_loc = buf.shape[0] * page_size - 1
     loc_safe = loc.clamp(min=0, max=max_valid_loc) if loc.numel() else loc
-    if (
-        os.environ.get("DSV4_MTP_PROBE") == "1"
-        and os.environ.get("RANK", "0") == "0"
-        and not getattr(dsv4_set_k_and_s_kunlun, "_probe_logged", False)
-    ):
-        logger.warning(
-            "[DSV4_CALLSTACK] set_k_and_s_v4 replacement buf_dtype=%s "
-            "buf_shape=%s loc_dtype=%s k_dtype=%s k_shape=%s page_size=%d",
-            buf.dtype,
-            tuple(buf.shape),
-            loc_safe.dtype,
-            nope_fp8_rope_bf16_pack.k_nope_fp8.dtype,
-            tuple(nope_fp8_rope_bf16_pack.k_nope_fp8.shape),
-            page_size,
-        )
-        dsv4_set_k_and_s_kunlun._probe_logged = True
     torch.ops.xspeedgate_ops.set_k_and_s_v4(
         buf, loc_safe, nope_fp8_rope_bf16_pack.k_nope_fp8, page_size
     )
@@ -6767,23 +6792,17 @@ _DSV4_IDENTITY_MAPPING_CACHE: dict[tuple[object, ...], torch.Tensor] = {}
 
 
 def _plain_copy(t: torch.Tensor) -> torch.Tensor:
-    """Materialise ``t`` as a plain contiguous tensor.
-
-    Inference tensors (the DSPARK draft runs under ``inference_mode``) reject
-    ``contiguous()`` / ``to()`` / ``view_as_real`` with "Cannot set version counter
-    for inference tensor". Allocating a fresh tensor with ``torch.empty`` and
-    ``copy_`` into it only touches the new tensor's counter, which PyTorch allows.
-    """
+    """Materialise t as a plain contiguous tensor outside inference_mode."""
     if not t.is_inference():
         return t if t.is_contiguous() else t.contiguous()
-    out = torch.empty(t.shape, dtype=t.dtype, device=t.device)
+    with torch.inference_mode(False):
+        out = torch.empty(t.shape, dtype=t.dtype, device=t.device)
     out.copy_(t)
     return out
 
 
 def _dsv4_cos_sin_cache(freqs_cis: torch.Tensor) -> torch.Tensor:
     """Return the pointer-stable GPT-J cache expected by the Kunlun RoPE op."""
-
     key = (
         freqs_cis.data_ptr(),
         tuple(freqs_cis.shape),
@@ -6792,31 +6811,18 @@ def _dsv4_cos_sin_cache(freqs_cis: torch.Tensor) -> torch.Tensor:
     )
     cached = _DSV4_FREQS_REAL_CACHE.get(key)
     if cached is None:
-        # The op reads this as ``cat((real, imag), dim=-1)``: the real parts of
-        # every frequency first, then the imaginary parts. Build exactly that.
-        #
-        # ``torch.cat`` on ``torch.real``/``torch.imag`` views bumps the version
-        # counter of an *inference* tensor (the DSPARK draft runs under
-        # inference_mode) and raises "Cannot set version_counter for inference
-        # tensor", so write into a fresh tensor we own instead -- only its counter
-        # moves. Do NOT use ``view_as_real(...).flatten(-2, -1)``: that is the
-        # *interleaved* layout (r0, i0, r1, i1, ...), not the concatenated halves
-        # (r0, r1, ..., i0, i1, ...). Feeding the interleaved form to the op pairs
-        # every rotation with the wrong cos/sin, which left greedy decoding
-        # fluent for the first few high-confidence tokens and then collapsed into
-        # repeated punctuation.
         if freqs_cis.is_complex():
-            parts = torch.view_as_real(_plain_copy(freqs_cis))
-            half = parts.shape[-2]
-            cached = torch.empty(
-                parts.shape[:-2] + (half * 2,),
-                dtype=parts.dtype,
-                device=parts.device,
-            )
-            cached[..., :half].copy_(parts[..., 0])
-            cached[..., half:].copy_(parts[..., 1])
+            with torch.inference_mode(False):
+                parts = torch.view_as_real(_plain_copy(freqs_cis))
+                half = parts.shape[-2]
+                cached = torch.empty(
+                    parts.shape[:-2] + (half * 2,),
+                    dtype=parts.dtype,
+                    device=parts.device,
+                )
+                cached[..., :half].copy_(parts[..., 0])
+                cached[..., half:].copy_(parts[..., 1])
         else:
-            # Already real-valued: the real/imag split is an identity.
             cached = _plain_copy(freqs_cis)
         _DSV4_FREQS_REAL_CACHE[key] = cached
     return cached
@@ -6839,10 +6845,10 @@ def _dsv4_rotate_gptj_tail(
 
     freqs_real = _dsv4_cos_sin_cache(freqs_cis)
     rope_dim = freqs_real.shape[-1]
-    rope_tail = value[..., -rope_dim:].contiguous()
+    rope_tail = value[..., -rope_dim:]
     rope_shape = rope_tail.shape
     rope_tail_3d = rope_tail.reshape(rope_shape[0], -1, rope_dim)
-    rotated, _ = torch.ops.xspeedgate_ops.flashinfer_rotary_embedding(
+    torch.ops.xspeedgate_ops.flashinfer_rotary_embedding(
         positions=positions.flatten(),
         rotary_dim=rope_dim,
         head_size=rope_dim,
@@ -6853,9 +6859,7 @@ def _dsv4_rotate_gptj_tail(
         offsets=None,
         inverse=False,
     )
-    result = value.clone()
-    result[..., -rope_dim:].copy_(rotated.reshape(rope_shape))
-    return result
+    return value
 
 @register_jit_op(
     "sglang.kernels.ops.attention.dsv4.norm_rope", "fused_rope_inplace"
@@ -6867,23 +6871,17 @@ def dsv4_fused_rope_inplace_kunlun(
     positions: torch.Tensor,
     inverse: bool = False,
 ) -> None:
-    """Apply the Kunlun GPT-J RoPE path with 0.5.14 semantics."""
-
+    """Apply the Kunlun GPT-J RoPE path in place."""
     if q.shape[0] == 0:
         return
 
     freqs_real = _dsv4_cos_sin_cache(freqs_cis)
     rotary_dim = q.shape[-1]
     q_shape = q.shape
-    q_input = q.contiguous().reshape(q_shape[0], -1, rotary_dim)
-
+    q_input = q.reshape(q_shape[0], -1, rotary_dim)
     k_shape = k.shape if k is not None else None
-    k_input = (
-        k.contiguous().reshape(k_shape[0], -1, rotary_dim)
-        if k is not None
-        else None
-    )
-    q_rotated, k_rotated = torch.ops.xspeedgate_ops.flashinfer_rotary_embedding(
+    k_input = k.reshape(k_shape[0], -1, rotary_dim) if k is not None else None
+    torch.ops.xspeedgate_ops.flashinfer_rotary_embedding(
         positions=positions.flatten(),
         rotary_dim=rotary_dim,
         head_size=rotary_dim,
@@ -6894,9 +6892,6 @@ def dsv4_fused_rope_inplace_kunlun(
         offsets=None,
         inverse=inverse,
     )
-    q.copy_(q_rotated.reshape(q_shape))
-    if k is not None:
-        k.copy_(k_rotated.reshape(k_shape))
 
 
 @register_jit_op(
@@ -7102,11 +7097,36 @@ def dsv4_fused_k_norm_rope_flashmla_kunlun(
         and not getattr(dsv4_fused_k_norm_rope_flashmla_kunlun, "_dumped", False)
     )
     rotated_rows = rotated.reshape(rotated.shape[0], -1)
+    if kvcache.dtype == torch.int8 and kvcache.shape[1] == (
+        page_size * dsv4_mixed_kv.STRIDE
+    ):
+        import kunlun_ops
+
+        committed_rotated = (
+            torch.where(
+                committed,
+                rotated_rows,
+                torch.zeros((), dtype=rotated_rows.dtype, device=rotated_rows.device),
+            )
+            .to(dsv4_mixed_kv.ROPE_DTYPE)
+            .contiguous()
+        )
+        flat = kvcache.view(torch.int8).reshape(-1, dsv4_mixed_kv.STRIDE)
+        loc_i32 = loc.to(torch.int32).contiguous()
+        kunlun_ops.quantize_mla_kv_cache_split_v2(
+            committed_rotated,
+            loc_i32,
+            flat,
+            dsv4_mixed_kv.NOPE_DIM,
+            dsv4_mixed_kv.ROPE_DIM,
+            dsv4_mixed_kv.GROUP_SIZE,
+        )
+        return
+    if kvcache.dtype == torch.int8:
+        raise ValueError(
+            f"int8 KV cache stride {kvcache.shape[1]} != {page_size * dsv4_mixed_kv.STRIDE}"
+        )
     if rotated_rows.dtype != kvcache.dtype:
-        # ``set_k_and_s_v4_with_mapping`` copies 2-byte elements without
-        # converting, so handing it bf16 rows for an fp16 cache
-        # (--kv-cache-dtype fp16) reinterprets the bits: the sign survives and
-        # the magnitude is scrambled. Convert explicitly.
         rotated_rows = rotated_rows.to(kvcache.dtype)
     rotated_rows = torch.where(
         committed,
@@ -8630,6 +8650,32 @@ def dsv4_dequantize_k_cache_paged_kunlun(
     _assert_v4_kv_layout(layout, "dequantize_k_cache_paged")
     buf = quant_k_cache.reshape(quant_k_cache.shape[0], -1)
     width = buf.shape[1]
+    if quant_k_cache.dtype == torch.int8:
+        stride = dsv4_mixed_kv.STRIDE
+        assert width >= page_size * stride, (
+            f"page of {width} bytes cannot hold {page_size} x {stride} int8 slots"
+        )
+        token_ids = page_table_1_flattened.reshape(-1).to(torch.long)
+        if width == page_size * stride:
+            rows = buf.reshape(-1, stride).index_select(0, token_ids)
+        else:
+            slot_start = (
+                torch.div(token_ids, page_size, rounding_mode="floor") * width
+                + (token_ids % page_size) * stride
+            )
+            lane = torch.arange(stride, device=buf.device)
+            rows = (
+                buf.reshape(-1)
+                .take((slot_start.unsqueeze(1) + lane.unsqueeze(0)).reshape(-1))
+                .reshape(-1, stride)
+            )
+        dense = dsv4_mixed_kv.unpack_mixed_int8(rows.contiguous()).reshape(
+            -1, 1, DSV4_KV_DIM
+        )
+        if out is None:
+            return dense
+        out.copy_(dense.to(out.dtype))
+        return out
     # A page is `page_size` contiguous 512-wide slots, possibly followed by
     # padding: the compressed pools allocate the widest ratio's page and the
     # reader slices `page_size * DSV4_KV_DIM` off the front (see the

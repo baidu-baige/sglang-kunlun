@@ -29,12 +29,10 @@ from typing import Optional, Tuple
 import numpy as np
 import torch
 
+from sglang_kunlun.kernels import dsv4_mixed_kv
 from sglang_kunlun.kernels.kernel_ops import (
     note_op_path,
-    op_probe,
-    op_probe_shape,
     register_jit_op,
-    register_triton_op,
 )
 
 
@@ -116,6 +114,70 @@ def fake_quant_compressed_kv_kunlun(x: torch.Tensor) -> torch.Tensor:
     return _fake_quant_compressed_kv_torch(x)
 
 
+def _rope_fq4_fused(
+    x: torch.Tensor,
+    freqs: torch.Tensor,
+    rope_dim: int,
+    compressed_kv: bool,
+    inverse: bool = False,
+    block_size: int = 32,
+) -> Optional[torch.Tensor]:
+    """Run tail RoPE + FP4 round-trip on XSpeedGate for bf16/fp16 inputs."""
+    if not (
+        x.is_cuda
+        and x.dtype in (torch.bfloat16, torch.float16)
+        and x.shape[-1] in (128, 512)
+        and rope_dim == 64
+        and (compressed_kv or block_size == 32)
+        and hasattr(torch.ops.xspeedgate_ops, "rope_tail_fake_quant_fp4_kernel")
+    ):
+        return None
+    from sglang.kernels.ops.quantization.fp4_fake_quant import FP4_AMAX_FLOOR
+
+    packed = x.to(torch.bfloat16).contiguous()
+    out = torch.empty_like(packed)
+    if packed.numel() == 0:
+        return out.to(x.dtype)
+    x_rows = packed.reshape(-1, packed.shape[-1])
+    out_rows = out.reshape_as(x_rows)
+    f = torch.view_as_real(freqs).contiguous()
+    torch.ops.xspeedgate_ops.rope_tail_fake_quant_fp4_kernel(
+        x_rows,
+        f,
+        out_rows,
+        x_rows.stride(0),
+        out_rows.stride(0),
+        f.stride(0),
+        x_rows.shape[0] // packed.shape[0],
+        packed.shape[-1],
+        rope_dim,
+        16 if compressed_kv else block_size,
+        FP4_AMAX_FLOOR,
+        inverse,
+        compressed_kv,
+        x_rows.shape[0],
+    )
+    return out.to(x.dtype)
+
+
+@register_jit_op(
+    "sglang.srt.layers.attention.dsv4.dsv41_sparse",
+    "_rope_fq4",
+)
+def _rope_fq4_kunlun(
+    x: torch.Tensor,
+    freqs: torch.Tensor,
+    rope_dim: int,
+    *,
+    compressed_kv: bool = False,
+    positions: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """RoPE + fake FP4 quantization supporting both bf16 and fp16 on Kunlun."""
+    return rope_tail_fake_quant_fp4_kunlun(
+        x, freqs, rope_dim, compressed_kv=compressed_kv, positions=positions
+    )
+
+
 @register_jit_op(
     "sglang.kernels.ops.attention.dsv4.fp4_rope_fake_quant",
     "rope_tail_fake_quant_fp4",
@@ -130,23 +192,9 @@ def rope_tail_fake_quant_fp4_kunlun(
     compressed_kv: bool = False,
     positions: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Rotate the last `rope_dim` features, then FP4 round-trip.
-
-    Delegates to the repo's torch oracle for the RoPE and the per-32 UE8M0 FP4
-    step; the compressed-KV (per-16 E4M3) step uses the XPU-safe E4M3 rounding
-    above because the oracle's fp8 dtype cast is unimplemented on P800.
-
-    ``positions`` (0.5.22): when given, ``freqs`` is the whole table and row ``t``
-    reads ``freqs[positions[t]]`` -- the fused kernel gathers it itself. The
-    torch path has to do the gather, exactly as ``dsv41_sparse._rope_fq4`` does
-    on its own non-fused branch; dropping it would rope every row with the
-    table's leading entries.
-    """
+    """Rotate the last rope_dim features, then FP4 round-trip."""
     from sglang.srt.layers.attention.dsv4.dsv41_sparse import rope_tail
-    from sglang.kernels.ops.quantization.fp4_fake_quant import (
-        FP4_AMAX_FLOOR,
-        fake_quant_fp4,
-    )
+    from sglang.kernels.ops.quantization.fp4_fake_quant import fake_quant_fp4
 
     if positions is not None:
         assert positions.dim() == 1 and positions.shape[0] == x.shape[0], (
@@ -154,30 +202,11 @@ def rope_tail_fake_quant_fp4_kunlun(
             x.shape,
         )
         freqs = freqs[positions]
-    if (
-        x.is_cuda
-        and x.dtype == torch.bfloat16
-        and x.shape[-1] in (128, 512)
-        and rope_dim == 64
-        and (compressed_kv or block_size == 32)
-        and hasattr(torch.ops.xspeedgate_ops, "rope_tail_fake_quant_fp4_kernel")
-    ):
-        # Gather positions at the new wrapper boundary before invoking the old
-        # operator ABI, which receives per-token frequencies.
-        packed = x.contiguous()
-        out = torch.empty_like(packed)
-        if packed.numel() == 0:
-            return out
-        x_rows = packed.reshape(-1, packed.shape[-1])
-        out_rows = out.reshape_as(x_rows)
-        f = torch.view_as_real(freqs).contiguous()
-        torch.ops.xspeedgate_ops.rope_tail_fake_quant_fp4_kernel(
-            x_rows, f, out_rows, x_rows.stride(0), out_rows.stride(0),
-            f.stride(0), x_rows.shape[0] // packed.shape[0],
-            packed.shape[-1], rope_dim, 16 if compressed_kv else block_size,
-            FP4_AMAX_FLOOR, inverse, compressed_kv, x_rows.shape[0],
-        )
-        return out
+    fused = _rope_fq4_fused(
+        x, freqs, rope_dim, compressed_kv, inverse=inverse, block_size=block_size
+    )
+    if fused is not None:
+        return fused
     rotated = rope_tail(x, freqs, rope_dim, inverse)
     if compressed_kv:
         return _fake_quant_compressed_kv_torch(rotated)
@@ -1324,13 +1353,40 @@ def fused_store_cache_kunlun(
     # layout branch, while the Kunlun half cache returns early below. To know "whether this path is reached", first
     # check whether the function itself was called and what dtype the cache is.
     if freqs_cis is not None:
-        # V4.1's CUDA kernel folds the rotation of the 64-dim RoPE tail into the store, so fp4/fp8 only round
-        # once. The Kunlun pool is plain fp16 with no fusable quantization — but here upstream passes an **unrotated**
-        # latent, and silently storing it would be a wrong-value path.
         raise NotImplementedError(
-            "fused_store_cache(freqs_cis=...) reaches the Kunlun half-cache path; "
-            "the caller must pass the already-rotated latent (freqs_cis=None)"
+            "fused_store_cache(freqs_cis=...) requires already-rotated latent"
         )
+    if (
+        cache.dtype == torch.int8
+        and cache.shape[1] == page_size * dsv4_mixed_kv.STRIDE
+    ):
+        if input.shape[-1] != (
+            dsv4_mixed_kv.NOPE_DIM + dsv4_mixed_kv.ROPE_DIM
+        ):
+            raise ValueError(
+                f"int8 mixed latent cache ({dsv4_mixed_kv.STRIDE} B/token) "
+                f"expected {dsv4_mixed_kv.NOPE_DIM + dsv4_mixed_kv.ROPE_DIM} cols"
+            )
+        import kunlun_ops
+
+        note_op_path(
+            "fused_store_cache", "kunlun_ops:quantize_mla_kv_cache_split_v2"
+        )
+        flat = cache.view(torch.int8).reshape(-1, dsv4_mixed_kv.STRIDE)
+        loc_i32 = (
+            indices.clamp(min=0, max=flat.shape[0] - 1)
+            .to(torch.int32)
+            .contiguous()
+        )
+        kunlun_ops.quantize_mla_kv_cache_split_v2(
+            input.to(dsv4_mixed_kv.ROPE_DTYPE).contiguous(),
+            loc_i32,
+            flat,
+            dsv4_mixed_kv.NOPE_DIM,
+            dsv4_mixed_kv.ROPE_DIM,
+            dsv4_mixed_kv.GROUP_SIZE,
+        )
+        return
     if cache.dtype in (torch.float16, torch.bfloat16):
         # Kunlun half-cache layout. `DeepSeekV4SingleKVPool` has been hooked on this platform
         # (`hooks/mem_cache/common.py::dsv4_create_buffer_kunlun` /
@@ -1421,3 +1477,181 @@ def fused_store_cache_kunlun(
         )
         rbase = page * bpp + slot * slot_bytes + nope_dim
         flat[(rbase[:, None] + rope_lane[None, :]).reshape(-1)] = rope.reshape(-1)
+
+
+def _low_ratio_layout_int(layout, cache: torch.Tensor) -> int:
+    """Map upstream KVLayout enum/str to the XSpeedGate op layout integer."""
+    if cache.dtype in (torch.bfloat16, torch.float16):
+        return 3
+    if cache.dtype == torch.int8:
+        raise NotImplementedError(
+            "fused low-ratio compress does not support Kunlun 604 B mixed int8 cache"
+        )
+    mapping = {"v4": 0, "v41": 1, "v41_fp4": 2}
+    name = str(getattr(layout, "value", layout)).lower()
+    if name not in mapping:
+        raise NotImplementedError(
+            f"fused low-ratio compress: unsupported KV layout {name!r}"
+        )
+    return mapping[name]
+
+
+def _xsg_low_ratio_op(name: str):
+    """Fetch a required low-ratio compress operator from xspeedgate_ops."""
+    op = getattr(torch.ops.xspeedgate_ops, name, None)
+    if op is None:
+        raise RuntimeError(f"xspeedgate_ops.{name} is missing; require >=1.7.0")
+    return op
+
+
+def _bf16_fp16_contig(t: torch.Tensor) -> torch.Tensor:
+    """Return a contiguous bf16/fp16 view or cached bf16 cast of weight t."""
+    if t.dtype in (torch.bfloat16, torch.float16):
+        return t if t.is_contiguous() else t.contiguous()
+    cached = getattr(t, "_kunlun_bf16_fp16_contig", None)
+    if cached is not None and cached.shape == t.shape:
+        return cached
+    out = t.to(torch.bfloat16).contiguous()
+    try:
+        setattr(t, "_kunlun_bf16_fp16_contig", out)
+    except Exception:
+        pass
+    return out
+
+
+@register_jit_op(
+    "sglang.kernels.ops.attention.dsv4.low_ratio_compress",
+    "c1_decode_norm_rope_store",
+)
+def c1_decode_norm_rope_store_kunlun(
+    kv_input: torch.Tensor,
+    norm_weight: torch.Tensor,
+    positions: torch.Tensor,
+    out_loc: torch.Tensor,
+    eps: float,
+    freqs_cis: torch.Tensor,
+    k_cache: torch.Tensor,
+    *,
+    page_size: int,
+    layout=None,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """RMSNorm + tail RoPE + fake-quant + cache store in one XSpeedGate launch."""
+    op = _xsg_low_ratio_op("c1_decode_norm_rope_store")
+    layout_int = _low_ratio_layout_int(layout, k_cache)
+    note_op_path("c1_decode_norm_rope_store", "xspeedgate")
+    kv_contig = kv_input if kv_input.is_contiguous() else kv_input.contiguous()
+    return op(
+        kv_contig,
+        _bf16_fp16_contig(norm_weight),
+        positions,
+        out_loc,
+        float(eps),
+        freqs_cis,
+        k_cache,
+        int(page_size),
+        layout_int,
+        out,
+    )
+
+
+@register_jit_op(
+    "sglang.kernels.ops.attention.dsv4.low_ratio_compress",
+    "c2_decode_norm_rope_store",
+)
+def c2_decode_norm_rope_store_kunlun(
+    kv_input: torch.Tensor,
+    kv_state: torch.Tensor,
+    norm_weight: torch.Tensor,
+    positions: torch.Tensor,
+    req: torch.Tensor,
+    raw_out_loc: torch.Tensor,
+    eps: float,
+    freqs_cis: torch.Tensor,
+    k_cache: torch.Tensor,
+    *,
+    page_size: int,
+    ring_size: int,
+    draft_len: int = 1,
+    layout=None,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Pair-pool + RMSNorm + tail RoPE + fake-quant + cache store in one launch."""
+    op = _xsg_low_ratio_op("c2_decode_norm_rope_store")
+    layout_int = _low_ratio_layout_int(layout, k_cache)
+    note_op_path("c2_decode_norm_rope_store", "xspeedgate")
+    return op(
+        kv_input,
+        kv_state,
+        _bf16_fp16_contig(norm_weight),
+        positions,
+        req,
+        raw_out_loc,
+        float(eps),
+        freqs_cis,
+        k_cache,
+        int(page_size),
+        int(ring_size),
+        int(draft_len),
+        layout_int,
+        out,
+    )
+
+
+@register_jit_op(
+    "sglang.kernels.ops.attention.dsv4.low_ratio_compress",
+    "c2_prefill_norm_rope_store",
+)
+def c2_prefill_norm_rope_store_kunlun(
+    kv_input: torch.Tensor,
+    kv_state: torch.Tensor,
+    norm_weight: torch.Tensor,
+    positions: torch.Tensor,
+    req: torch.Tensor,
+    raw_out_loc: torch.Tensor,
+    eps: float,
+    freqs_cis: torch.Tensor,
+    k_cache: torch.Tensor,
+    extend_start_loc: torch.Tensor,
+    extend_seq_lens: torch.Tensor,
+    *,
+    page_size: int,
+    ring_size: int,
+    layout=None,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Raise on ratio-2 extend variant as XSpeedGate only supports decode/verify."""
+    raise NotImplementedError(
+        "c2_prefill_norm_rope_store has no XSpeedGate implementation"
+    )
+
+
+@register_jit_op(
+    "sglang.kernels.ops.attention.dsv4.fp4_indexer_rope",
+    "index_k_norm_rope_pack_store",
+)
+def index_k_norm_rope_pack_store_kunlun(
+    input: torch.Tensor,
+    norm_weight: torch.Tensor,
+    eps: float,
+    freqs_cis: torch.Tensor,
+    positions: torch.Tensor,
+    loc: torch.Tensor,
+    cache: torch.Tensor,
+    *,
+    ratio: int,
+) -> None:
+    """RMSNorm(128) + grouped tail RoPE(64) + two-stage quant + index-K store."""
+    op = _xsg_low_ratio_op("index_k_norm_rope_pack_store")
+    note_op_path("index_k_norm_rope_pack_store", "xspeedgate")
+    op(
+        input,
+        _bf16_fp16_contig(norm_weight),
+        float(eps),
+        freqs_cis,
+        positions,
+        loc,
+        cache,
+        int(ratio),
+    )
+

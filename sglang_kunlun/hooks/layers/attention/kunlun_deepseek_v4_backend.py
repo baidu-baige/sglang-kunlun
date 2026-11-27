@@ -31,6 +31,7 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context
     is_in_breakable_cuda_graph,
 )
 from sglang.srt.plugins.hook_registry import HookType, plugin_hook
+from sglang_kunlun.kernels import dsv4_mixed_kv
 from sglang_kunlun.kernels.kernel_ops import (
     _dsv4_topk_torch_fallback,
     build_causal_swa_page_indices_kunlun,
@@ -475,6 +476,108 @@ def _hybrid_seq_lens_i32(owner, seq_lens, n, capturing):
     return buffer
 
 
+def _call_xpu_malloc(fn, nbytes: int) -> int:
+    import ctypes
+
+    ptr = ctypes.c_void_p()
+    ret = fn(ctypes.byref(ptr), ctypes.c_uint64(nbytes), 1)
+    if ret != 0 or not ptr.value:
+        raise RuntimeError(f"xpu_malloc(XPU_MEM_L3, {nbytes}) failed, ret={ret}")
+    return int(ptr.value)
+
+
+def _xpu_malloc_l3(nbytes: int) -> int:
+    """Allocate persistent L3 memory via xpu_malloc(XPU_MEM_L3) and return pointer."""
+    cached = getattr(_xpu_malloc_l3, "_fn", None)
+    if cached is not None:
+        return cached(nbytes)
+    import ctypes
+    import torch_xmlir  # noqa: F401
+
+    candidates = []
+    try:
+        candidates.append(ctypes.CDLL(None))
+    except OSError:
+        pass
+    for name in ("libxpurt.so.2", "libxpurt.so", "libxpuapi.so", "libXMLIRRuntime.so"):
+        try:
+            candidates.append(ctypes.CDLL(name))
+        except OSError:
+            continue
+    last_err = None
+    for lib in candidates:
+        try:
+            fn = lib.xpu_malloc
+            fn.argtypes = [
+                ctypes.POINTER(ctypes.c_void_p),
+                ctypes.c_uint64,
+                ctypes.c_int,
+            ]
+            fn.restype = ctypes.c_int
+        except AttributeError as exc:
+            last_err = exc
+            continue
+        _xpu_malloc_l3._fn = lambda n, _f=fn: _call_xpu_malloc(_f, n)
+        return _xpu_malloc_l3._fn(nbytes)
+    raise RuntimeError(f"xpu_malloc not resolvable (last={last_err})")
+
+
+def _mixed_cache_l3_buffer(device, stream):
+    """Return persistent (ptr, nbytes) L3 scratch for device + stream."""
+    buffers = getattr(_mixed_cache_l3_buffer, "_buffers", None)
+    if buffers is None:
+        buffers = {}
+        _mixed_cache_l3_buffer._buffers = buffers
+    key = (device, stream.cuda_stream)
+    entry = buffers.get(key)
+    if entry is not None:
+        return entry[0], entry[1]
+
+    nbytes = 90 * 1024 * 1024
+    keepalive = None
+    try:
+        with torch.cuda.device(device):
+            ptr = _xpu_malloc_l3(nbytes)
+    except Exception as exc:
+        from torch_xmlir.xpu.memory import use_l3
+
+        logger.error("xpu_malloc(XPU_MEM_L3, %d) failed (%r); GM fallback", nbytes, exc)
+        with use_l3():
+            keepalive = torch.empty(nbytes, dtype=torch.uint8, device=device)
+        ptr = keepalive.data_ptr()
+    buffers[key] = (ptr, nbytes, keepalive)
+    return ptr, nbytes
+
+
+def _mixed_cache_side_stream(device):
+    """Return a per-device side stream for hybrid_attention_with_mixed_cache."""
+    streams = getattr(_mixed_cache_side_stream, "_streams", None)
+    if streams is None:
+        streams = {}
+        _mixed_cache_side_stream._streams = streams
+    device = torch.device(device)
+    if device.index is None:
+        device = torch.device(device.type, torch.cuda.current_device())
+    stream = streams.get(device)
+    if stream is None:
+        stream = torch.cuda.Stream(device=device)
+        streams[device] = stream
+    return stream
+
+
+def _mixed_cache_launch(op, operands, args, kwargs, device):
+    """Launch mixed-cache op fenced against the caller's stream."""
+    side = _mixed_cache_side_stream(device)
+    current = torch.cuda.current_stream(device=device)
+    side.wait_stream(current)
+    for tensor in operands:
+        if tensor is not None:
+            tensor.record_stream(side)
+    rc = op(*args, side.cuda_stream, **kwargs)
+    current.wait_stream(side)
+    return rc
+
+
 def _kunlun_hybrid_decode_enabled() -> bool:
     """``SGLANG_KUNLUN_DSV4_HYBRID_DECODE``: kill switch for the hybrid decode adapter.
 
@@ -537,10 +640,18 @@ def _try_flash_mla_hybrid(
     ):
         return bail("attn-sink-shape")
     caches = (k_cache, extra_k_cache)
+    mixed_int8 = all(
+        cache.dtype == torch.int8 and cache.shape[-1] == dsv4_mixed_kv.STRIDE
+        for cache in caches
+    )
+    if mixed_int8 and q.dtype != dsv4_mixed_kv.ROPE_DTYPE:
+        return bail(f"mixed-cache-q-dtype:{q.dtype}")
+    cache_row = dsv4_mixed_kv.STRIDE if mixed_int8 else dim
     for name, cache in zip(("win", "com"), caches):
         if (
-            cache.dtype != q.dtype or cache.device != q.device
-            or cache.ndim < 2 or cache.shape[-1] != dim
+            (cache.dtype != q.dtype and not mixed_int8)
+            or cache.device != q.device
+            or cache.ndim < 2 or cache.shape[-1] != cache_row
             or cache.numel() == 0 or not cache.is_contiguous()
         ):
             return bail(f"cache-layout:{name}")
@@ -638,7 +749,7 @@ def _try_flash_mla_hybrid(
                 torch.arange(idx.shape[-1], device=q.device)[None, None, :]
                 < inferred.reshape(n, 1, 1)
             )
-            rows = cache.numel() // dim
+            rows = cache.numel() // cache_row
             if bool((((idx < 0) | (idx >= rows)) & active).any()):
                 return bail(f"index-out-of-range:{name}")
             if bool((inferred <= 0).any()):
@@ -647,9 +758,12 @@ def _try_flash_mla_hybrid(
         import kunlun_ops
     except ImportError:
         return bail("kunlun_ops-missing")
-    op = getattr(kunlun_ops, "hybrid_attention", None)
+    op_name = (
+        "hybrid_attention_with_mixed_cache" if mixed_int8 else "hybrid_attention"
+    )
+    op = getattr(kunlun_ops, op_name, None)
     if op is None:
-        return bail("hybrid_attention-op-missing")
+        return bail(f"{op_name}-op-missing")
     q3 = q.squeeze(1)
     if capturing and not q3.is_contiguous():
         return bail("q-non-contiguous-in-capture")
@@ -729,9 +843,9 @@ def _try_flash_mla_hybrid(
     # FlashMLA returns KV-only LSE. Fold sink ourselves so the contract does
     # not depend on whether hybrid includes sink in its returned LSE.
     op_arguments = dict(
-        q=q3, win_kv_cache=k_cache.reshape(-1, dim),
+        q=q3, win_kv_cache=k_cache.reshape(-1, cache_row),
         win_indices=win_idx.squeeze(1).contiguous(),
-        com_kv_cache=extra_k_cache.reshape(-1, dim),
+        com_kv_cache=extra_k_cache.reshape(-1, cache_row),
         com_indices=com_idx.squeeze(1).contiguous(),
         o=out, max_logits=max_logits, lse=lse,
         qlod_cpu=lod_cpu, qlod_xpu=lod_xpu,
@@ -742,6 +856,17 @@ def _try_flash_mla_hybrid(
         compress_ratio=kunlun_compress_ratio, com_topk=com_idx.shape[-1],
         attn_sink=None, side_stream=-1,
     )
+    if mixed_int8:
+        current = torch.cuda.current_stream(device=q.device)
+        l3_buf_ptr, l3_buf_nbytes = _mixed_cache_l3_buffer(q.device, current)
+        op_arguments["l3_buf"] = l3_buf_ptr
+        op_arguments["l3_buf_size"] = l3_buf_nbytes
+        side = _mixed_cache_side_stream(q.device)
+        side.wait_stream(current)
+        for _t in op_arguments.values():
+            if isinstance(_t, torch.Tensor) and _t.is_cuda:
+                _t.record_stream(side)
+        op_arguments["side_stream"] = side.cuda_stream
     trace = _hybrid_trace_before(op_arguments, kunlun_layer_id, {
         "topk_length": topk_length, "extra_topk_length": extra_topk_length,
         "sink_folded_after_kernel": attn_sink,
@@ -756,9 +881,12 @@ def _try_flash_mla_hybrid(
         "exit", kunlun_layer_id, capturing, capture_phase, f"rc={rc}"
     )
     _hybrid_trace_after(trace, op_arguments, rc)
-    # Never retry after a failed launch: the stream/device may be invalid.
+    if mixed_int8:
+        torch.cuda.current_stream(device=q.device).wait_stream(
+            _mixed_cache_side_stream(q.device)
+        )
     if isinstance(rc, int) and rc != 0:
-        raise RuntimeError(f"kunlun_ops.hybrid_attention failed with rc={rc}")
+        raise RuntimeError(f"kunlun_ops.{op_name} failed with rc={rc}")
     if attn_sink is not None:
         out = (out.float() * torch.sigmoid(
             lse - attn_sink.float().view(1, heads)
@@ -803,12 +931,21 @@ def _kunlun_sparse_prefill_capable() -> bool:
 
 
 def _resolve_flash_mla_sparse_fwd():
-    """Return the ``flash_mla_sparse_fwd`` entrypoint, whichever module carries it.
-
-    Newer builds moved this entrypoint out of kunlun_ops into chen_ops, so take
-    whichever module actually carries it instead of assuming either.
-    """
+    """Return the flash_mla_sparse_fwd entrypoint, honoring DSV4_SPARSE_FWD_IMPL."""
     import kunlun_ops
+
+    impl = os.environ.get("DSV4_SPARSE_FWD_IMPL", "auto")
+    if impl in ("chen_ops", "kunlun_ops"):
+        if impl == "chen_ops":
+            import chen_ops as mod
+        else:
+            mod = kunlun_ops
+        pinned = getattr(mod, "flash_mla_sparse_fwd", None)
+        if pinned is None:
+            raise AttributeError(
+                f"DSV4_SPARSE_FWD_IMPL={impl} but {impl} has no flash_mla_sparse_fwd"
+            )
+        return pinned
 
     sparse_fwd = getattr(kunlun_ops, "flash_mla_sparse_fwd", None)
     if sparse_fwd is None:
@@ -1473,6 +1610,22 @@ def _draft_token_count() -> int:
         return 0
 
 
+def _unpack_mixed_int8_for_reference(cache: torch.Tensor, indices: torch.Tensor):
+    """Dequantize only the rows touched by indices and remap indices onto them."""
+    flat = indices.reshape(-1).to(torch.long)
+    rows = cache.shape[0]
+    valid = (flat >= 0) & (flat < rows)
+    safe = torch.where(valid, flat, torch.zeros_like(flat))
+    if bool(valid.any()):
+        unique = torch.unique(safe[valid])
+    else:
+        unique = torch.zeros(1, dtype=torch.long, device=flat.device)
+    dense = dsv4_mixed_kv.unpack_mixed_int8(cache.index_select(0, unique).contiguous())
+    remap = torch.searchsorted(unique, safe).to(indices.dtype)
+    remap = torch.where(valid, remap, torch.full_like(remap, -1))
+    return dense, remap.reshape(indices.shape)
+
+
 def _dsv4_page_table_span(max_seq_len: int, seq_lens_casual: torch.Tensor) -> int:
     """Return a page-table span that covers every row's causal length.
 
@@ -1499,6 +1652,13 @@ def _dsv4_page_table_span(max_seq_len: int, seq_lens_casual: torch.Tensor) -> in
     # capturing=False while the lens are still uninitialised, which sized the
     # table from garbage and OOMed with a 2 TB allocation.
     return min(needed, bound)
+
+
+def _dsv4_page_table_span_static(max_seq_len: int) -> int:
+    """Return a batch-independent page-table span for CUDA-graph metadata."""
+    if os.environ.get("DSV4_PAGE_TABLE_COVER_CASUAL", "1") != "1":
+        return max_seq_len
+    return max_seq_len + _draft_token_count() + _page_slack()
 
 
 def _forward_c4_indexer_impl(
@@ -1672,7 +1832,9 @@ class KunlunDeepseekV4AttnBackend(DeepseekV4AttnBackend):
         self._verify_row_lod_aux = {}
         self._attention_decode_aux = {}
         self._attention_graph_extend_aux = {}
+        self._extend_lod_aux = {}
         self._c4_decode_aux = {}
+        self._static_page_table_span = False
 
     def init_forward_metadata_indexer(
         self,
@@ -1757,15 +1919,12 @@ class KunlunDeepseekV4AttnBackend(DeepseekV4AttnBackend):
         self._low_ratio_index_topk_sm90_decode(layer, x, q_lora, req, pos)
         if layer.indexer.is_candidate_source and self.candidate_masks is not None:
             mask = self.candidate_masks["rows"]
-            block_size = layer.indexer.candidate_block_size
-            padding = (-mask.shape[1]) % block_size
-            blocked = torch.nn.functional.pad(mask, (0, padding)).unflatten(
-                -1, (-1, block_size)
-            ).any(-1)
-            count = min(layer.indexer.candidate_topk_blocks, blocked.shape[1])
-            values, ids = blocked.to(torch.int32).topk(count, dim=-1)
-            ids = ids.to(torch.int32).masked_fill(values == 0, -1)
-            self._publish_candidate_metadata(BlockIds(blocks=ids, decode_mask=mask))
+            self._publish_candidate_metadata(
+                BlockIds(
+                    blocks=mask.new_empty((mask.shape[0], 0), dtype=torch.int32),
+                    decode_mask=mask,
+                )
+            )
 
     def _low_ratio_fp4_lut(self, device) -> torch.Tensor:
         """Device-resident E2M1 fp4 code->value table for the fused indexer op.
@@ -1888,8 +2047,7 @@ class KunlunDeepseekV4AttnBackend(DeepseekV4AttnBackend):
                 cm = torch.nn.functional.pad(cm, (0, window - cm.shape[1]))
             cand_mask = cm[:, :window].contiguous()
         else:
-            # Ignored when `is_consume` is False, but the op still type-checks it.
-            cand_mask = torch.zeros((rows, window), dtype=torch.bool, device=q.device)
+            cand_mask = torch.empty((rows, window), dtype=torch.bool, device=q.device)
 
         page_out, published = getattr(torch.ops.xspeedgate_ops, op_name)(
             q,
@@ -1911,8 +2069,7 @@ class KunlunDeepseekV4AttnBackend(DeepseekV4AttnBackend):
 
         page_indices[:rows, :k] = page_out
         if is_publish:
-            # Row-keyed mask shared with the native path's consume layers.
-            self.candidate_masks = {"rows": published.to(torch.bool)}
+            self.candidate_masks = {"rows": published.view(torch.bool)}
 
     def _low_ratio_index_topk_sm90_decode_native(self, layer, x, q_lora, req, pos) -> None:
         """Capture-safe low-ratio decode/verify indexer top-k.
@@ -2184,7 +2341,13 @@ class KunlunDeepseekV4AttnBackend(DeepseekV4AttnBackend):
                 forward_batch.positions.numel(),
                 forward_batch.seq_lens.device,
             )
-        super().init_forward_metadata_out_graph(forward_batch, in_capture=in_capture)
+        self._static_page_table_span = True
+        try:
+            super().init_forward_metadata_out_graph(
+                forward_batch, in_capture=in_capture
+            )
+        finally:
+            self._static_page_table_span = False
         if (
             forward_batch.forward_mode.is_decode_or_idle()
             and _hybrid_seq_lens_prerefresh_enabled()
@@ -2634,7 +2797,11 @@ class KunlunDeepseekV4AttnBackend(DeepseekV4AttnBackend):
         is preserved.
         """
         page_size = self.page_size
-        span = _dsv4_page_table_span(max_seq_len, seq_lens_casual)
+        span = (
+            _dsv4_page_table_span_static(max_seq_len)
+            if self._static_page_table_span
+            else _dsv4_page_table_span(max_seq_len, seq_lens_casual)
+        )
         if (
             span > 0
             and req_to_token.dtype == torch.int32
@@ -2704,6 +2871,11 @@ class KunlunDeepseekV4AttnBackend(DeepseekV4AttnBackend):
 
         del forward_batch, num_qo_tokens, build_snapshot
         return SharedReadEnds.UNKNOWN
+
+    @property
+    def requires_eager_metadata(self) -> bool:
+        """Keep metadata preparation eager and out of MetadataGlueGraph."""
+        return True
 
     def glue_target_verify_metadata(self) -> str:
         """Refuse the 0.5.23 metadata glue graph.
@@ -3028,7 +3200,9 @@ class KunlunDeepseekV4AttnBackend(DeepseekV4AttnBackend):
         if _is_graph_extend_mode(forward_batch.forward_mode) and not getattr(
             forward_batch, "_kunlun_ragged_draft_extend", False
         ):
-            if _verify_row_lod_enabled(forward_batch):
+            if _verify_row_lod_enabled(forward_batch) and not getattr(
+                self, "_kunlun_capture_phase", False
+            ):
                 return _make_cp_prefill_lod(
                     self.forward_metadata.core_metadata, num_queries, device
                 )
@@ -3074,68 +3248,89 @@ class KunlunDeepseekV4AttnBackend(DeepseekV4AttnBackend):
             if batch_size == 0 or num_queries % batch_size:
                 raise ValueError("cannot derive Kunlun DSV4 extend lengths")
             lengths = [num_queries // batch_size] * batch_size
-        batch_size = len(lengths)
-        q_lod_cpu = torch.zeros(batch_size + 1, dtype=torch.int32)
-        if batch_size:
-            torch.cumsum(torch.tensor(lengths, dtype=torch.int32), 0, out=q_lod_cpu[1:])
-        kv_lens = forward_batch.seq_lens[:batch_size].to(torch.int32)
-        kv_lens_cpu = (
-            forward_batch.seq_lens_cpu[:batch_size].to(torch.int32)
-            if forward_batch.seq_lens_cpu is not None
-            else kv_lens.to("cpu", non_blocking=False)
+        return self._get_extend_lod_aux(
+            device,
+            lengths,
+            num_queries,
+            forward_batch.seq_lens,
+            forward_batch.seq_lens_cpu,
         )
-        # The token dimension can be padded past the scheduler's extend lengths
-        # by two independent sources: CP alignment, and CUDA-graph capture (a
-        # prefill bucket is an aggregate token count and the host-side
-        # ``extend_seq_lens_cpu`` is a placeholder during capture). Either way,
-        # give every padding row its own batch item with a dummy KV length so
-        # the operator contract qlod[-1] == q rows still holds.
-        pad_rows = num_queries - int(q_lod_cpu[-1].item())
-        if pad_rows < 0:
-            raise ValueError(
-                "Kunlun DSV4 extend lengths exceed the query rows: "
-                f"lengths={int(q_lod_cpu[-1].item())}, queries={num_queries}"
+
+    def _get_extend_lod_aux(
+        self, device, lengths, num_queries, seq_lens, seq_lens_cpu
+    ):
+        """Return persistent LoD buffers for extend/ragged-draft-extend paths."""
+        key = (device, tuple(int(x) for x in lengths), int(num_queries))
+        aux = self._extend_lod_aux.get(key)
+        if aux is None:
+            batch = len(lengths)
+            lod_cpu = torch.zeros(batch + 1, dtype=torch.int32)
+            if batch:
+                torch.cumsum(
+                    torch.tensor(lengths, dtype=torch.int32), 0, out=lod_cpu[1:]
+                )
+            pad_rows = num_queries - int(lod_cpu[-1].item())
+            if pad_rows < 0:
+                raise ValueError(
+                    "Kunlun DSV4 extend lengths exceed query rows: "
+                    f"lengths={int(lod_cpu[-1].item())}, queries={num_queries}"
+                )
+            if pad_rows:
+                lod_cpu = torch.cat(
+                    [
+                        lod_cpu,
+                        lod_cpu[-1]
+                        + torch.arange(1, pad_rows + 1, dtype=torch.int32),
+                    ]
+                )
+            lod_cpu = lod_cpu.pin_memory()
+            items = lod_cpu.numel() - 1
+            aux = (
+                lod_cpu,
+                lod_cpu.to(device, non_blocking=True),
+                torch.ones(items, dtype=torch.int32),
+                torch.ones(items, dtype=torch.int32, device=device),
+                batch,
             )
-        if pad_rows:
-            q_lod_cpu = torch.cat(
-                [
-                    q_lod_cpu,
-                    q_lod_cpu[-1]
-                    + torch.arange(1, pad_rows + 1, dtype=torch.int32),
-                ]
-            )
-            kv_lens_cpu = torch.cat(
-                [kv_lens_cpu, torch.ones(pad_rows, dtype=torch.int32)]
-            )
-            kv_lens = torch.cat(
-                [
-                    kv_lens,
-                    torch.ones(pad_rows, dtype=torch.int32, device=kv_lens.device),
-                ]
-            )
-        # Upload through pinned memory without waiting: a blocking H2D drains the
-        # device queue, and under DSPARK that queue still holds an unmatched
-        # collective, so the copy never returns (py-spy: rank 7 in _make_lod while
-        # the other ranks sit in the embedding all_reduce). Stream order already
-        # guarantees the LoD is visible to the kernels that consume it.
-        host_lod = q_lod_cpu if q_lod_cpu.is_pinned() else q_lod_cpu.pin_memory()
-        q_lod = host_lod.to(device, non_blocking=True)
-        return q_lod_cpu, q_lod, kv_lens_cpu, kv_lens
+            self._extend_lod_aux[key] = aux
+        lod_cpu, lod, kv_lens_cpu, kv_lens, batch = aux
+        kv_lens[:batch].copy_(seq_lens[:batch])
+        if seq_lens_cpu is not None:
+            kv_lens_cpu[:batch].copy_(seq_lens_cpu[:batch].to(torch.int32))
+        else:
+            kv_lens_cpu[:batch].fill_(1)
+        return lod_cpu, lod, kv_lens_cpu, kv_lens
 
     def store_cache(
         self, layer_id: int, swa_k: torch.Tensor, forward_batch
     ) -> None:
-        """Use the half-cache writer for the non-fused DSV4 path."""
+        """Store SWA key into Kunlun half-cache or 604 B mixed INT8 cache."""
         pool = self.token_to_kv_pool
+        swa_pool = pool.swa_kv_pool
         if (
             envs.SGLANG_OPT_USE_FUSED_STORE_CACHE.get()
-            or pool.swa_kv_pool is None
-            or pool.swa_kv_pool.store_dtype not in (torch.bfloat16, torch.float16)
-            # The request window writes through its own activated layout
-            # (`window.activate(layout).write_loc`, already SWA-space), which
-            # this full-space + mapping writer cannot reproduce.
+            or swa_pool is None
+            or swa_pool.store_dtype not in (torch.bfloat16, torch.float16)
             or pool.request_window is not None
         ):
+            if (
+                swa_pool is not None
+                and swa_pool.store_dtype == torch.int8
+                and swa_pool.kv_buffer[0].shape[-1]
+                == swa_pool.page_size * dsv4_mixed_kv.STRIDE
+            ):
+                swa_loc = self.get_swa_out_cache_loc(forward_batch)
+                from sglang_kunlun.hooks.layers.attention.nsa import (
+                    index_buf_accessor_v4,
+                )
+
+                index_buf_accessor_v4._set_k_and_s_triton(
+                    swa_pool.kv_buffer[pool._swa_local_layer_id(layer_id)],
+                    swa_loc,
+                    dsv4_quant_k_cache_kunlun(swa_k),
+                    swa_pool.page_size,
+                )
+                return
             return super().store_cache(layer_id, swa_k, forward_batch)
 
         scheduler_raw_loc = forward_batch.out_cache_loc
@@ -3292,9 +3487,11 @@ class KunlunDeepseekV4AttnBackend(DeepseekV4AttnBackend):
         core = self.forward_metadata.core_metadata
         pool = self.token_to_kv_pool
         cache_dim = pool.swa_kv_pool.kv_cache_total_dim
-        # `swa_window_size` was deleted in the new `DeepSeekV4TokenToKVPool`; it
-        # was always just an alias for `swa_page_size` (the per-request width of
-        # the SWA ring).
+        is_mixed_int8_cache = cache_dim == dsv4_mixed_kv.mixed_int8_bytes_per_token(
+            pool.swa_kv_pool.qk_nope_head_dim,
+            pool.swa_kv_pool.qk_rope_head_dim,
+            pool.swa_kv_pool.quantize_block_size,
+        )
         swa_size = pool.swa_page_size
         win_cache = pool.get_swa_key_buffer_radix(layer.layer_id)
         win_cache = win_cache.reshape(-1, cache_dim)
@@ -3303,26 +3500,18 @@ class KunlunDeepseekV4AttnBackend(DeepseekV4AttnBackend):
         win_indices = win_indices[:, :swa_size].contiguous()
         win_lengths = self._match_queries(core.swa_topk_lengths, q.shape[0], 0)
         if self.is_dspark_draft:
-            # The draft window constructor marks lanes beyond
-            # ``swa_topk_lengths`` as -1, and ``compressed_attention`` has no
-            # window-length parameter. So -1 cannot simply be clamped to page 0
-            # -- the op would treat it as real KV and include it in softmax
-            # (measured 59 of 192 lanes invalid, about 31% of weight landing on
-            # unrelated tokens). Its window loop upper bound is
-            # ``min(kv_len, max_window_size)``, so the way to mask the tail is
-            # to clamp kv_len to the window length, see the clamp below.
             if (
                 win_lengths.numel()
                 and os.environ.get("DSV4_KUNLUN_DRAFT_WINDOW_COMPACT", "0") == "1"
             ):
-                # Old fallback when DSV4_KUNLUN_DRAFT_WINDOW_KVLEN=0: compress
-                # the lane dimension so ``max_window_size`` itself becomes the
-                # mask. But ``valid`` is a device-side value and the result shape
-                # depends on data, which cannot be captured into a CUDA graph.
                 valid = int(win_lengths.max().item())
                 valid = max(1, min(valid, win_indices.shape[1]))
                 win_indices = win_indices[:, :valid].contiguous()
             win_indices.masked_fill_(win_indices < 0, 0)
+            win_indices.clamp_(max=win_cache.shape[0] - 1)
+        elif is_mixed_int8_cache:
+            win_indices.masked_fill_(win_indices < 0, 0)
+            win_indices.clamp_(max=win_cache.shape[0] - 1)
         extra_cache = None
         extra_indices = None
         extra_lengths = None
@@ -3372,6 +3561,14 @@ class KunlunDeepseekV4AttnBackend(DeepseekV4AttnBackend):
                 ("compressed_attention.input.extra_lengths", extra_lengths),
             ):
                 _dsv4_dump_backend_tensor(self, name, value, layer)
+            if is_mixed_int8_cache:
+                win_cache, win_indices = _unpack_mixed_int8_for_reference(
+                    win_cache, win_indices
+                )
+                if extra_cache is not None:
+                    extra_cache, extra_indices = _unpack_mixed_int8_for_reference(
+                        extra_cache, extra_indices
+                    )
             reference_out = dsv4_compressed_attention_torch(
                 q=q_3d,
                 win_cache=win_cache,
@@ -3400,11 +3597,14 @@ class KunlunDeepseekV4AttnBackend(DeepseekV4AttnBackend):
             and _dsa_cp_prefill_ranks(forward_batch) is None
             and compress_ratio in (1, 2, 4, 128)
             and extra_cache is not None
-            and win_cache.dtype in (torch.float16, torch.bfloat16)
+            and (
+                win_cache.dtype in (torch.float16, torch.bfloat16)
+                or (
+                    win_cache.dtype == torch.int8
+                    and cache_dim == dsv4_mixed_kv.STRIDE
+                )
+            )
         ):
-            # Resolve the host mirror at most once for this backend forward.
-            # The operator receives the authoritative device seq_lens below;
-            # the CPU value is only its legacy host-side metadata argument.
             decode_lengths_cpu = getattr(forward_batch, "seq_lens_cpu", None)
             if decode_lengths_cpu is None:
                 decode_lengths_cpu = _seq_lens_cpu_i32(forward_batch)
@@ -3413,15 +3613,17 @@ class KunlunDeepseekV4AttnBackend(DeepseekV4AttnBackend):
                 -1, cache_dim
             )
             hybrid_result = flash_mla_with_kvcache_kunlun(
-                q=q_3d.to(win_cache.dtype).unsqueeze(1), k_cache=win_cache,
+                q=(
+                    q_3d.to(dsv4_mixed_kv.ROPE_DTYPE)
+                    if win_cache.dtype == torch.int8
+                    else q_3d.to(win_cache.dtype)
+                ).unsqueeze(1),
+                k_cache=win_cache,
                 indices=win_indices.unsqueeze(1), head_dim_v=layer.v_head_dim,
                 softmax_scale=self.softmax_scale, attn_sink=local_sink,
                 topk_length=win_lengths, extra_k_cache=hybrid_extra,
                 extra_indices_in_kvcache=extra_indices.unsqueeze(1),
                 extra_topk_length=extra_lengths,
-                # The hybrid adapter consumes device seq_lens directly when
-                # the scheduler did not publish a CPU mirror.  This keeps the
-                # decode layer loop free of a per-layer D2H.
                 kunlun_decode_lengths=decode_lengths_cpu,
                 kunlun_compress_ratio=compress_ratio,
                 kunlun_layer_id=layer.layer_id,
@@ -3432,7 +3634,9 @@ class KunlunDeepseekV4AttnBackend(DeepseekV4AttnBackend):
             if hybrid_result is not None:
                 return hybrid_result[0].squeeze(1).to(original_dtype)
 
-        if q_3d.dtype != win_cache.dtype:
+        if is_mixed_int8_cache:
+            q_3d = torch.nan_to_num(q_3d).to(dsv4_mixed_kv.ROPE_DTYPE)
+        elif q_3d.dtype != win_cache.dtype:
             q_3d = q_3d.to(win_cache.dtype)
         q_lod_cpu, q_lod, kv_lens_cpu, kv_lens = self._make_lod(
             forward_batch, q_3d.shape[0], q_3d.device
@@ -3526,13 +3730,13 @@ class KunlunDeepseekV4AttnBackend(DeepseekV4AttnBackend):
             ).contiguous()
             effective_ratio = compress_ratio
 
-        out = torch.zeros_like(q_3d)
-        max_logits = torch.zeros(
+        out = torch.empty_like(q_3d)
+        max_logits = torch.empty(
             (q_3d.shape[0], q_3d.shape[1]),
             dtype=torch.float32,
             device=q_3d.device,
         )
-        lse = torch.zeros_like(max_logits)
+        lse = torch.empty_like(max_logits)
         q_op = _as_packed(q_3d, "compressed_attention.q")
         win_cache_op = _as_packed(win_cache, "compressed_attention.win_cache")
         win_indices_op = _as_packed(win_indices, "compressed_attention.win_indices")
@@ -3629,32 +3833,84 @@ class KunlunDeepseekV4AttnBackend(DeepseekV4AttnBackend):
                 ).reshape(extra_indices_op.shape).to(
                     extra_indices_op.dtype
                 ).contiguous()
-        torch.ops.xspeedgate_ops.compressed_attention(
-            q_op,
-            win_cache_op,
-            win_indices_op,
-            extra_cache_op,
-            extra_indices_op,
-            out_op,
-            max_logits_op,
-            lse_op,
-            q_lod_cpu_op,
-            q_lod_op,
-            kv_lens_cpu_op,
-            kv_lens_op,
-            self.softmax_scale,
-            # CP round-robin batches one local token per item; the per-token KV
-            # lengths already encode the causal prefix, so kernel-side causal
-            # masking would truncate valid context.
-            not cp_prefill,
-            win_indices_op.shape[1],
-            effective_ratio,
-            compressed_topk,
-            attn_sink_op,
-            # # Keep the C4 producer on the caller stream so PyTorch owns the
-            # # lifetime of the contiguous temporary inputs.
-            # side_stream=torch.cuda.current_stream().cuda_stream,
+        _int8_cache = (
+            win_cache_op.dtype == torch.int8 and cache_dim == dsv4_mixed_kv.STRIDE
         )
+        if _int8_cache:
+            import kunlun_ops
+
+            if extra_cache_op.numel() == 0:
+                extra_cache_op = torch.empty(
+                    (0, win_cache_op.shape[1]),
+                    dtype=torch.int8,
+                    device=win_cache_op.device,
+                )
+                extra_indices_op = torch.empty(
+                    (q_op.shape[0], 0), dtype=torch.int32, device=q_op.device
+                )
+            current_stream = torch.cuda.current_stream(device=q_op.device)
+            l3_buf_ptr, l3_buf_nbytes = _mixed_cache_l3_buffer(
+                q_op.device, current_stream
+            )
+            _rc = _mixed_cache_launch(
+                kunlun_ops.hybrid_attention_with_mixed_cache,
+                (
+                    q_op, win_cache_op, win_indices_op, extra_cache_op,
+                    extra_indices_op, out_op, max_logits_op, lse_op,
+                    q_lod_op, kv_lens_op, attn_sink_op,
+                ),
+                (
+                    q_op,
+                    win_cache_op,
+                    win_indices_op,
+                    extra_cache_op,
+                    extra_indices_op,
+                    out_op,
+                    max_logits_op,
+                    lse_op,
+                    q_lod_cpu_op,
+                    q_lod_op,
+                    kv_lens_cpu_op,
+                    kv_lens_op,
+                    self.softmax_scale,
+                    not cp_prefill,
+                    win_indices_op.shape[1],
+                    effective_ratio,
+                    compressed_topk,
+                    attn_sink_op,
+                ),
+                {
+                    "l3_buf": l3_buf_ptr,
+                    "l3_buf_size": l3_buf_nbytes,
+                },
+                q_op.device,
+            )
+            if _rc not in (0, None):
+                raise RuntimeError(
+                    f"hybrid_attention_with_mixed_cache returned rc={_rc} "
+                    f"at layer={layer.layer_id} ratio={effective_ratio}"
+                )
+        else:
+            torch.ops.xspeedgate_ops.compressed_attention(
+                q_op,
+                win_cache_op,
+                win_indices_op,
+                extra_cache_op,
+                extra_indices_op,
+                out_op,
+                max_logits_op,
+                lse_op,
+                q_lod_cpu_op,
+                q_lod_op,
+                kv_lens_cpu_op,
+                kv_lens_op,
+                self.softmax_scale,
+                not cp_prefill,
+                win_indices_op.shape[1],
+                effective_ratio,
+                compressed_topk,
+                attn_sink_op,
+            )
         if out_writeback is not None:
             out_writeback.copy_(out_op)
         if max_logits_writeback is not None:

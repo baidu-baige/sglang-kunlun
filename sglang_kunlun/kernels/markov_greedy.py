@@ -1,7 +1,6 @@
-"""Exact greedy fast path for the 0.5.22 Markov sampler on Kunlun."""
+"""Exact greedy fast path for the Markov sampler on Kunlun."""
 
 import torch
-
 
 from sglang.srt.distributed.device_communicators.vocab_gather import LocalVocabGather
 
@@ -55,29 +54,29 @@ def _local_kept_logits(cls, kwargs):
         base, bias, kwargs["temperatures"], kwargs["offset"], kwargs["step_dtype"],
         kwargs.get("vocab_start", 0), kwargs["gather"], kwargs["gather_logits"], out,
     )
-    # Crop as LocalVocabGather + the recursive oracle would. The temporary keeps
-    # aliasing safe, and copy_ preserves the caller's [bs, gamma, vocab][:, step].
     value = base[:, : bias.shape[1]].to(torch.float32, copy=True)
     value.add_(bias.float())
-    # Recursion adds zeros_like(full) after FP32 step rounding. Keep the add:
-    # the tensor add is required: scalar add_(0.0) differs on signed zero on XPU.
     value.add_(torch.zeros_like(value))
     out.copy_(value)
-    # Use the same device argmax as the oracle. With one complete shard its
-    # local winner is also the final winner; no candidate transport is needed.
     return value.argmax(dim=1)
 
 
-def markov_greedy_step(cls, **kwargs):
-    """Keep rounding and the torch reference's [rows, 2] transport.
+def _zero_bias(width: int, device: torch.device) -> torch.Tensor:
+    """Return a cached [1, width] bf16 zero row for expansion to [rows, width]."""
+    cache = getattr(_zero_bias, "_cache", None)
+    if cache is None:
+        cache = {}
+        _zero_bias._cache = cache
+    key = (str(device), int(width))
+    buf = cache.get(key)
+    if buf is None:
+        buf = torch.zeros((1, width), dtype=torch.bfloat16, device=device)
+        cache[key] = buf
+    return buf
 
-    The vendor partial adds fp16 base and bf16 bias in fp32 without rounding.
-    This directly implements fp32 steps only for those exact input dtypes.
-    For fp16 steps, rounding can create ties or infinities and change the
-    lowest winning ID: supply already rounded logits and a zero bf16 bias.
-    Collapse blocks locally before communicating one candidate per row.
-    Both reductions use the vendor's NaN-aware, lowest-index ordering.
-    """
+
+def markov_greedy_step(cls, **kwargs):
+    """Run greedy Markov sample step via blockwise XSpeedGate partial/finish."""
     if _local_kept_logits_supported(kwargs):
         return _local_kept_logits(cls, kwargs)
     base = kwargs["base_logits"]
@@ -107,58 +106,30 @@ def markov_greedy_step(cls, **kwargs):
         vocab_start, gather, kwargs.get("gather_logits"), None,
     )
     rows, width = bias.shape
-    if width:
-        parts = (width + 4095) // 4096
-        if parts > 256:
-            return cls.torch(**kwargs)
-        if direct_fp32:
-            value, vendor_bias = base[:, :width], bias
-        else:
-            # fp16 steps must round before selecting, including newly tied IDs.
-            value = (base[:, :width].float() + bias.float()).to(step_dtype)
-            vendor_bias = torch.zeros(
-                (1, width), device=base.device, dtype=torch.bfloat16
-            ).expand(rows, width)
-        blocks = torch.empty(
-            (rows, parts, 2), device=base.device, dtype=torch.float32
-        )
-        xsg.sharded_greedy_partial(
-            vendor_bias, value, blocks, width,
-            vocab_start if gather is None else 0, parts, 4096,
-        )
-        index = torch.empty(rows, device=base.device, dtype=torch.int64)
-        xsg.sharded_greedy_finish(blocks, index, rows, parts, 1)
-        # The vendor leaves a sentinel on all--inf rows; they have a valid ID.
-        index = torch.where(
-            index == 2147483647, vocab_start if gather is None else 0, index
-        )
-        if gather is None:
-            return index
-        best = value.gather(1, index[:, None]).squeeze(1).float()
-        if direct_fp32:
-            best = best + bias.gather(1, index[:, None]).squeeze(1).float()
-        index = (index + vocab_start).to(torch.int32)
+    parts = (width + 4095) // 4096
+    if parts == 0 or parts > 256:
+        return cls.torch(**kwargs)
+    blocks = torch.empty(
+        (rows, parts, 2), device=base.device, dtype=torch.float32
+    )
+    if direct_fp32:
+        value, vendor_bias = base[:, :width], bias
     else:
-        index = torch.full(
-            (rows,), 2147483647, device=base.device, dtype=torch.int32
-        )
-        if gather is None:
-            return index.to(torch.int64)
-        best = torch.full(
-            (rows,), -torch.inf, device=base.device, dtype=torch.float32
-        )
-    # The real sharded caller supplies gather_logits even for greedy-only steps.
-    partial = torch.stack((best, index.view(torch.float32)), dim=1)
-    gathered = gather(partial)
-    # Preserve the collective's actual values, then map -inf below every
-    # finite supported sum for the vendor's all--inf reduction limitation.
-    # Max finite bf16 + max finite fp16 is strictly below max finite fp32.
-    gathered = torch.stack(
-        (gathered[:, 0].clamp_min(-torch.finfo(torch.float32).max), gathered[:, 1]),
-        dim=1,
+        value = (base[:, :width].float() + bias.float()).to(step_dtype)
+        vendor_bias = _zero_bias(width, base.device).expand(rows, width)
+    xsg.sharded_greedy_partial(
+        vendor_bias, value, blocks, width, vocab_start, parts, 4096,
     )
+    blocks[..., 0].clamp_min_(-torch.finfo(torch.float32).max)
+
+    if gather is None:
+        out = torch.empty(rows, device=base.device, dtype=torch.int64)
+        xsg.sharded_greedy_finish(blocks, out, rows, parts, 1)
+        return torch.where(out == 2147483647, vocab_start, out)
+
+    gathered = gather(blocks.view(rows, parts * 2))
+    if not gathered.is_contiguous():
+        gathered = gathered.contiguous()
     out = torch.empty(rows, device=base.device, dtype=torch.int64)
-    xsg.sharded_greedy_finish(
-        gathered.contiguous(), out, rows, 1, gathered.shape[0] // rows
-    )
+    xsg.sharded_greedy_finish(gathered, out, rows, parts, gathered.shape[0] // rows)
     return out
