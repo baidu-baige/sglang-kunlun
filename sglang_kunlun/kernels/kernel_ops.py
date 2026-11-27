@@ -930,24 +930,44 @@ def dsv4_topk_transform_512_kunlun(
 def dsv4_topk_transform_512_v2_kunlun(
     scores: torch.Tensor,
     seq_lens: torch.Tensor,
-    page_tables: torch.Tensor,
+    page_tables: Optional[torch.Tensor],
     out_page_indices: torch.Tensor,
     page_size: int,
     metadata: torch.Tensor,
     out_raw_indices: Optional[torch.Tensor] = None,
+    *,
+    deterministic: bool = False,
 ) -> None:
-    """Run the Kunlun top-k transform while retaining the v2 API contract.
-
-    ``out_raw_indices`` is the v2 kernel's third output mode (page-table
-    transform *and* the raw selected indices). The DSV4 indexer passes it
-    **positionally** as the 7th argument (``indexer.py`` extend and decode
-    paths), so omitting it here is a TypeError on the first indexer call, not a
-    silently dropped option. The Kunlun entry point already implements the mode:
-    it routes to the torch fallback, because the XPU fused kernel emits only the
-    paged indices.
-    """
-
-    del metadata
+    """Run Kunlun top-k transform supporting page_tables=None and v2 kwargs."""
+    del metadata, deterministic
+    if page_tables is None:
+        rows, width = int(scores.shape[0]), int(scores.shape[1])
+        topk = int(out_page_indices.shape[1])
+        if rows == 0:
+            return
+        positions = torch.arange(width, device=scores.device).unsqueeze(0)
+        valid_mask = positions < seq_lens.unsqueeze(1)
+        masked = scores.masked_fill(~valid_mask, float("-inf"))
+        actual_k = min(topk, width)
+        _, raw_idx = torch.topk(masked, actual_k, dim=1, largest=True, sorted=False)
+        raw_idx = raw_idx.to(torch.int32)
+        if actual_k < topk:
+            raw_idx = F.pad(raw_idx, (0, topk - actual_k), value=0)
+        seq_pos = torch.arange(topk, device=scores.device, dtype=torch.int32).unsqueeze(0)
+        seq_valid = seq_pos < seq_lens.unsqueeze(1)
+        needs_seq = (seq_lens <= topk).unsqueeze(1)
+        raw_idx = torch.where(needs_seq, seq_pos.expand(rows, -1), raw_idx)
+        row_ids = torch.arange(rows, device=scores.device).unsqueeze(1).expand(rows, topk)
+        gathered = scores[row_ids.flatten(), raw_idx.clamp(min=0).flatten()].view(rows, topk)
+        valid_topk = gathered != float("-inf")
+        if actual_k < topk:
+            valid_topk = valid_topk & (seq_pos < actual_k)
+        valid_topk = torch.where(needs_seq, seq_valid, valid_topk)
+        raw_idx.masked_fill_(~valid_topk, -1)
+        out_page_indices.copy_(raw_idx)
+        if out_raw_indices is not None:
+            out_raw_indices.copy_(raw_idx)
+        return
     dsv4_topk_transform_512_kunlun(
         scores,
         seq_lens,
@@ -1651,18 +1671,22 @@ def qo_indptr_kernel(
 
 @register_triton_op(
     "sglang.kernels.ops.speculative.ragged_verify_kernels",
-    "_padded_to_bucket_kernel",
+    "_pad_verify_layout_kernel",
 )
-def padded_to_bucket_kernel(
+def pad_verify_layout_kernel(
     verify_lens_ptr: torch.Tensor,
-    out_ptr: torch.Tensor,
+    out_lens_ptr: torch.Tensor,
+    qo_indptr_ptr: torch.Tensor,
+    extend_start_loc_ptr: torch.Tensor,
     bs: int,
     padded_bs: int,
     graph_num_tokens: int,
+    cap: int,
+    HAS_CAP: bool,
     BLOCK: int,
 ) -> None:
-    """Pad verify lengths to a CUDA-graph bucket using Torch operations."""
-
+    """Pad verify lengths, qo_indptr, and extend_start_loc to a graph bucket."""
+    del BLOCK
     assert padded_bs >= bs, (
         f"padded_bs {padded_bs} < bs {bs}: the captured tier cannot hold "
         "this batch's requests"
@@ -1683,8 +1707,15 @@ def padded_to_bucket_kernel(
         final = verify_lens.clone()
         if bs > 0:
             final[-1] += leftover
+    if HAS_CAP:
+        final = final.clamp(max=cap)
 
-    out_ptr[:padded_bs].copy_(final.to(out_ptr.dtype))
+    incl = torch.cumsum(final, dim=0)
+    excl = incl - final
+    out_lens_ptr[:padded_bs].copy_(final.to(out_lens_ptr.dtype))
+    qo_indptr_ptr[0] = 0
+    qo_indptr_ptr[1 : padded_bs + 1].copy_(incl.to(qo_indptr_ptr.dtype))
+    extend_start_loc_ptr[:padded_bs].copy_(excl.to(extend_start_loc_ptr.dtype))
 
 
 
@@ -2886,41 +2917,39 @@ def fused_correct_drafts_and_bonus_kernel(
 
 
 @register_jit_op(
-    "sglang.kernels.ops.speculative.row_argmax",
-    "row_argmax",
+    "sglang.kernels.ops.sampling.argmax_jit",
+    "can_argmax",
 )
-def row_argmax_kunlun(x: torch.Tensor) -> torch.Tensor:
-    """``x.argmax(dim=-1)`` for the DSpark verify logits, without Triton.
+def can_argmax_kunlun(logits: torch.Tensor) -> bool:
+    """Disable CUDA JIT argmax on Kunlun so callers use torch.argmax."""
+    del logits
+    return False
 
-    ``dspark_accept._row_argmax`` opts into ``row_argmax`` for every DSV4.1
-    target (``dspark_verify.py:171`` passes ``fused_argmax=True``) as soon as the
-    logits are ``is_cuda`` -- which Kunlun XPU is, dispatch key ``cuda``. The
-    upstream implementation is a two-stage split reduction written as two
-    ``@triton.jit`` kernels, and it is the only thing left on the DSpark accept
-    path that launches Triton directly instead of going through a kernel_ops
-    replacement.
 
-    That launch cannot work here. ``xpu_fla/python/triton_mock.py`` turns
-    ``triton.jit`` into a no-op whenever the real Triton backend fails to
-    initialise, so the decorated kernels stay plain Python functions and
-    ``kernel[grid](...)`` raises ``'function' object is not subscriptable`` while
-    the decode cuda graph is captured -- all 8 ranks die inside
-    ``init_cuda_graphs`` and the server never comes up.
-
-    Keeping the genuine ``triton.jit`` is not the alternative it looks like. The
-    probe only fails because ``launch_dsv41_int4.sh`` drops ``/usr/local/xre/so``
-    (the sole provider of ``libcuda.so.1``) to dodge the libxpurt ABI mismatch;
-    put the library back and Triton does compile, but the driver then rejects the
-    sm86 binary at load time with ``CUDA_ERROR_NOT_SUPPORTED``. There is no
-    configuration of this container in which a Triton kernel runs on XPU.
-
-    ``torch.argmax`` is what upstream itself uses whenever ``fused_argmax`` is
-    off, and it is the contract the fused kernel approximates -- the fused one
-    deviates only in NaN selection (``dspark_accept.py:670-672``), so this is if
-    anything the stricter of the two.
-    """
-
-    return torch.argmax(x, dim=-1)
+@register_jit_op(
+    "sglang.kernels.ops.speculative.row_argmax",
+    "div_argmax",
+)
+def div_argmax_kunlun(
+    x: torch.Tensor,
+    divisor: torch.Tensor,
+    *,
+    divisor_min: Optional[float] = None,
+    ignore_nan: bool = False,
+) -> torch.Tensor:
+    """FP32 row-wise ``(x / divisor).argmax(-1)`` without Triton."""
+    if divisor_min is not None:
+        divisor = torch.where(
+            torch.isnan(divisor), divisor, divisor.clamp_min(divisor_min)
+        )
+    quotient = x / divisor
+    if ignore_nan:
+        quotient = torch.where(
+            torch.isnan(quotient),
+            torch.full_like(quotient, float("-inf")),
+            quotient,
+        )
+    return torch.argmax(quotient, dim=-1)
 
 
 @register_jit_op(
@@ -3380,7 +3409,7 @@ def cap_correct_len_kernel(
     n: int,
     BLOCK: int,
 ) -> None:
-    """Cap accepted lengths to the available verification window."""
+    """Cap accepted lengths to max(min(cl, vl - 1), 0) for padded rows."""
     del BLOCK
     op = "cap_correct_len"
     correct_len = correct_len_ptr[:n]
@@ -3395,180 +3424,19 @@ def cap_correct_len_kernel(
     if n == 0:
         return
 
-    capped, trim = torch.ops.xspeedgate_ops.cap_correct_len(
-        correct_len.contiguous(),
+    vl_i32 = (
         verify_lens_ptr[:n]
         .to(device=correct_len.device, dtype=torch.int32)
-        .contiguous(),
+        .contiguous()
     )
+    capped, _ = torch.ops.xspeedgate_ops.cap_correct_len(
+        correct_len.contiguous(),
+        vl_i32,
+    )
+    capped = capped.clamp_min(0)
+    trim = correct_len - capped
     capped_ptr[:n].copy_(capped)
     trim_ptr[:n].copy_(trim)
-
-
-@register_triton_op(
-    "sglang.kernels.ops.speculative.dspark.dspark_verify_window",
-    "_ragged_finalize_kernel",
-)
-def ragged_finalize_kernel(
-    req_ptr: torch.Tensor,
-    within_ptr: torch.Tensor,
-    prefix_ptr: torch.Tensor,
-    cache_ptr: torch.Tensor,
-    pos_out_ptr: torch.Tensor,
-    cache_out_ptr: torch.Tensor,
-    bs: int,
-    n: int,
-    real_len: int,
-    BLOCK: int,
-) -> None:
-    """Finalize padded ragged verification positions and cache locations."""
-    op = "ragged_finalize"
-    _dspark_require(bs > 0, op, f"bs must be > 0, got {bs}")
-    _dspark_require(
-        0 <= real_len <= n, op, f"real_len={real_len} must be within [0, n={n}]"
-    )
-    _dspark_require(
-        bs <= 8192, op, f"bs={bs} exceeds the vendor prefix-cache limit of 8192"
-    )
-
-    req = req_ptr[:n].to(torch.int64).contiguous()
-    within = within_ptr[:n].to(torch.int64).contiguous()
-    prefix = prefix_ptr[:bs].to(torch.int64).contiguous()
-    cache = cache_ptr[:real_len].to(torch.int64).contiguous()
-    pos_out = _dspark_kernel_out(pos_out_ptr, torch.int64, (n,))
-    cache_out = _dspark_kernel_out(cache_out_ptr, torch.int64, (n,))
-    torch.ops.xspeedgate_ops.ragged_finalize(
-        req,
-        within,
-        prefix,
-        cache,
-        pos_out,
-        cache_out,
-        bs,
-        n,
-        real_len,
-        max(int(BLOCK), 1),
-    )
-    if pos_out is not pos_out_ptr:
-        pos_out_ptr[:n].copy_(pos_out)
-    if cache_out is not cache_out_ptr:
-        cache_out_ptr[:n].copy_(cache_out)
-
-
-@register_triton_op(
-    "sglang.kernels.ops.speculative.dspark.dspark_verify_window",
-    "_compact_row_index_kernel",
-)
-def compact_row_index_kernel(
-    incl_ptr: torch.Tensor,
-    req_out_ptr: torch.Tensor,
-    within_out_ptr: torch.Tensor,
-    valid_out_ptr: torch.Tensor,
-    bs: int,
-    n: int,
-    BLOCK: int,
-    NBITS: int,
-) -> None:
-    """Map padded rows to compact request/within-row indices."""
-    del BLOCK, NBITS
-    # Upstream triton also does tl.load(incl_ptr + bs - 1); bs==0 is not a legal input in the first place
-    _dspark_require(bs > 0, "compact_row_index", f"bs must be > 0, got {bs}")
-    incl = incl_ptr[:bs].to(torch.int64)
-    # The vendor op takes verify_lens and does cumsum internally; here we recover it from incl
-    verify_lens = torch.diff(incl, prepend=incl.new_zeros(1))
-    req, within, valid = torch.ops.xspeedgate_ops.compact_row_index(
-        verify_lens, n, str(req_out_ptr.device)
-    )
-    req_out_ptr[:n].copy_(req.to(req_out_ptr.dtype))
-    within_out_ptr[:n].copy_(within.to(within_out_ptr.dtype))
-    valid_out_ptr[:n].copy_(valid.to(valid_out_ptr.dtype))
-
-
-@register_triton_op(
-    "sglang.kernels.ops.speculative.dspark.dspark_verify_window",
-    "_compact_verify_ids_gather_kernel",
-)
-def compact_verify_ids_gather_kernel(
-    req_ptr: torch.Tensor,
-    within_ptr: torch.Tensor,
-    draft_block_ids_ptr: torch.Tensor,
-    draft_tokens_ptr: torch.Tensor,
-    out_ptr: torch.Tensor,
-    bs: int,
-    gamma: int,
-    n: int,
-    BLOCK: int,
-) -> None:
-    """Gather compact verification token ids from ragged row indices."""
-    del BLOCK
-    req = req_ptr[:n].to(torch.int64)
-    within = within_ptr[:n].to(torch.int64)
-    valid = req < bs
-    safe_req = req.clamp(min=0, max=max(bs - 1, 0))
-    draft_block_ids = draft_block_ids_ptr.reshape(-1, gamma)
-    draft_tokens = draft_tokens_ptr.reshape(-1, gamma)
-    anchor = draft_block_ids[safe_req, 0]
-    draft_col = (within - 1).clamp(min=0, max=max(gamma - 1, 0))
-    draft = draft_tokens[safe_req, draft_col]
-    values = torch.where(within == 0, anchor, draft)
-    values = torch.where(valid, values, torch.zeros_like(values))
-    out_ptr[:n].copy_(values.to(out_ptr.dtype))
-
-
-@register_jit_op(
-    "sglang.kernels.ops.speculative.dspark.dspark_verify_window",
-    "compact_verify_ids_triton",
-)
-def compact_verify_ids_triton(
-    *,
-    draft_block_ids: torch.Tensor,
-    draft_tokens: torch.Tensor,
-    layout,
-    device,
-) -> torch.Tensor:
-    """Build the compact verify-token ids for a ragged verify layout."""
-
-    # The vendor op aligns with the upper-level python function (row index + gather computed in one go),
-    # so here we replace the host function instead of _compact_verify_ids_gather_kernel.
-    op = "compact_verify_ids"
-    verify_lens = layout.verify_lens.to(device=device)
-    if verify_lens.dtype not in (torch.int32, torch.int64):
-        verify_lens = verify_lens.to(torch.int32)
-    block_ids = draft_block_ids.to(device=device, dtype=torch.int64).contiguous()
-    tokens = draft_tokens.to(device=device, dtype=torch.int64).contiguous()
-    bs = verify_lens.shape[0]
-    _dspark_require(bs > 0, op, f"bs must be > 0, got {bs}")
-    _dspark_require(
-        tokens.dim() == 2 and tokens.shape[1] >= 1,
-        op,
-        f"draft_tokens must be [bs, gamma>=1], got {tuple(tokens.shape)}",
-    )
-    _dspark_require(
-        block_ids.shape == tokens.shape,
-        op,
-        f"draft_block_ids {tuple(block_ids.shape)} != draft_tokens "
-        f"{tuple(tokens.shape)}",
-    )
-
-    if bs <= 1024:  # vendor hard limit
-        return torch.ops.xspeedgate_ops.compact_verify_ids(
-            block_ids,
-            tokens,
-            verify_lens.contiguous(),
-            layout.graph_num_tokens,
-            str(tokens.device),
-        )
-
-    from sglang.kernels.ops.speculative.dspark.dspark_verify_window import (
-        compact_verify_ids,
-    )
-
-    return compact_verify_ids(
-        draft_block_ids=block_ids,
-        draft_tokens=tokens,
-        layout=layout,
-        device=device,
-    )
 
 
 @register_triton_op(
@@ -3584,6 +3452,7 @@ def scatter_compact_to_strided_kernel(
     dim: int,
     fill_value,
     BLOCK_D: int,
+    POINT_MASS_FILL: bool = False,
 ) -> None:
     """Scatter compact ragged rows into fixed-stride output rows."""
     del dim, BLOCK_D
@@ -3599,11 +3468,10 @@ def scatter_compact_to_strided_kernel(
     starts = start_ptr[safe_request].to(torch.int64)
     source = (starts + column).clamp(min=0, max=max(compact_ptr.shape[0] - 1, 0))
     values = compact_ptr[source]
-    values = torch.where(
-        valid[:, None],
-        values,
-        torch.full_like(values, fill_value),
-    )
+    pad = torch.full_like(values, fill_value)
+    if POINT_MASS_FILL and pad.shape[1] > 0:
+        pad[:, 0] = 0
+    values = torch.where(valid[:, None], values, pad)
     out_ptr[:n_out].copy_(values.to(out_ptr.dtype))
 
 
@@ -3681,9 +3549,10 @@ def build_out_tokens_kernel(
         out_ptr, torch.int64, shape=(out_ptr.numel() // T, T)
     )
 
+    cl_flat = correct_len_ptr.reshape(-1).to(torch.int64).contiguous()
     torch.ops.xspeedgate_ops.build_out_tokens_kernel(
         draft_tokens,
-        correct_len_ptr.reshape(-1).to(torch.int64).contiguous(),
+        cl_flat,
         bonus_ptr.reshape(-1).to(torch.int64).contiguous(),
         out,
         gamma,
@@ -3691,6 +3560,10 @@ def build_out_tokens_kernel(
         n_out,
         max(int(BLOCK), 1),
     )
+    bs_rows = n_out // T
+    if bs_rows > 0:
+        cols = torch.arange(T, device=out.device, dtype=torch.int64)[None, :]
+        out[:bs_rows].masked_fill_(cols > cl_flat[:bs_rows, None], 0)
     if out is not out_ptr:
         out_ptr.reshape(-1)[:n_out].copy_(out.reshape(-1)[:n_out])
 
@@ -4573,19 +4446,18 @@ def set_mla_kv_buffer_kernel(
     DCP_RANK: int = 0,
     DCP_WORLD_SIZE: int = 1,
     USE_GDC: bool = False,
+    PAGE_SIZE: int = 1,
+    PAGE_STRIDE: int = 0,
 ) -> None:
-    """Store MLA KV tensors into the paged KV buffer.
-
-    0.5.19 added ``reserved_skip_index`` (slot-0 padding sink) plus the decode
-    context-parallel ``DCP_RANK`` / ``DCP_WORLD_SIZE`` constexprs. The Kunlun op
-    writes every ``loc`` unconditionally: the reserved slot is a padding sink that
-    is never read back, so clobbering it is harmless, but a real DCP split cannot
-    be emulated and is rejected.
-    """
+    """Store MLA KV tensors into the paged KV buffer."""
     if DCP_WORLD_SIZE != 1:
         raise NotImplementedError(
             "set_mla_kv_buffer_kernel: decode context parallel (DCP_WORLD_SIZE="
             f"{DCP_WORLD_SIZE}) is not supported on Kunlun"
+        )
+    if PAGE_SIZE > 1 and PAGE_STRIDE > 0 and PAGE_STRIDE != PAGE_SIZE * buffer_stride:
+        raise NotImplementedError(
+            "set_mla_kv_buffer_kernel: non-contiguous PAGE_STRIDE is unsupported on Kunlun"
         )
 
     from kunlun_ops import set_mla_kv_buffer_triton as impl
@@ -4695,10 +4567,12 @@ def alloc_extend_kernel(
     last_loc: torch.Tensor,
     free_pages: torch.Tensor,
     out_indices: torch.Tensor,
-    bs_upper: int,
     page_size: int,
+    bs_upper: Optional[int] = None,
 ) -> None:
-    """Allocate KV cache pages for extend batches."""
+    """Allocate KV cache pages for extend batches (supports 6-arg 1.0 and 7-arg legacy)."""
+    if bs_upper is not None:
+        page_size = int(bs_upper)
 
     if prefix_lens.dtype != torch.int64:
         prefix_lens = prefix_lens.to(torch.int64)
@@ -4760,18 +4634,24 @@ def alloc_decode_kernel(
     last_loc: torch.Tensor,
     free_pages: torch.Tensor,
     out_indices: torch.Tensor,
-    bs_upper: int,
     page_size: int,
+    bs_upper: Optional[int] = None,
 ) -> None:
-    """Allocate KV cache pages for decode batches."""
-
+    """Allocate KV cache pages for decode batches (supports 5-arg 1.0 and 6-arg legacy)."""
+    if bs_upper is not None:
+        actual_bs_upper = int(page_size)
+        actual_page_size = int(bs_upper)
+    else:
+        actual_page_size = int(page_size)
+        bs = int(seq_lens.shape[0])
+        actual_bs_upper = max(1 << max(bs - 1, 0).bit_length(), 64)
     torch.ops.xspeedgate_ops.alloc_decode_kernel(
         seq_lens,
         last_loc.to(torch.int32).contiguous(),
         free_pages,
         out_indices,
-        bs_upper,
-        page_size,
+        actual_bs_upper,
+        actual_page_size,
         seq_lens.shape[0],
     )
 
@@ -5560,6 +5440,7 @@ def prepare_verify_commit_outputs(
     seq_lens: torch.Tensor,
     num_draft_tokens: int = 0,
     mamba_track_interval: int = 0,
+    bonus_dtype: torch.dtype = torch.int32,
 ) -> Tuple[
     torch.Tensor,
     torch.Tensor,
@@ -5596,7 +5477,7 @@ def prepare_verify_commit_outputs(
             device=seq_lens.device,
             dtype=torch.promote_types(seq_lens.dtype, accept_lens.dtype),
         )
-        bonus = torch.empty((bs,), device=predict.device, dtype=torch.int32)
+        bonus = torch.empty((bs,), device=predict.device, dtype=bonus_dtype)
         if not num_draft_tokens:
             return new_seq_lens, bonus
         last_steps = torch.empty((bs,), device=seq_lens.device, dtype=torch.int64)
@@ -5633,7 +5514,7 @@ def prepare_verify_commit_outputs(
             track_steps = torch.where(crossing, tracked, -1)
     # Only the bonus lookup wraps negative indices; step buffers keep raw values.
     step = torch.where(step < 0, step + num_predict, step)
-    bonus = predict.reshape(-1)[step].to(torch.int32)
+    bonus = predict.reshape(-1)[step].to(bonus_dtype)
     if num_draft_tokens:
         return new_seq_lens, bonus, (last_steps, track_steps), (correct, select, ids)
     return new_seq_lens, bonus
@@ -5965,9 +5846,34 @@ def build_swa_token_ids_kunlun(
     swa_window: int,
     total_swa: int,
 ):
-    """Flat physical SWA-cache token ids for each request's SWA-window union."""
+    """Flat physical SWA-cache token ids via xspeedgate_ops or Torch fallback."""
     device = seq_lens.device
     num_reqs = seq_lens.shape[0]
+    if num_reqs == 0:
+        return (
+            torch.empty(total_swa, dtype=torch.int32, device=device),
+            torch.empty(0, dtype=torch.int32, device=device),
+            torch.empty(0, dtype=torch.int32, device=device),
+            torch.zeros(1, dtype=torch.int32, device=device),
+        )
+    if hasattr(torch.ops.xspeedgate_ops, "build_swa_token_ids"):
+        swa_token_ids = torch.empty(total_swa, dtype=torch.int32, device=device)
+        swa_first_pos = torch.empty(num_reqs, dtype=torch.int32, device=device)
+        swa_gather_lens = torch.empty(num_reqs, dtype=torch.int32, device=device)
+        swa_offsets = torch.empty(num_reqs + 1, dtype=torch.int32, device=device)
+        torch.ops.xspeedgate_ops.build_swa_token_ids(
+            swa_token_ids,
+            swa_first_pos,
+            swa_gather_lens,
+            swa_offsets,
+            seq_lens,
+            extend_seq_lens,
+            req_pool_indices,
+            req_to_token,
+            full_to_swa,
+            swa_window,
+        )
+        return swa_token_ids, swa_first_pos, swa_gather_lens, swa_offsets
 
     swa_gather_lens = torch.minimum(
         seq_lens, extend_seq_lens + (swa_window - 1)
@@ -8306,7 +8212,7 @@ def hisparse_load_cache_to_device_buffer_mla(
     device_buffer_tokens: torch.Tensor,
     host_cache_locs: torch.Tensor,
     device_buffer_locs: torch.Tensor,
-    host_cache: torch.Tensor,
+    host_cache: Optional[torch.Tensor],
     device_buffer: torch.Tensor,
     top_k_device_locs: torch.Tensor,
     req_pool_indices: torch.Tensor,
@@ -8322,9 +8228,15 @@ def hisparse_load_cache_to_device_buffer_mla(
     miss_dst: Optional[torch.Tensor] = None,
     miss_count: Optional[torch.Tensor] = None,
     skip_io: bool = False,
+    device_locs: Optional[torch.Tensor] = None,
+    host_binding: Optional[torch.Tensor] = None,
     backed_up_len: Optional[torch.Tensor] = None,
 ) -> None:
     """Generic MLA hisparse swap-in (linear device + linear host stride)."""
+    if device_locs is not None or host_binding is not None:
+        raise NotImplementedError(
+            "load_cache_to_device_buffer_mla: device_locs/host_binding unsupported on Kunlun"
+        )
     _hisparse_load_cache_to_device_buffer(
         is_dsv4_layout=False,
         top_k_tokens=top_k_tokens,
@@ -8424,78 +8336,42 @@ def fused_replay_state_indices(
 
 
 def _kunlun_renorm(name: str):
-    """Fetch a renorm implementation from the Kunlun sgl_kernel shim, lazily.
-
-    Imported inside the call rather than at module scope: kernel_ops is loaded
-    very early in the plugin bootstrap, before the shim package is safe to pull
-    in.
-    """
-
+    """Fetch a renorm implementation from the Kunlun sgl_kernel shim lazily."""
     from sglang_kunlun.kernels import sgl_kernel_kunlun  # noqa: F401
-
     from sglang_kunlun.kernels.sgl_kernel_kunlun import sampling as _sampling
 
     return getattr(_sampling, name)
 
 
 @register_jit_op(
-    "sglang.srt.speculative.dflash_utils",
+    "sglang.srt.layers.sampling_renorm",
     "top_p_renorm_prob",
 )
-def dflash_top_p_renorm_prob_kunlun(
-    probs: torch.Tensor, top_p: torch.Tensor
+def layers_top_p_renorm_prob_kunlun(
+    probs: torch.Tensor,
+    top_p: Union[torch.Tensor, float],
+    deterministic: Optional[bool] = None,
 ) -> torch.Tensor:
-    """Route DFlash/DSpark's top-p renorm to the Kunlun op instead of flashinfer.
-
-    ``dflash_utils.py:44-47`` binds this symbol under ``if is_cuda():`` straight
-    from ``flashinfer.sampling`` -- and Kunlun XPU answers ``is_cuda()`` with
-    True. That bypasses ``sgl_kernel_stub.install()``, which deliberately points
-    ``sgl_kernel.top_p_renorm_prob`` at the Kunlun implementation. The main
-    sampler (``srt/layers/sampler.py:40-43``) imports the ``sgl_kernel``
-    spelling and is therefore fine; this one file takes the flashinfer spelling
-    and is not.
-
-    flashinfer's version does not run on XPU. It does not raise either: it
-    returns its uninitialised ``torch.empty_like`` output buffer. Measured on a
-    real post-softmax row, ``rowsum=-1979.7``, ``max=22.8``, nothing filtered --
-    and the device context is left in a state where the next op fails with
-    ``invalid device function``. Feeding that to the verify sampler makes the
-    residual ``p - q`` meaningless, so every emitted token is drawn from what is
-    effectively a uniform distribution over the vocabulary: with
-    ``temperature=0.8, top_p=0.95`` the model answers in random multilingual
-    tokens.
-
-    The failure hides well. Whether the garbage looks wrong depends on what the
-    caching allocator last left in that block -- hand it the buffer a correct
-    call just freed and the "result" compares bit-identical to the right answer.
-
-    Only reachable with speculative decoding on: ``_accept_sampling_core``
-    routes to ``build_dflash_verify_target_probs`` (the sole caller) as soon as
-    ``need_top_p_sampling`` is set, and to ``SoftmaxTemp`` otherwise, which is
-    why plain temperature and top-k were unaffected.
-    """
-
+    """Bypass flashinfer TP>1 deterministic CUDA branch on Kunlun."""
+    del deterministic
+    if not isinstance(top_p, torch.Tensor):
+        top_p = torch.full((probs.shape[0],), float(top_p), dtype=torch.float32, device=probs.device)
     return _kunlun_renorm("top_p_renorm_prob")(probs, top_p)
 
 
 @register_jit_op(
-    "sglang.srt.speculative.dflash_utils",
+    "sglang.srt.layers.sampling_renorm",
     "top_k_renorm_prob",
 )
-def dflash_top_k_renorm_prob_kunlun(
-    probs: torch.Tensor, top_k: torch.Tensor
+def layers_top_k_renorm_prob_kunlun(
+    probs: torch.Tensor,
+    top_k: Union[torch.Tensor, int],
+    deterministic: Optional[bool] = None,
 ) -> torch.Tensor:
-    """Same redirect for the top-k renorm, which sits on the same import line.
-
-    Reached on the dense branch of ``build_dflash_verify_target_probs``
-    (``dflash_utils.py:1185-1191``) -- a mixed batch is enough, since one request
-    at ``TOP_K_ALL`` pushes ``max_top_k`` to the vocabulary size and disables the
-    sparse top-k fast path for the whole batch. Note that branch passes
-    ``sampling_info.top_ks`` through unclamped, so the Kunlun op has to tolerate
-    ``TOP_K_ALL == 1 << 30``; it does, treating any k past the vocabulary as no
-    filtering.
-    """
-
+    """Bypass flashinfer TP>1 deterministic CUDA branch on Kunlun."""
+    del deterministic
+    if not isinstance(top_k, torch.Tensor):
+        top_k = torch.full((probs.shape[0],), int(top_k), dtype=torch.int32, device=probs.device)
     return _kunlun_renorm("top_k_renorm_prob")(probs, top_k)
 
 
@@ -8610,7 +8486,7 @@ def get_and_clear_swa_pages_kernel_kunlun(
 
 
 @register_jit_op(
-    "sglang.srt.layers.attention.dsv4.sparse_prefill_utils",
+    "sglang.kernels.ops.attention.dsv4.sparse_prefill_kernels",
     "combine_topk_swa_indices",
 )
 def combine_topk_swa_indices_kunlun(
@@ -8705,78 +8581,6 @@ def combine_topk_swa_indices_kunlun(
     out_indices.copy_(result)
     out_lens.copy_(top_lens + window_lens)
     return out_indices, out_lens
-
-
-@register_jit_op(
-    "sglang.srt.layers.attention.dsv4.sparse_prefill_utils",
-    "build_swa_token_ids",
-)
-def build_swa_token_ids(
-    seq_lens: torch.Tensor,
-    extend_seq_lens: torch.Tensor,
-    req_pool_indices: torch.Tensor,
-    req_to_token: torch.Tensor,
-    full_to_swa: torch.Tensor,
-    swa_window: int,
-    total_swa: int,
-) -> "tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]":
-    """Build SWA geometry and physical token IDs with the Kunlun operator.
-
-    Args:
-        seq_lens: Total sequence length for each request.
-        extend_seq_lens: Number of query tokens added by each request.
-        req_pool_indices: Request pool rows for the batch.
-        req_to_token: Mapping from request positions to full-cache token slots.
-        full_to_swa: Mapping from full-cache slots to SWA slots.
-        swa_window: Sliding-window width used to determine gathered tokens.
-        total_swa: Total number of SWA token IDs to allocate.
-
-    Returns:
-        Physical SWA token IDs, first positions, gather lengths, and cumulative
-        offsets. An empty batch has a single zero offset.
-    """
-    num_reqs = seq_lens.shape[0]
-    device = seq_lens.device
-    swa_token_ids = torch.empty(total_swa, dtype=torch.int32, device=device)
-    swa_first_pos = torch.empty(num_reqs, dtype=torch.int32, device=device)
-    swa_gather_lens = torch.empty(num_reqs, dtype=torch.int32, device=device)
-    if num_reqs == 0:
-        # The op returns early on an empty batch, so `swa_offsets[0] == 0` — the
-        # one element upstream callers still index — has to be materialized here.
-        swa_offsets = torch.zeros(1, dtype=torch.int32, device=device)
-        return swa_token_ids, swa_first_pos, swa_gather_lens, swa_offsets
-
-    if not hasattr(torch.ops.xspeedgate_ops, "build_swa_token_ids"):
-        # The installed XSpeedGate (1.2.0+8e67128) does not export this op, and
-        # without a fallback the first extend batch of a PD prefill dies with
-        # `AttributeError: '_OpNamespace' 'xspeedgate_ops'`. The same geometry is
-        # already implemented in torch for the older call site above
-        # (`sparse_prefill_kernels.build_swa_token_ids`), which is what this
-        # build was serving before the 0.5.23 rebase.
-        return build_swa_token_ids_kunlun(
-            seq_lens,
-            extend_seq_lens,
-            req_pool_indices,
-            req_to_token,
-            full_to_swa,
-            swa_window,
-            total_swa,
-        )
-
-    swa_offsets = torch.empty(num_reqs + 1, dtype=torch.int32, device=device)
-    torch.ops.xspeedgate_ops.build_swa_token_ids(
-        swa_token_ids,
-        swa_first_pos,
-        swa_gather_lens,
-        swa_offsets,
-        seq_lens,
-        extend_seq_lens,
-        req_pool_indices,
-        req_to_token,
-        full_to_swa,
-        swa_window,
-    )
-    return swa_token_ids, swa_first_pos, swa_gather_lens, swa_offsets
 
 
 # Width of one DSV4 KV slot: 448 nope + 64 rope, stored unpacked on Kunlun.
@@ -8908,3 +8712,29 @@ def top_p_renorm_prob_kunlun(
     from sglang_kunlun.kernels.sgl_kernel_kunlun.sampling import top_p_renorm_prob
 
     return top_p_renorm_prob(probs, top_p)
+
+
+@register_jit_op("sglang.kernels.ops.gemm.tiny_gemm", "tiny_gemm_bf16")
+def tiny_gemm_bf16_kunlun(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    out: Optional[torch.Tensor] = None,
+    *,
+    out_dtype: Optional[torch.dtype] = None,
+) -> torch.Tensor:
+    """Run skinny BF16/FP32-weight linear on Kunlun without CUDA nvcc JIT."""
+    orig_dtype = x.dtype
+    if w.dtype == torch.float32:
+        y = F.linear(x.to(torch.float32), w)
+    elif w.dtype == torch.bfloat16:
+        xb = x if x.dtype == torch.bfloat16 else x.to(torch.bfloat16)
+        y = F.linear(xb, w)
+    else:
+        y = F.linear(x.to(w.dtype), w)
+    target_dtype = out.dtype if out is not None else (out_dtype or orig_dtype)
+    if y.dtype != target_dtype:
+        y = y.to(target_dtype)
+    if out is not None:
+        return out.copy_(y)
+    return y
+

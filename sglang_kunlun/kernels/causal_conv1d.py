@@ -301,36 +301,23 @@ def kda_causal_conv1d_prefill_kunlun(
     activation="silu",
     pad_slot_id: int = -1,
     validate_data: bool = False,
+    block_table: Optional[torch.Tensor] = None,
+    output_split_size: int = 0,
     **kwargs,
 ):
-    """Adapt KDA's direct Triton call signature to the torch prefill kernel.
-
-    Args:
-        x: Flattened activations with shape ``[dim, tokens]``.
-        weight: Depthwise convolution weights.
-        bias: Optional per-channel bias.
-        conv_states: Optional per-request convolution state cache.
-        query_start_loc: Cumulative token boundaries with shape ``[batch + 1]``.
-        seq_lens_cpu: Upstream CPU sequence lengths retained for compatibility.
-        cache_indices: Cache slot for each request.
-        has_initial_state: Whether each request reuses its cached state.
-        activation: ``None``, ``False``, ``True``, ``"silu"`` or ``"swish"``.
-        pad_slot_id: Sentinel slot for padded requests.
-        validate_data: Upstream validation flag.
-        kwargs: Additional arguments are rejected as unsupported.
-    """
-
+    """Adapt KDA's direct Triton call signature to the Kunlun varlen prefill kernel."""
+    if block_table is not None:
+        raise NotImplementedError("paged causal_conv1d block_table is unsupported on Kunlun")
     if kwargs:
         raise NotImplementedError(
-            "unsupported KDA causal-conv prefill arguments: "
-            f"{sorted(kwargs)}"
+            f"unsupported KDA causal-conv prefill arguments: {sorted(kwargs)}"
         )
     if activation not in (None, False, "silu", "swish", True):
         raise ValueError(f"unsupported KDA causal-conv activation: {activation}")
     query_start_loc_cpu = [0]
     for seq_len in seq_lens_cpu:
         query_start_loc_cpu.append(query_start_loc_cpu[-1] + int(seq_len))
-    return causal_conv1d_fwd_kunlun(
+    out = causal_conv1d_fwd_kunlun(
         x,
         weight,
         bias,
@@ -343,6 +330,16 @@ def kda_causal_conv1d_prefill_kunlun(
         query_start_loc_cpu=query_start_loc_cpu,
         validate_data=validate_data,
     )
+    if output_split_size:
+        dim, cu_seqlen = out.shape
+        if output_split_size < 0 or dim % output_split_size:
+            raise ValueError("output_split_size must be positive and divide dim")
+        out = (
+            out.view(dim // output_split_size, output_split_size, cu_seqlen)
+            .transpose(1, 2)
+            .contiguous()
+        )
+    return out
 
 
 def causal_conv1d_fwd_kunlun(

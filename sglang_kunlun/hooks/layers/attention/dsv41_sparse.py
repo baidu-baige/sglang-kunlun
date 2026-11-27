@@ -304,10 +304,8 @@ def scores_kunlun(original_fn, self, q, k, weights):
 # / ``params_dtype=torch.bfloat16``), but this deployment runs ``--dtype float16``, so
 # ``F.linear(fp16_x, bf16_weight)`` raises a dtype mismatch on XPU. The two that go
 # through ``Linear.forward`` get a bf16-compute wrapper below.
-_SPARSE_BF16_COMPUTE_ATTRS = ("wkv", "weights_proj")
-# ``DSV4_SPARSE_WEIGHT_DTYPE=model`` switches back to the old "downcast weights to
-# model dtype" behavior for A/B.
-_SPARSE_LINEAR_ATTRS = ("wkv", "wgate", "wkv_gate", "weights_proj")
+_SPARSE_BF16_COMPUTE_ATTRS = ("wkv", "weights_proj", "wk")
+_SPARSE_LINEAR_ATTRS = ("wkv", "wgate", "wkv_gate", "weights_proj", "wk")
 _LOGGED_DTYPE_ALIGN = False
 
 
@@ -412,30 +410,3 @@ def align_dsv41_sparse_weight_dtype_kunlun(result, self, *args, **kwargs):
             dtype,
         )
 
-
-@plugin_hook(
-    "sglang.kernels.ops.gemm.small_gemm_bf16.n32k5120_gemm_bf16",
-    type=HookType.AROUND,
-)
-@plugin_hook(
-    "sglang.kernels.ops.gemm.small_gemm_bf16.n128k512_gemm_bf16",
-    type=HookType.AROUND,
-)
-def small_gemm_bf16_dtype_guard_kunlun(original_fn, x, w, out=None):
-    """Decode small GEMMs for ``weights_proj`` / ``forward_wk``.
-
-    These kernels carry a ``with_dtype<bf16_t>`` check and bypass
-    ``Linear.forward``, so apply the same "upcast x to bf16 -> run kernel ->
-    cast result back to x's dtype" here. When the weight is not bf16
-    (``DSV4_SPARSE_WEIGHT_DTYPE=model``) fall back to ``F.linear``.
-    """
-    if w.dtype == torch.bfloat16:
-        xb = x if x.dtype == torch.bfloat16 else x.to(torch.bfloat16)
-        if out is not None and out.dtype == torch.bfloat16:
-            return original_fn(xb, w, out)
-        y = original_fn(xb, w, None)
-        if out is not None:
-            return out.copy_(y)
-        return y if y.dtype == x.dtype else y.to(x.dtype)
-    y = torch.nn.functional.linear(x.to(w.dtype), w)
-    return y if out is None else out.copy_(y)
