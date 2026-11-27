@@ -21,6 +21,14 @@ _PRESORT_TORCH = os.environ.get("DSV4_MOE_PRESORT_TORCH", "0") not in (
     "0", "", "false", "False"
 )
 
+
+class _MoePostCache:
+    """Process-local index helper caches for moe_post."""
+
+    lane_ids: dict = {}
+    neg_ones: dict = {}
+
+
 __all__ = [
     "INT4_SIGNED_SCALE_MULT",
     "INT4_UNSIGNED_SCALE_MULT",
@@ -33,9 +41,16 @@ __all__ = [
     "moe_fc",
     "moe_post",
     "moe_pre_sorted",
+    "quantize_before_sort_enabled",
     "scale_to_kernel_max",
+    "sorted_row_scales",
     "validate_int4_moe_shapes",
 ]
+
+
+def quantize_before_sort_enabled() -> bool:
+    """Return True when activations are quantized before MoE pre-sort."""
+    return True
 
 
 def scale_to_kernel_max(
@@ -76,6 +91,22 @@ def dynamic_quantize_int8(
         return x_int8, x_scale
     kunlun_ops.quant2d(x=x, y=x_int8, max=x_scale, force_sdnn=True)
     return x_int8, x_scale
+
+
+def sorted_row_scales(
+    x_scale: torch.Tensor,
+    sorted_tokens_idx: torch.Tensor,
+    top_k: int,
+) -> torch.Tensor:
+    """Scatter per-token INT8 scales into moe_pre_sorted row order."""
+    nk = sorted_tokens_idx.numel()
+    lane_scale = (
+        x_scale.reshape(-1, 1).expand(-1, top_k).reshape(-1).to(torch.float32)
+    )
+    buf = torch.zeros(nk + 1, dtype=torch.float32, device=x_scale.device)
+    pos = sorted_tokens_idx.to(torch.int64)
+    buf.scatter_(0, torch.where(pos >= 0, pos, torch.full_like(pos, nk)), lane_scale)
+    return buf[:nk].reshape(nk, 1)
 
 
 def dequant_int4_to_int8(
@@ -342,14 +373,18 @@ def moe_fc(
     quantize_input: bool,
     packed_int4: bool = False,
     moe_topk: Optional[int] = None,
+    x_scale: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Run a sorted Kunlun MoE fully connected operation."""
     import kunlun_ops
 
     if moe_topk is None:
         moe_topk = topk_ids.shape[1]
-    x_scale = None
-    if quantize_input:
+    if x_scale is not None:
+        assert quantize_input, "x_scale requires quantize_input=True"
+        assert x.dtype == torch.int8, "x_scale requires pre-quantized INT8 x"
+        x_scale = x_scale.reshape(x_scale.shape[0], -1)
+    elif quantize_input:
         x, x_scale = dynamic_quantize_int8(x, keepdim=True)
         x_scale = x_scale.reshape(x_scale.shape[0], -1)
     use_grouped_int8 = quantize_input
@@ -372,6 +407,26 @@ def moe_fc(
     return output
 
 
+def _neg_ones(like: torch.Tensor) -> torch.Tensor:
+    """Return cached -1 tensor shaped like the input."""
+    key = (like.numel(), like.device, like.dtype)
+    buf = _MoePostCache.neg_ones.get(key)
+    if buf is None:
+        buf = torch.full((like.numel(),), -1, device=like.device, dtype=like.dtype)
+        _MoePostCache.neg_ones[key] = buf
+    return buf.view_as(like)
+
+
+def _lane_ids(like: torch.Tensor) -> torch.Tensor:
+    """Return cached 0..numel-1 tensor shaped like the input."""
+    key = (like.numel(), like.device, like.dtype)
+    buf = _MoePostCache.lane_ids.get(key)
+    if buf is None:
+        buf = torch.arange(like.numel(), device=like.device, dtype=like.dtype)
+        _MoePostCache.lane_ids[key] = buf
+    return buf.view_as(like)
+
+
 def moe_post(
     down: torch.Tensor,
     sorted_tokens_idx: torch.Tensor,
@@ -379,43 +434,37 @@ def moe_post(
     output_shape: torch.Size,
     output_dtype: Optional[torch.dtype] = None,
 ) -> torch.Tensor:
-    """Combine sorted expert outputs with router weights.
-
-    The two dtype constraints come from kunlun_ops.moe_post: normed_scale must be "same
-    as x or fp32", and y must be the same as x. On the int8 grouped path moe_fc always
-    produces `down` in bf16 (see kernel_dtype above); then if the model is fp16,
-    topk_weights is fp16, and the bf16 + fp16 combination is rejected by the op with
-    "moe_post not support x/normed_scale dtype". So normed_scale is uniformly promoted to
-    fp32 (measured legal for both bf16 and fp16 x), and the output is cast back to the
-    model dtype per output_dtype.
-
-    Under EP, lanes (token, top-k) routed to another rank have `sorted_tokens_idx` = -1 and
-    no corresponding row written in `down` (`moe_fc` allocates with `torch.empty`).
-    `kunlun_ops.moe_post` does not skip those lanes, so each rank multiplies uninitialized
-    memory by the real router weights and adds it in, and the EP all-reduce then accumulates
-    8 copies -- measured routed contribution 7x too large, cos 0.48 vs the reference (shared
-    expert cos 0.9999, single-op `moe_fc` cos 0.99996, both correct).
-
-    So mask external lanes out here: zero the weights and clamp the index to 0 so negative
-    rows are never addressed.
-    """
+    """Combine sorted expert outputs with router weights via moe_ep_post."""
     import kunlun_ops
 
     out_dtype = down.dtype if output_dtype is None else output_dtype
     output = torch.empty(output_shape, dtype=down.dtype, device=down.device)
     moe_index = sorted_tokens_idx.view_as(topk_weights)
     owned = moe_index >= 0
-    # Unconditional elementwise ops, no host sync, safe for CUDA graph capture.
-    normed_scale = topk_weights.to(torch.float32) * owned
-    moe_index = moe_index.clamp_min(0)
-    dequant_scale = torch.ones_like(topk_weights, dtype=torch.float32)
-    kunlun_ops.moe_post(
-        x=down.reshape(-1, down.shape[-1]),
-        moe_index=moe_index,
-        normed_scale=normed_scale,
-        dequant_scale=dequant_scale,
-        y=output,
-    )
+    n_written = owned.sum().clamp_min(1).to(moe_index.dtype)
+    x2d = down.reshape(-1, down.shape[-1])
+    if hasattr(kunlun_ops, "moe_ep_post"):
+        valid = owned & (moe_index < n_written)
+        normed_scale = topk_weights.to(torch.float32) * valid
+        moe_index = torch.where(valid, moe_index, _neg_ones(moe_index))
+        kunlun_ops.moe_ep_post(
+            x=x2d,
+            moe_index=moe_index,
+            normed_score=normed_scale,
+            dequant_scale=None,
+            y=output,
+        )
+    else:
+        normed_scale = topk_weights.to(torch.float32) * owned
+        moe_index = torch.where(owned, moe_index, _lane_ids(moe_index) % n_written)
+        dequant_scale = torch.ones_like(topk_weights, dtype=torch.float32)
+        kunlun_ops.moe_post(
+            x=x2d,
+            moe_index=moe_index,
+            normed_scale=normed_scale,
+            dequant_scale=dequant_scale,
+            y=output,
+        )
     if output.dtype is not out_dtype:
         output = output.to(out_dtype)
     return output

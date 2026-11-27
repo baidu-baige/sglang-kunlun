@@ -125,3 +125,17 @@ def get_device_capability_kunlun(device_id: int = 0):
 def get_device_name_kunlun(device_id: int = 0) -> str:
     """Return a stable Kunlun identifier for cache keys and logs."""
     return "Kunlun-XPU"
+
+
+@plugin_hook(
+    "sglang.srt.utils.device.async_h2d",
+    type=HookType.REPLACE,
+)
+def async_h2d_kunlun(args, *, dtype, device):
+    """Stage small host vectors through pinned memory for non-blocking H2D."""
+    import torch
+
+    host = torch.tensor(args, dtype=dtype, pin_memory=True)
+    out = host.to(device, non_blocking=True)
+    out._kunlun_h2d_staging = host
+    return out

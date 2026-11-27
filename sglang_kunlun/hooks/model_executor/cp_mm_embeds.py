@@ -30,12 +30,15 @@ exactly the engram layer.
 
 from __future__ import annotations
 
+import contextvars
 import logging
 import os
 
 from sglang.srt.plugins.hook_registry import HookType, plugin_hook
 
 logger = logging.getLogger(__name__)
+
+_BATCH_HAS_MM = contextvars.ContextVar("kunlun_dsv41_batch_has_mm", default=True)
 
 # managers/schedule_batch.py:160: the hash value filled into mm placeholder rows is always >= this threshold
 _MM_PAD_SHIFT_VALUE = 1_000_000
@@ -57,17 +60,16 @@ def _has_mm_items(forward_batch) -> bool:
     type=HookType.AROUND,
 )
 def cp_extend_with_mm_embeds(original_fn, self, forward_batch, kwargs):
-    """Prepare MM inputs before the CP runner bypasses the model's forward.
+    """Prepare MM inputs and publish batch MM presence for CP extend."""
+    token = _BATCH_HAS_MM.set(_has_mm_items(forward_batch))
+    try:
+        return _cp_extend_with_mm_embeds(original_fn, self, forward_batch, kwargs)
+    finally:
+        _BATCH_HAS_MM.reset(token)
 
-    Args:
-        original_fn: Wrapped EagerRunner CP execution method.
-        self: EagerRunner instance.
-        forward_batch: Batch whose scheduler IDs must survive execution.
-        kwargs: Model keyword arguments, including optional input_embeds.
 
-    Returns:
-        The wrapped runner's output; incompatible MM inputs raise ValueError.
-    """
+def _cp_extend_with_mm_embeds(original_fn, self, forward_batch, kwargs):
+    """Execute CP extend with prepared MM embeddings and remapped token IDs."""
     global _warned
 
     model = self.model_runner.model
@@ -158,3 +160,14 @@ def _with_mm_ids_remapped(original_fn, self, forward_batch, kwargs, model):
         return original_fn(self, forward_batch, kwargs)
     finally:
         forward_batch.input_ids = ids
+
+
+@plugin_hook(
+    "sglang.srt.multimodal.dsv41.vl_routing.vision_topk",
+    type=HookType.AROUND,
+)
+def vision_topk_text_only_kunlun(original_fn, moe, logits, input_ids, *args, **kwargs):
+    """Skip VL alternative bias evaluation on CP batches with no multimodal items."""
+    if input_ids is not None and not _BATCH_HAS_MM.get():
+        input_ids = None
+    return original_fn(moe, logits, input_ids, *args, **kwargs)

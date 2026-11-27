@@ -4314,13 +4314,56 @@ def moe_fused_gate_dsv4_kunlun(
             "packed_out (FlashInfer routed-MoE form) is not supported by the "
             "Kunlun fused gate"
         )
-    if sqrtsoftplus_log1p and scoring_func.lower() == "sqrtsoftplus":
-        return _moe_gate_sqrtsoftplus_log1p(
-            scores, bias, topk, num_fused_shared_experts, renormalize,
-            routed_scaling_factor, apply_routed_scaling_factor_on_output,
-            bias_alt, input_ids, bias_alt_token_id, num_token_non_padded,
-            renormalize_epsilon,
+    if scoring_func.lower() == "sqrtsoftplus":
+        xsg_gate = getattr(
+            torch.ops.xspeedgate_ops, "deepseek_v4_moe_fused_gate", None
         )
+        if xsg_gate is not None and bias is not None and scores.shape[1] <= 512:
+            if not scores.is_contiguous():
+                scores = scores.contiguous()
+
+            def _fused_gate(bias_vec):
+                return xsg_gate(
+                    scores,
+                    bias_vec,
+                    topk,
+                    scoring_func,
+                    num_fused_shared_experts,
+                    renormalize,
+                    routed_scaling_factor,
+                    apply_routed_scaling_factor_on_output,
+                )
+
+            use_alt = (
+                bias_alt is not None
+                and input_ids is not None
+                and bias_alt_token_id is not None
+            )
+            if use_alt:
+                alt = (
+                    input_ids.to(torch.int64) == int(bias_alt_token_id)
+                ).unsqueeze(-1)
+                w_main, i_main = _fused_gate(bias)
+                w_alt, i_alt = _fused_gate(bias_alt)
+                topk_weights = torch.where(alt, w_alt, w_main)
+                topk_indices = torch.where(alt, i_alt, i_main)
+            else:
+                topk_weights, topk_indices = _fused_gate(bias)
+            if num_token_non_padded is not None:
+                limit = num_token_non_padded.to(device=scores.device).reshape(())
+                padded = (
+                    torch.arange(scores.shape[0], device=scores.device) >= limit
+                ).unsqueeze(-1)
+                topk_weights = topk_weights.masked_fill(padded, 0.0)
+                topk_indices = topk_indices.masked_fill(padded, -1)
+            return topk_weights, topk_indices
+        if sqrtsoftplus_log1p:
+            return _moe_gate_sqrtsoftplus_log1p(
+                scores, bias, topk, num_fused_shared_experts, renormalize,
+                routed_scaling_factor, apply_routed_scaling_factor_on_output,
+                bias_alt, input_ids, bias_alt_token_id, num_token_non_padded,
+                renormalize_epsilon,
+            )
 
     import kunlun_ops
 

@@ -31,40 +31,32 @@ from sglang_kunlun.kernels.kernel_ops import (
 )
 
 
+try:
+    import xdll_ops  # noqa: F401
+except Exception:
+    pass
+
+
 @register_jit_op("sglang.kernels.ops.layernorm.mhc", "hc_mix_stats")
 def hc_mix_stats_kunlun(
     x_flat: torch.Tensor, hc_fn: torch.Tensor, eps: float
 ) -> torch.Tensor:
-    """``F.linear(x_flat.float(), hc_fn) * rsqrt(mean(x_flat**2) + eps)``, fp32.
-
-    The XSpeedGate op fuses the same two stages as upstream's Triton kernel (a
-    split-K partial producing `[sumsq, dot...]` per k-block, then a per-token
-    reduce applying the RMS scale), so it keeps the fp32 accumulation and the
-    fp32 `[m, mix]` output. It reads `x_flat` in its own dtype, which drops the
-    separate fp32 materialization the torch body needed. `mix` is 24 here, well
-    inside the op's `mix <= 32`; `hc_fn` is already fp32, as the torch
-    `F.linear` above also required.
-
-    The enter/exit pair proves the op both ran and returned: an XPU kernel that
-    faults inside takes the process down with no Python traceback, so a lone
-    `enter` line localizes the crash to the op itself.
-    """
+    """Compute F.linear(x_flat.float(), hc_fn) * rsqrt(mean(x_flat**2) + eps) in fp32."""
     op = "hc_mix_stats"
     x_flat = x_flat.contiguous()
     hc_fn = hc_fn.contiguous()
+    xdll_ns = getattr(torch.ops, "xdll_ops", None)
+    if xdll_ns is not None and hasattr(xdll_ns, "hc_mix_stats_fast"):
+        try:
+            note_op_path(op, "xdll_fast")
+            return xdll_ns.hc_mix_stats_fast(x_flat, hc_fn, eps)
+        except RuntimeError:
+            pass
     if hasattr(torch.ops.xspeedgate_ops, "hc_mix_stats"):
         note_op_path(op, "xspeedgate")
         return torch.ops.xspeedgate_ops.hc_mix_stats(x_flat, hc_fn, eps)
 
-    # Builds older than the op (1.2.0+8e67128 here) do not export it, and the
-    # upstream Triton path cannot run on Kunlun, so the V4.1 MHC prefill died at
-    # decode-graph capture with `'_OpNamespace' 'xspeedgate_ops' object has no
-    # attribute 'hc_mix_stats'`. This is upstream's own documented expression
-    # (`kernels/ops/layernorm/mhc.py:2343`): batch-invariant
-    # `F.linear(x_flat.float(), hc_fn) * rsqrt(mean(x_flat^2) + eps)`, fp32 in
-    # and fp32 out, computed in one shot so the row result does not depend on
-    # how K was sliced.
-    _dspark_warn_fallback(op, "xspeedgate_ops.hc_mix_stats is unavailable")
+    _dspark_warn_fallback(op, "xdll_ops/xspeedgate_ops hc_mix_stats unavailable")
     note_op_path(op, "torch")
     x32 = x_flat.float()
     scale = torch.rsqrt(x32.pow(2).mean(dim=-1, keepdim=True) + eps)

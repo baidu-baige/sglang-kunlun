@@ -23,6 +23,8 @@ statistic regenerate it on demand via ``kunlun_ops.gen_block_statistic``.
 """
 from __future__ import annotations
 
+import logging
+
 import torch
 from sglang.srt.plugins.hook_registry import HookType, plugin_hook
 from sglang.srt.layers.moe.topk import (
@@ -39,11 +41,23 @@ from sglang.srt.layers.moe.topk import (
     fused_topk_softmax_torch_raw_logits
 )
 from typing import Optional, Tuple
+from sglang.srt.environ import envs
 from sglang.srt.eplb import expert_location_dispatch
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.eplb.expert_location_dispatch import ExpertLocationDispatchInfo
+from sglang.srt.layers.moe.utils import is_moe_input_scattered_across_dp_ranks
+from sglang.srt.runtime_context import get_forward, get_parallel
 import kunlun_ops
 from sglang_kunlun.kernels.moe_router import route_k3_torch
+
+
+logger = logging.getLogger(__name__)
+
+
+class _TopKLogState:
+    """One-shot warning guard without module-level mutable bools."""
+
+    override_logged: bool = False
 
 
 # NOTE: the JIT replacement for ``sglang.jit_kernel.grouped_topk.grouped_topk``
@@ -106,6 +120,100 @@ def _kunlun_biased_grouped_topk(
         topk_group=topk_group,
     )
     return topk_weights, topk_ids
+
+
+def _routing_override_mode() -> Optional[str]:
+    """Return active benchmark routing override mode or None."""
+    uniform = envs.SGLANG_SIMULATE_UNIFORM_EXPERTS.get()
+    round_robin = envs.SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS.get()
+    if uniform and round_robin:
+        raise ValueError(
+            "SGLANG_SIMULATE_UNIFORM_EXPERTS and "
+            "SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS are mutually exclusive"
+        )
+    if uniform:
+        return "uniform"
+    if round_robin:
+        return "round_robin"
+    return None
+
+
+def _log_routing_override_once(mode: str, num_ranks: int, num_experts: int) -> None:
+    """Warn once per process when benchmark routing overrides router top-k."""
+    if _TopKLogState.override_logged:
+        return
+    _TopKLogState.override_logged = True
+    logger.warning(
+        "MoE routing OVERRIDDEN for benchmarking: mode=%s, ep_size=%d, "
+        "num_experts=%d. Unset SGLANG_SIMULATE_%s_EXPERTS for accuracy runs.",
+        mode,
+        num_ranks,
+        num_experts,
+        "UNIFORM" if mode == "uniform" else "ROUND_ROBIN",
+    )
+
+
+def _simulate_balanced_routing_kunlun(
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    num_experts: int,
+    *,
+    random: bool,
+    num_ranks: int,
+    layer_id: Optional[int],
+    token_shard_rank: int,
+    num_token_shards: int,
+) -> None:
+    """Overwrite topk_ids/topk_weights with balanced benchmark routing."""
+    num_tokens, k = topk_ids.shape
+    if num_tokens == 0 or k == 0:
+        return
+    assert 0 <= token_shard_rank < num_token_shards
+    assert num_ranks >= 1 and num_experts % num_ranks == 0, (num_experts, num_ranks)
+    experts_per_rank = num_experts // num_ranks
+    slot = torch.arange(
+        num_tokens * k, device=topk_ids.device, dtype=torch.int64
+    ).view(num_tokens, k)
+    if random:
+        global_t = (slot // k) * num_token_shards + token_shard_rank
+        base = (global_t * 2654435761 + (layer_id or 0) * 40503) % num_experts
+        gid = (base + (slot % k) * max(num_experts // k, 1)) % num_experts
+    else:
+        rank_rotation = (
+            token_shard_rank * max(num_ranks, num_token_shards)
+        ) // num_token_shards
+        expert_rotation = token_shard_rank * num_ranks
+        deal = (
+            slot
+            + (0 if layer_id is None else layer_id)
+            + rank_rotation
+            + expert_rotation
+        )
+        gid = (deal % num_ranks) * experts_per_rank + (
+            deal // num_ranks
+        ) % experts_per_rank
+    topk_ids.copy_(gid.to(topk_ids.dtype))
+    topk_weights.fill_(1.0 / k)
+
+
+@plugin_hook(
+    "sglang.srt.eplb.expert_distribution._SinglePassGatherer.init_new",
+    type=HookType.AROUND,
+)
+def single_pass_gatherer_init_new_kunlun(original_fn, expert_location_metadata, rank):
+    """Use _SelectExpertsSinglePassGatherer when Kunlun MegaMoE owns MoE A2A."""
+    from sglang.srt.eplb.expert_distribution import _SelectExpertsSinglePassGatherer
+    from sglang.srt.runtime_context import get_exec
+    from sglang_kunlun.hooks.layers.moe.mega_moe import mega_moe_enabled
+
+    if not (
+        mega_moe_enabled()
+        and get_exec().moe.expert_distribution_recorder_mode == "stat"
+        and get_exec().moe.moe_a2a_backend == "deepep"
+        and get_exec().moe.deepep_mode == "low_latency"
+    ):
+        return original_fn(expert_location_metadata, rank)
+    return _SelectExpertsSinglePassGatherer(expert_location_metadata, rank)
 
 
 @plugin_hook(
@@ -279,6 +387,8 @@ def select_experts_kunlun(
                 renormalize=renormalize,
                 routed_scaling_factor=routed_scaling_factor,
                 apply_routed_scaling_factor_on_output=apply_routed_scaling_factor_on_output,
+                num_token_non_padded=num_token_non_padded,
+                sqrtsoftplus_log1p=getattr(topk_config, "sqrtsoftplus_log1p", False),
             )
         elif (
             # 0.5.23 reads the runner backend off the config instead of the
@@ -351,6 +461,38 @@ def select_experts_kunlun(
             gating_output=router_logits,
             topk=num_routed_topk if _use_aiter else top_k,
             renormalize=renormalize,
+        )
+
+    override_mode = _routing_override_mode()
+    if override_mode is not None:
+        parallel = get_parallel()
+        _log_routing_override_once(
+            override_mode, parallel.moe_ep_size, router_logits.shape[1]
+        )
+        if is_moe_input_scattered_across_dp_ranks():
+            token_shard_rank = parallel.attn_dp_rank
+            num_token_shards = parallel.attn_dp_size
+            forward = get_forward()
+            if forward.attn_tp_sequence_sharded or forward.attn_input_scattered:
+                token_shard_rank = (
+                    token_shard_rank * parallel.attn_tp_size + parallel.attn_tp_rank
+                )
+                num_token_shards *= parallel.attn_tp_size
+        else:
+            token_shard_rank, num_token_shards = 0, 1
+        override_topk_ids, override_topk_weights = topk_ids, topk_weights
+        if num_routed_topk < top_k:
+            override_topk_ids = topk_ids[:, :num_routed_topk]
+            override_topk_weights = topk_weights[:, :num_routed_topk]
+        _simulate_balanced_routing_kunlun(
+            override_topk_ids,
+            override_topk_weights,
+            router_logits.shape[1],
+            random=(override_mode == "uniform"),
+            num_ranks=parallel.moe_ep_size,
+            layer_id=layer_id,
+            token_shard_rank=token_shard_rank,
+            num_token_shards=num_token_shards,
         )
 
     topk_ids, topk_weights, _ = _post_process_topk_ids(

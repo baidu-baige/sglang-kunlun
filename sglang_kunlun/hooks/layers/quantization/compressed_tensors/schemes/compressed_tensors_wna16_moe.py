@@ -20,10 +20,13 @@ except ImportError:
 from ..utils import (
     INT4_SIGNED_SCALE_MULT,
     check_standard_routed_moe_layer,
+    dynamic_quantize_int8,
     moe_fc,
     moe_post,
     moe_pre_sorted,
+    quantize_before_sort_enabled,
     scale_to_kernel_max,
+    sorted_row_scales,
 )
 
 # SwiGLU clamping for routed experts: the fused op vs "2 clamp_ + swiglu".
@@ -228,6 +231,11 @@ class KunlunCompressedTensorsWNA16MoE(CompressedTensorsMoEScheme):
                 f"{self.strategy}"
             )
 
+        from sglang_kunlun.hooks.layers.moe import mega_moe
+
+        if mega_moe.mega_moe_enabled() and mega_moe.convert_layer_weights(layer):
+            return
+
         for weight_name, scale_name in (
             ("w13_weight_packed", "w13_weight_scale"),
             ("w2_weight_packed", "w2_weight_scale"),
@@ -259,13 +267,20 @@ class KunlunCompressedTensorsWNA16MoE(CompressedTensorsMoEScheme):
         top_k = topk_ids.shape[1]
         index_have_neg = getattr(layer, "moe_ep_size", 1) > 1
         num_experts = layer.w13_weight_packed.shape[0]
+        sorted_scale = None
+        pre_quantize = self.quantize_activations and quantize_before_sort_enabled()
+        presort_in = x
+        if pre_quantize:
+            presort_in, x_scale = dynamic_quantize_int8(x, keepdim=True)
         sorted_x, sorted_tokens_idx, sorted_tokens_num_lod = moe_pre_sorted(
-            x,
+            presort_in,
             topk_ids,
             num_experts,
             index_have_neg=index_have_neg,
             block_statistic=getattr(topk_output, "block_statistic", None),
         )
+        if pre_quantize:
+            sorted_scale = sorted_row_scales(x_scale, sorted_tokens_idx, top_k)
 
         num_tokens = x.shape[0]
         gate_up = moe_fc(
@@ -279,6 +294,7 @@ class KunlunCompressedTensorsWNA16MoE(CompressedTensorsMoEScheme):
             x.dtype,
             quantize_input=self.quantize_activations,
             packed_int4=True,
+            x_scale=sorted_scale,
         )
 
         limit = (
