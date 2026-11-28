@@ -16,13 +16,6 @@ from sglang_kunlun.kernels.kernel_ops import dsv4_mqa_wo_a_einsum_kunlun
 
 logger = logging.getLogger(__name__)
 
-
-def _dsv4_dump(self, name, value):
-    callback = getattr(self, "_dsv4_tensor_dump_callback", None)
-    if callback is not None and isinstance(value, torch.Tensor):
-        callback(name, value)
-
-
 _FP16_DTYPE_NAMES = frozenset(("fp16", "float16", "half"))
 
 # Escape hatch for the absorbed-MLA dtype restore below: leaves ``w_kc`` /
@@ -169,7 +162,10 @@ def _restore_requested_fp16_absorbed_mla_weights(self_attn) -> int:
             tensor.shape, tensor.stride(), dtype=torch.float16, device=tensor.device
         )
         out.copy_(tensor)
-        setattr(self_attn, name, out)
+        if "_buffers" in self_attn.__dict__ and name in self_attn._buffers:
+            self_attn._buffers[name] = out
+        else:
+            self_attn.__dict__[name] = out
         converted += 1
     return converted
 
@@ -301,9 +297,7 @@ def compute_q_b_kunlun(self, q, positions, q_out=None):
     )
     from sglang.srt.models.deepseek_v4 import fused_q_norm_rope
 
-    _dsv4_dump(self, "self_attn.wq_b.input.q_norm", q)
     q, _ = self.wq_b(q)
-    _dsv4_dump(self, "self_attn.wq_b.output", q)
     q = q.view(-1, self.n_local_heads, self.head_dim)
     local_q_out = torch.empty_like(q)
     # Q's per-head weight-free RMSNorm is controlled by `config.q_head_norm`: it
@@ -322,7 +316,6 @@ def compute_q_b_kunlun(self, q, positions, q_out=None):
     # `hooks/models/deepseek_v4.py`.
     norm_eps = self.eps if getattr(self, "q_head_norm", False) else None
     fused_q_norm_rope(q, local_q_out, norm_eps, self.freqs_cis, positions)
-    _dsv4_dump(self, "self_attn.q_local_after_norm_rope", local_q_out)
     if q_out is None:
         return local_q_out
     q_out.copy_(local_q_out)
@@ -501,12 +494,8 @@ def mqa_forward_global_head_layout_kunlun(
         )
 
     attn_k = kv if kv is not None else q
-    _dsv4_dump(self, "self_attn.q_local_after_prepare", q)
-    if q_global is not None:
-        _dsv4_dump(self, "self_attn.q_global_after_prepare", q_global)
     if is_unified_kv_triton():
         attn_q = q_out if q_out is not None else q
-        _dsv4_dump(self, "self_attn.q_backend", attn_q)
         o = attn_backend.forward(
             q=attn_q,
             k=attn_k,
@@ -519,7 +508,6 @@ def mqa_forward_global_head_layout_kunlun(
         )
     else:
         attn_q = q_global if q_global is not None else q
-        _dsv4_dump(self, "self_attn.q_backend", attn_q)
         save_kv_cache = False
         if (
             forward_batch.forward_mode.is_extend()
@@ -575,11 +563,6 @@ def mqa_forward_global_head_layout_kunlun(
             inverse=True,
         )
 
-    _dsv4_dump(
-        self,
-        "self_attn.compressed_attention.output.out_local_post_rope",
-        o,
-    )
     o = o.view(o.shape[0], self.n_local_groups, -1)
     if upstream._FP8_WO_A_GEMM:
         import deep_gemm
@@ -614,10 +597,7 @@ def mqa_forward_global_head_layout_kunlun(
         o = output
     else:
         wo_a = self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1)
-        _dsv4_dump(self, "self_attn.wo_a.input.o", o)
-        _dsv4_dump(self, "self_attn.wo_a.input.weight", wo_a)
         o = dsv4_mqa_wo_a_einsum_kunlun(o, wo_a)
-        _dsv4_dump(self, "self_attn.wo_a.output", o)
 
     # wo_b + the TP reduction. Call upstream's own ``_project_wo_b`` instead of
     # re-deriving it: 0.5.23 made `defer_all_reduce=True` the ordinary CUDA
@@ -629,15 +609,4 @@ def mqa_forward_global_head_layout_kunlun(
     # `should_skip_mlp_all_reduce`), passes `skip_all_reduce` into `wo_b` and
     # wraps the unreduced rows in `mhc.AttnOutput`. Copying that logic here
     # would be a second opinion on a collective.
-    o = self._project_wo_b(o, defer_all_reduce)
-    _dsv4_dump(
-        self,
-        "self_attn.wo_b.output",
-        o.partial if isinstance(o, upstream.mhc.AttnOutput) else o,
-    )
-    _dsv4_dump(
-        self,
-        "self_attn.output",
-        o.partial if isinstance(o, upstream.mhc.AttnOutput) else o,
-    )
-    return o
+    return self._project_wo_b(o, defer_all_reduce)

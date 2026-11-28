@@ -62,10 +62,13 @@ def _dh_report():
         if a in _DH_ACC and b in _DH_ACC
     ]
     total = (_DH_ACC["g4"] - _DH_ACC["g0"]) * 1000
-    print(
-        f"[PROBE_DE3] n={_DH_N} total={total:.2f}ms " + " ".join(parts)
-        + f" | can_graph={_DH_LAST.get('can_graph')} bs={_DH_LAST.get('bs')}",
-        flush=True,
+    logger.debug(
+        "[PROBE_DE3] n=%d total=%.2fms %s | can_graph=%s bs=%s",
+        _DH_N,
+        total,
+        " ".join(parts),
+        _DH_LAST.get("can_graph"),
+        _DH_LAST.get("bs"),
     )
 
 
@@ -112,10 +115,12 @@ def _de_report():
         if a in _DE_ACC and b in _DE_ACC
     ]
     total = (_DE_ACC["e4"] - _DE_ACC["e0"]) * 1000
-    print(
-        f"[PROBE_DE] n={_DE_N} total={total:.2f}ms " + " ".join(parts)
-        + f" | accepted_only={_DE_LAST['accepted_only']}",
-        flush=True,
+    logger.debug(
+        "[PROBE_DE] n=%d total=%.2fms %s | accepted_only=%s",
+        _DE_N,
+        total,
+        " ".join(parts),
+        _DE_LAST["accepted_only"],
     )
 
 

@@ -44,16 +44,6 @@ from sglang.kernels.ops.attention.flash_attention_v4 import (
 import kunlun_ops
 
 logger = logging.getLogger(__name__)
-if os.environ.get("DSV4_C4_ATTN_METADATA_LOG") == "1":
-    print(
-        "[DSV4_C4_ATTN_BACKEND_IMPORT] "
-        f"file={__file__} pid={os.getpid()} "
-        f"TP_RANK={os.environ.get('TP_RANK')} "
-        f"LOCAL_RANK={os.environ.get('LOCAL_RANK')} "
-        f"RANK={os.environ.get('RANK')} "
-        f"flag={os.environ.get('DSV4_C4_ATTN_METADATA_LOG')}",
-        flush=True,
-    )
 
 
 @dataclass

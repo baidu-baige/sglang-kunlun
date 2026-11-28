@@ -196,7 +196,7 @@ def _prep(backend, inputs, req_to_token):
     cache = getattr(backend, _CACHE_ATTR, None)
     if cache is None:
         cache = {}
-        setattr(backend, _CACHE_ATTR, cache)
+        backend.__dict__[_CACHE_ATTR] = cache
     hit = cache.get(ratio)
     key = (req._version, pos._version, req_to_token._version)
     if hit is not None and hit[0] is meta and hit[1] is req and hit[2] is pos:

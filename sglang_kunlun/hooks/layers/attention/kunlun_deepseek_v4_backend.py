@@ -43,7 +43,11 @@ from sglang_kunlun.kernels.kernel_ops import (
     page_table_positions_kernel,
 )
 
-_DSV4_TENSOR_DUMP_CALLBACK = None
+class _TensorDumpState:
+    """Process-local tensor dump callback holder."""
+
+    callback = None
+
 
 def _hybrid_kernel_note(stage, layer, capturing, capture_phase, detail=""):
     """Compatibility no-op; capture bookkeeping and exit reports are removed."""
@@ -51,21 +55,8 @@ def _hybrid_kernel_note(stage, layer, capturing, capture_phase, detail=""):
 
 
 def set_dsv4_tensor_dump_callback(callback):
-    """Sets a callback to dump DSV4 attention tensors."""
-    global _DSV4_TENSOR_DUMP_CALLBACK
-    _DSV4_TENSOR_DUMP_CALLBACK = callback
-    setattr(torch, "_dsv4_tensor_dump_callback", callback)
-
-
-def _dsv4_dump_backend_layers():
-    raw = os.getenv("DSV4_DEBUG_TENSOR_DUMP_LAYERS", "")
-    layers = set()
-    for token in raw.replace(",", " ").split():
-        try:
-            layers.add(int(token))
-        except ValueError:
-            continue
-    return layers
+    """Register optional callback for debug tensor dumping."""
+    _TensorDumpState.callback = callback
 
 
 def dsv4_stable_dsa_enabled() -> bool:
@@ -112,31 +103,6 @@ def dsv4_stable_dsa_enabled() -> bool:
     forward needs the vendor kernels to become layout-invariant.
     """
     return os.environ.get("DSV4_KUNLUN_STABLE_DSA", "0") == "1"
-
-
-def _dsv4_dump_enabled() -> bool:
-    """Whether the attention-chain dump is on.
-
-    Call sites must check this before building probe values: the values cost
-    `torch.unique` / `index_select` / scalar H2D pushes per layer per forward.
-    """
-    return os.getenv("TENSOR_DUMP_DSV4_ATTN_CHAIN", "0") == "1"
-
-
-def _dsv4_dump_backend_tensor(backend, name, value, layer=None):
-    if os.getenv("TENSOR_DUMP_DSV4_ATTN_CHAIN", "0") != "1":
-        return
-    selected = _dsv4_dump_backend_layers()
-    layer_id = getattr(layer, "layer_id", None)
-    if selected and layer_id is not None and layer_id not in selected:
-        # Every DSV4 layer reaches this boundary; without the filter the last
-        # layer would overwrite the selected layer's keys under the same name.
-        return
-    callback = getattr(torch, "_dsv4_tensor_dump_callback", None)
-    if callback is None:
-        callback = _DSV4_TENSOR_DUMP_CALLBACK
-    if callback is not None and isinstance(value, torch.Tensor):
-        callback(name, value)
 
 
 logger = logging.getLogger(__name__)
@@ -364,7 +330,7 @@ def _hybrid_seq_lens_cache(owner):
     cache = getattr(owner, _KUNLUN_HYBRID_SEQ_LENS_ATTR, None)
     if cache is None:
         cache = {}
-        setattr(owner, _KUNLUN_HYBRID_SEQ_LENS_ATTR, cache)
+        owner.__dict__[_KUNLUN_HYBRID_SEQ_LENS_ATTR] = cache
     return cache
 
 
@@ -426,7 +392,7 @@ def _refresh_hybrid_seq_lens_i32(owner, forward_batch) -> None:
     ``init_forward_metadata``/the graph runner's replay prep.
     """
 
-    setattr(owner, _KUNLUN_HYBRID_SEQ_LENS_FRESH_ATTR, None)
+    owner.__dict__[_KUNLUN_HYBRID_SEQ_LENS_FRESH_ATTR] = None
     seq_lens = getattr(forward_batch, "seq_lens", None)
     if seq_lens is None or seq_lens.numel() == 0:
         return
@@ -438,7 +404,7 @@ def _refresh_hybrid_seq_lens_i32(owner, forward_batch) -> None:
         buffer = torch.empty(n, dtype=torch.int32, device=seq_lens.device)
         cache[key] = buffer
     buffer.copy_(seq_lens)
-    setattr(owner, _KUNLUN_HYBRID_SEQ_LENS_FRESH_ATTR, key)
+    owner.__dict__[_KUNLUN_HYBRID_SEQ_LENS_FRESH_ATTR] = key
 
 
 def _hybrid_seq_lens_i32(owner, seq_lens, n, capturing):
@@ -799,7 +765,7 @@ def _try_flash_mla_hybrid(
             graph_buffers = getattr(owner, "_kunlun_hybrid_graph_buffers", None)
             if graph_buffers is None:
                 graph_buffers = {}
-                setattr(owner, "_kunlun_hybrid_graph_buffers", graph_buffers)
+                owner.__dict__["_kunlun_hybrid_graph_buffers"] = graph_buffers
             graph_buffers[graph_buffer_key] = (out, lse, max_logits)
     if kunlun_forward_batch is not None:
         metadata_owner = kunlun_backend or kunlun_forward_batch
@@ -808,11 +774,9 @@ def _try_flash_mla_hybrid(
         )
         if metadata_cache is None:
             metadata_cache = {}
-            setattr(
-                metadata_owner,
-                "_kunlun_hybrid_decode_metadata",
-                metadata_cache,
-            )
+            metadata_owner.__dict__[
+                "_kunlun_hybrid_decode_metadata"
+            ] = metadata_cache
         # LoD is shape metadata, not request metadata.  Reuse it by device and
         # bucket; sequence lengths are refreshed below from ForwardBatch on
         # every call and are never keyed by data_ptr (ForwardBatch tensors are
@@ -1213,32 +1177,20 @@ class KunlunDSV4AttnMetadata(DSV4AttnMetadata):
             assert lengths is not None, (
                 f"present low ratio {ratio} without its topk lengths"
             )
-            setattr(
-                self,
-                f"c{ratio}_sparse_topk_lengths",
-                torch.clamp(lengths, max=self.index_topk),
+            page_indices = upstream._pad_last_dim(
+                torch.full(
+                    (lengths.size(0), self.index_topk),
+                    -1,
+                    dtype=torch.int32,
+                    device=lengths.device,
+                )
             )
-            setattr(
-                self,
-                f"c{ratio}_sparse_page_indices",
-                upstream._pad_last_dim(
-                    torch.full(
-                        (lengths.size(0), self.index_topk),
-                        -1,
-                        dtype=torch.int32,
-                        device=lengths.device,
-                    )
-                ),
+            raw_indices = torch.full_like(page_indices, -1) if is_prefill else None
+            self.__dict__[f"c{ratio}_sparse_topk_lengths"] = torch.clamp(
+                lengths, max=self.index_topk
             )
-            # V4.1 prefill writes request-local positions as well as pool slots.
-            # Decode keeps its page-only buffers, including graph-owned storage.
-            setattr(
-                self,
-                f"c{ratio}_sparse_raw_indices",
-                torch.full_like(
-                    getattr(self, f"c{ratio}_sparse_page_indices"), -1
-                ) if is_prefill else None,
-            )
+            self.__dict__[f"c{ratio}_sparse_page_indices"] = page_indices
+            self.__dict__[f"c{ratio}_sparse_raw_indices"] = raw_indices
         self.c0_flashmla_metadata = None
         self.c1_flashmla_metadata = None
         self.c2_flashmla_metadata = None
@@ -3551,16 +3503,6 @@ class KunlunDeepseekV4AttnBackend(DeepseekV4AttnBackend):
                 extra_cache = extra_cache[:, : page_width * cache_dim].reshape(
                     -1, cache_dim
                 )
-            for name, value in (
-                ("compressed_attention.input.q", q_3d),
-                ("compressed_attention.input.win_cache", win_cache),
-                ("compressed_attention.input.win_indices", win_indices),
-                ("compressed_attention.input.extra_cache", extra_cache),
-                ("compressed_attention.input.extra_indices", extra_indices),
-                ("compressed_attention.input.win_lengths", win_lengths),
-                ("compressed_attention.input.extra_lengths", extra_lengths),
-            ):
-                _dsv4_dump_backend_tensor(self, name, value, layer)
             if is_mixed_int8_cache:
                 win_cache, win_indices = _unpack_mixed_int8_for_reference(
                     win_cache, win_indices
@@ -3569,7 +3511,7 @@ class KunlunDeepseekV4AttnBackend(DeepseekV4AttnBackend):
                     extra_cache, extra_indices = _unpack_mixed_int8_for_reference(
                         extra_cache, extra_indices
                     )
-            reference_out = dsv4_compressed_attention_torch(
+            return dsv4_compressed_attention_torch(
                 q=q_3d,
                 win_cache=win_cache,
                 win_indices=win_indices,
@@ -3580,10 +3522,6 @@ class KunlunDeepseekV4AttnBackend(DeepseekV4AttnBackend):
                 extra_indices=extra_indices,
                 extra_lengths=extra_lengths,
             )
-            _dsv4_dump_backend_tensor(
-                self, "compressed_attention.output.out", reference_out, layer
-            )
-            return reference_out
 
         # forward overrides upstream._forward_attention: the sgl_kernel hook
         # alone is not reachable from serving. Call it before legacy index
@@ -3760,79 +3698,6 @@ class KunlunDeepseekV4AttnBackend(DeepseekV4AttnBackend):
             if local_sink is not None
             else None
         )
-        # Mirror the Golden 0.5.14 device probe: local heads only, the
-        # index-selected cache rows actually consumed, and post-clamp indices.
-        local_q_heads = getattr(layer, "tp_q_head_num", q_op.shape[1])
-        local_q_heads = min(local_q_heads, q_op.shape[1])
-        for name, value in () if not _dsv4_dump_enabled() else (
-            ("compressed_attention.input.q", q_op[:, :local_q_heads]),
-            ("compressed_attention.input.win_indices", win_indices_op),
-            (
-                "compressed_attention.input.win_cache",
-                win_cache_op.index_select(
-                    0, torch.unique(win_indices_op).to(torch.long)
-                ),
-            ),
-            ("compressed_attention.input.extra_indices", extra_indices_op),
-            (
-                "compressed_attention.input.extra_cache",
-                extra_cache_op.index_select(
-                    0, torch.unique(extra_indices_op).to(torch.long)
-                ),
-            ),
-            ("compressed_attention.input.attn_sink", attn_sink_op),
-            ("compressed_attention.input.q_lod_cpu", q_lod_cpu_op),
-            ("compressed_attention.input.q_lod", q_lod_op),
-            ("compressed_attention.input.kv_lens_cpu", kv_lens_cpu_op),
-            ("compressed_attention.input.kv_lens", kv_lens_op),
-            ("compressed_attention.input.causal", torch.tensor(not cp_prefill)),
-            (
-                "compressed_attention.input.compress_ratio",
-                torch.tensor(effective_ratio),
-            ),
-            (
-                "compressed_attention.input.compressed_topk",
-                torch.tensor(compressed_topk),
-            ),
-            (
-                "compressed_attention.input.max_window_size",
-                torch.tensor(win_indices_op.shape[1]),
-            ),
-            (
-                "compressed_attention.input.softmax_scale",
-                torch.tensor(self.softmax_scale, dtype=torch.float64),
-            ),
-            (
-                "compressed_attention.input.win_cache_rows_total",
-                torch.tensor(win_cache_op.shape[0]),
-            ),
-            (
-                "compressed_attention.input.extra_cache_rows_total",
-                torch.tensor(extra_cache_op.shape[0]),
-            ),
-        ):
-            _dsv4_dump_backend_tensor(self, name, value, layer)
-        if os.environ.get("DSV4_KUNLUN_COMPACT_CACHE") == "1":
-            # Diagnostic: rebuild the caches so they contain only the indexed
-            # rows. If the output then matches Golden, the kernel is sensitive
-            # to buffer content outside the indexed rows.
-            win_unique = torch.unique(win_indices_op)
-            win_cache_op = win_cache_op.index_select(
-                0, win_unique.to(torch.long)
-            ).contiguous()
-            win_indices_op = torch.searchsorted(
-                win_unique, win_indices_op.reshape(-1)
-            ).reshape(win_indices_op.shape).to(win_indices_op.dtype).contiguous()
-            if extra_cache_op.shape[0] > 0 and extra_indices_op.numel() > 0:
-                extra_unique = torch.unique(extra_indices_op)
-                extra_cache_op = extra_cache_op.index_select(
-                    0, extra_unique.to(torch.long)
-                ).contiguous()
-                extra_indices_op = torch.searchsorted(
-                    extra_unique, extra_indices_op.reshape(-1)
-                ).reshape(extra_indices_op.shape).to(
-                    extra_indices_op.dtype
-                ).contiguous()
         _int8_cache = (
             win_cache_op.dtype == torch.int8 and cache_dim == dsv4_mixed_kv.STRIDE
         )
@@ -3917,15 +3782,6 @@ class KunlunDeepseekV4AttnBackend(DeepseekV4AttnBackend):
             max_logits_writeback.copy_(max_logits_op)
         if lse_writeback is not None:
             lse_writeback.copy_(lse_op)
-        for name, value in () if not _dsv4_dump_enabled() else (
-            ("compressed_attention.output.out_pre_rope", out_op[:, :local_q_heads]),
-            (
-                "compressed_attention.output.max_logits",
-                max_logits_op[:, :local_q_heads],
-            ),
-            ("compressed_attention.output.lse", lse_op[:, :local_q_heads]),
-        ):
-            _dsv4_dump_backend_tensor(self, name, value, layer)
         if padded_q_heads is not None:
             padded_out = out.new_zeros(out.shape[0], padded_q_heads, out.shape[2])
             padded_out[:, : out.shape[1]] = out
