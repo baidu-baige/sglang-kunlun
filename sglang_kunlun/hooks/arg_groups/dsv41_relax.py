@@ -47,7 +47,6 @@ logger = logging.getLogger(__name__)
 _RELAX_FIELDS = {
     "dp_size": 1,
     "attn_dp_size": 1,
-    "enable_dp_attention": False,
     "attn_cp_size": 1,
 }
 _MARKER_SOURCE = "sglang_kunlun.dsv41_relax(tmp)"
