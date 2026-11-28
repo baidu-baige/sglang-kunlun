@@ -209,32 +209,87 @@ def _transfer_all_layer(pool, host_indices, device_indices, io_backend: str) -> 
 
 
 
+def _pool_device_buffers(pool):
+    return (
+        pool.device_buffers
+        if hasattr(pool, "device_buffers")
+        else pool.device_page_views
+    )
+
+
 def _transfer_all_layer_direct(pool, host_indices, device_indices) -> None:
-    """D2H for `direct`/`page_first_direct`: device layer-first -> host page-first."""
+    """Copy all layers D2H via XSpeedGate direct operators."""
     _require_matching_size(pool, host_indices, device_indices)
     if host_indices is None or host_indices.numel() == 0:
         return
     page_size = _pool_page_size(pool)
-    torch.ops.xspeedgate_ops.transfer_kv_all_layer_direct_lf_pf(
-        src_ptrs=pool.device_buffers,
+    src_rows = _page_rows(device_indices, page_size)
+    dst_rows = _page_rows(host_indices, page_size)
+    device_buffers = _pool_device_buffers(pool)
+    ops = torch.ops.xspeedgate_ops
+    if pool.layout == "layer_first":
+        ops.transfer_kv_direct(
+            src_layers=device_buffers,
+            dst_layers=pool.data_refs,
+            src_indices=src_rows,
+            dst_indices=dst_rows,
+            page_size=1,
+        )
+        return
+    if pool.layout != "page_first_direct":
+        raise ValueError(f"Unsupported DSV4 direct layout: {pool.layout}")
+    backup_op = getattr(
+        ops,
+        "transfer_kv_all_layer_direct_lf_pf_v1",
+        ops.transfer_kv_all_layer_direct_lf_pf,
+    )
+    backup_op(
+        src_ptrs=device_buffers,
         dst_ptrs=[pool.kv_buffer],
-        src_indices=_page_rows(device_indices, page_size),
-        dst_indices=_page_rows(host_indices, page_size),
+        src_indices=src_rows,
+        dst_indices=dst_rows,
         page_size=1,
     )
 
 
-def _transfer_per_layer_direct(pool, host_indices, device_indices, layer_id) -> None:
-    """H2D for `direct`/`page_first_direct`: host page-first -> one device layer."""
+def _transfer_per_layer_direct(
+    pool, host_indices, device_indices, layer_id, *, is_draft: bool = False
+) -> None:
+    """Copy DSV4 host layers H2D via merged or per-layer XSpeedGate direct ops."""
     _require_matching_size(pool, host_indices, device_indices)
     if host_indices is None or host_indices.numel() == 0:
         return
     page_size = _pool_page_size(pool)
-    torch.ops.xspeedgate_ops.transfer_kv_per_layer_direct_pf_lf(
+    src_rows = _page_rows(host_indices, page_size)
+    dst_rows = _page_rows(device_indices, page_size)
+    device_buffers = _pool_device_buffers(pool)
+    ops = torch.ops.xspeedgate_ops
+    if pool.layout == "layer_first":
+        ops.transfer_kv_direct(
+            src_layers=[pool.data_refs[layer_id]],
+            dst_layers=[device_buffers[layer_id]],
+            src_indices=src_rows,
+            dst_indices=dst_rows,
+            page_size=1,
+        )
+        return
+    if pool.layout != "page_first_direct":
+        raise ValueError(f"Unsupported DSV4 direct layout: {pool.layout}")
+    if not is_draft and hasattr(ops, "transfer_kv_all_layer_direct_pf_lf_v1"):
+        if layer_id == 0:
+            ops.transfer_kv_all_layer_direct_pf_lf_v1(
+                src_ptrs=[pool.kv_buffer],
+                dst_ptrs=list(device_buffers),
+                src_indices=src_rows,
+                dst_indices=dst_rows,
+                page_size=1,
+            )
+        return
+    ops.transfer_kv_per_layer_direct_pf_lf(
         src_ptrs=[pool.kv_buffer],
-        dst_ptrs=[pool.device_buffers[layer_id]],
-        src_indices=_page_rows(host_indices, page_size),
-        dst_indices=_page_rows(device_indices, page_size),
+        dst_ptrs=[device_buffers[layer_id]],
+        src_indices=src_rows,
+        dst_indices=dst_rows,
         layer_id=layer_id,
         page_size=1,
     )
@@ -336,7 +391,7 @@ def dsv4_paged_load_kunlun(
     """
     if io_backend == "direct":
         _transfer_per_layer_direct(
-            self, host_indices, device_indices, layer_id
+            self, host_indices, device_indices, layer_id, is_draft=is_draft
         )
         return None
     _transfer_per_layer(self, host_indices, device_indices, layer_id, io_backend)
@@ -350,11 +405,11 @@ def dsv4_paged_load_kunlun(
 def dsv4_state_backup_kunlun(
     original_fn, self, device_pool, host_indices, device_indices, io_backend
 ):
-    """Back up all layers of the DSV4 state host pool with the Kunlun kernel.
-
-    同 paged 版：合并了共享 host KV 的 leader-rank 短路判断。
-    """
+    """Back up all layers of the DSV4 state host pool on Kunlun."""
     if shared_host_kv.skip_write():
+        return None
+    if io_backend == "direct":
+        _transfer_all_layer_direct(self, host_indices, device_indices)
         return None
     _transfer_all_layer(self, host_indices, device_indices, io_backend)
 
@@ -375,9 +430,10 @@ def dsv4_state_load_kunlun(
     *,
     is_draft: bool = False,
 ):
-    """Load one layer of the DSV4 state host pool with the Kunlun kernel.
-
-    See ``dsv4_paged_load_kunlun`` for ``is_draft``.
-    """
-    del is_draft
+    """Load DSV4 state host pool layers on Kunlun."""
+    if io_backend == "direct":
+        _transfer_per_layer_direct(
+            self, host_indices, device_indices, layer_id, is_draft=is_draft
+        )
+        return None
     _transfer_per_layer(self, host_indices, device_indices, layer_id, io_backend)

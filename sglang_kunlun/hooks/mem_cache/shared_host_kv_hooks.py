@@ -75,18 +75,15 @@ def configure_dsv4_hicache(original_fn, *args, **kwargs):
     type=HookType.AROUND,
 )
 def configure_dsv4_hiradix(original_fn, self, *args, **kwargs):
-    """Configure shared DSV4 host KV lazily when the radix cache is constructed.
-
-    0.5.22 merged ``HiRadixCache`` into ``UnifiedRadixCache``.
-    """
+    """Configure shared host KV before UnifiedRadixCache attaches host pools."""
     params = kwargs.get("params", args[0] if args else None)
     if shared_host_kv.is_enabled() and not shared_host_kv.active():
         if params is None:
             raise RuntimeError(
-                "Unable to configure shared DSV4 host KV: missing params"
+                "Unable to configure shared host KV: missing params"
             )
         kvcache = params.token_to_kv_pool_allocator.get_kvcache()
-        if "DeepSeekV4" in type(kvcache).__name__:
+        if _is_shareable_kvcache(kvcache):
             _configure_dsv4(params, kvcache)
     return original_fn(self, *args, **kwargs)
 
@@ -104,13 +101,7 @@ def alloc_with_shared_host_kv(
     allocator,
     registration_granularity_bytes=None,
 ):
-    """共享 host KV 生效时从共享区分配，否则走原注册分配。
-
-    各 host pool 通过 ``ALLOC_MEMORY_FUNCS[device]`` 取值，其默认 factory 是
-    ``lambda: alloc_with_host_register``——lambda 在**调用时**做全局名查找，
-    而插件 apply 早于任何 host pool 构造（cuda 键的首次取值），所以包装本函数
-    即可覆盖全部分配点；不再需要改上游 defaultdict 的 default_factory。
-    """
+    """Allocate from shared /dev/shm host KV when enabled, else use host register."""
     shared = shared_host_kv.maybe_shared_alloc(dims, dtype, device)
     if shared is not None:
         return shared
