@@ -625,3 +625,22 @@ class KunlunNSATokenToKVPool(DSATokenToKVPool):
 
     def _create_index_key_cache(self) -> IndexKeyCache:
         return KunlunIndexKeyCache(self, self.index_buf_size)
+
+    def get_device_pool_infos(self):
+        """Expose uint8 byte views of Kunlun int8 index pages to v1.0 host pools."""
+        import msgspec
+        from sglang.srt.mem_cache.hicache_storage import PoolName
+
+        infos = super().get_device_pool_infos()
+        out = []
+        for info in infos:
+            if info.pool_name is PoolName.INDEXER and info.buffer_info.buffers:
+                uint8_buffers = tuple(
+                    buf.view(torch.uint8) for buf in info.buffer_info.buffers
+                )
+                buf_info = msgspec.structs.replace(
+                    info.buffer_info, buffers=uint8_buffers
+                )
+                info = msgspec.structs.replace(info, buffer_info=buf_info)
+            out.append(info)
+        return tuple(out)

@@ -384,9 +384,9 @@ class DeepEPConfig(BaseDispatcherConfig):
 
 
 def _attn_cp_size() -> int:
-    """Prefill context-parallel width (1 when CP is off or unavailable)."""
+    """Return prefill context-parallel width (1 when CP is inactive)."""
     try:
-        from sglang.srt.distributed import get_parallel
+        from sglang.srt.runtime_context import get_parallel
 
         return int(getattr(get_parallel(), "attn_cp_size", 1) or 1)
     except Exception:

@@ -199,7 +199,7 @@ def prepare_for_draft_extend_kunlun(
         ForwardMode,
     )
     from sglang.srt.utils.async_probe import maybe_detect_oob
-    from sglang.srt.utils.common import is_npu
+    from sglang.srt.utils.device import is_npu
 
     _de("e0")
     batch_size = len(batch.seq_lens)
@@ -427,7 +427,7 @@ def capture_cuda_graphs_kunlun(self):
     self.cuda_graph_runner_for_draft_extend = None
     if upstream.check_cuda_graph_backend(upstream.Phase.DECODE, upstream.Backend.DISABLED):
         return
-    if self.server_args.model_impl == "mindspore":
+    if upstream.get_model().model_impl == "mindspore":
         return
 
     # Upstream's own accounting, which the 0.5.19 transcription dropped:
