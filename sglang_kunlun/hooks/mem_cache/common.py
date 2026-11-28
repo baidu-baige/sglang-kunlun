@@ -376,15 +376,19 @@ def dsv4_indexer_pool_index_k_dequant_kunlun(original_fn, self, layer_id, slots=
 )
 def dsv4_indexer_pool_create_buffer_kunlun(original_fn, self):
     """Allocate the Kunlun indexer pool with RDMA-safe 2MB backing pages."""
-    from sglang_kunlun.hooks.utils.common import _is_kunlun
+    from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
+    from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
+        _num_dsv4_physical_kv_pages,
+    )
+    from sglang.srt.platforms import current_platform
 
-    if not _is_kunlun():
+    if getattr(current_platform, "device_name", None) != "kunlun":
         return original_fn(self)
 
-    from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
-
     page_bytes = self.page_size * self.get_bytes_per_token()
-    num_pages = (self.size + self.page_size + 1) // self.page_size
+    num_pages = _num_dsv4_physical_kv_pages(
+        self.size, self.page_size, self.global_page_size
+    )
     dtype = self.index_k_with_scale_buffer_dtype
     total_bytes = num_pages * page_bytes * torch.tensor([], dtype=dtype).element_size()
     with self.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
@@ -416,9 +420,9 @@ def compress_state_alloc_kv_score_buffer_kunlun(
         TorchMemorySaverAdapter,
         maybe_init_custom_mem_pool,
     )
-    from sglang_kunlun.hooks.utils.common import _is_kunlun
+    from sglang.srt.platforms import current_platform
 
-    if not _is_kunlun():
+    if getattr(current_platform, "device_name", None) != "kunlun":
         return original_fn(
             self,
             dtype=dtype,

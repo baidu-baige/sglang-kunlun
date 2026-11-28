@@ -27,45 +27,21 @@ def engram_hash_ids_idle_kunlun(original_fn, self, input_ids, forward_batch):
     type=HookType.REPLACE,
 )
 def evict_swa_with_page_margin_kunlun(self, req, pre_len, *, eviction_interval: int = 1):
-    """Keep the full one-page SWA eviction margin for chunk-cache batches.
-
-    0.5.22 changed this method's contract in three ways, all mirrored here:
-
-    * It gained a keyword-only ``eviction_interval``. ``maybe_evict_swa``
-      computes it from ``envs.SGLANG_SWA_EVICTION_INTERVAL`` (default 128) and
-      passes ``eviction_interval if has_auxiliary_swa else 1`` on the decode
-      path (``schedule_batch.py:3921``), 1 (the default) on the extend path.
-      ``free_swa_out_of_window_slots`` uses it as an amortization gate: it
-      returns early unless ``pre_len - sliding_window_size >= evicted_seqlen +
-      eviction_interval`` (``mem_cache/common.py:3080``-ish). Dropping it would
-      make Kunlun evict every forward again, i.e. silently undo the batching
-      the pool budget now reserves headroom for — so it is forwarded, not
-      defaulted.
-    * ``_evict_swa`` now delegates to ``tree_cache.evict_sliding_windows``,
-      which is just the ``free_swa_out_of_window_slots`` call below plus
-      ``retain_floor`` (``base_prefix_cache.py:654``). The Kunlun margin
-      override cannot go through that delegate (it hardcodes the cache's own
-      prefix-sharing answer), so the helper is still called directly and
-      ``retain_floor`` is forwarded the way the delegate does.
-    * ``is_chunk_cache`` became ``supports_prefix_sharing`` with inverted
-      sense. Kunlun's ``is_chunk_cache=False`` is therefore
-      ``supports_prefix_sharing=True``: keep ``max(window, page)``, i.e. the
-      full one-page margin, even for chunk-cache batches.
-    """
-    from sglang.srt.mem_cache.common import free_swa_out_of_window_slots
+    """Keep the full one-page SWA eviction margin for chunk-cache batches."""
+    from sglang.srt.mem_cache.allocation import _storage
 
     assert self.tree_cache.supports_swa(), "prefix cache must support swa"
-    free_swa_out_of_window_slots(
-        req,
-        pre_len,
-        sliding_window_size=self.tree_cache.sliding_window_size,
-        page_size=self.tree_cache.page_size,
-        req_to_token_pool=self.req_to_token_pool,
-        token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
-        supports_prefix_sharing=True,
-        retain_floor=self.tree_cache.swa_retain_floor(req),
-        eviction_interval=eviction_interval,
-    )
+    storage = _storage(self.tree_cache)
+    for sub_pool, window, floor in self.tree_cache.window_retention(req):
+        storage.advance(
+            req,
+            pre_len,
+            window=window,
+            retain_floor=floor,
+            shares_prefixes=True,
+            eviction_interval=eviction_interval,
+            window_sub_pool=sub_pool,
+        )
 
 
 @plugin_hook(
