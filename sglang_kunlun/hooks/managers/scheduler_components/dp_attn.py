@@ -66,7 +66,7 @@ _UPSTREAM_ALL_GATHER = _upstream.MLPSyncBatchInfo.all_gather
 # it, the copy would keep running the old collective, which is the one failure
 # mode of a REPLACE hook that has no symptom. A mismatch is not fatal -- it
 # costs 63 us -- so it logs once and delegates.
-_UPSTREAM_FINGERPRINT = "8f951a93f691ce71"
+_UPSTREAM_FINGERPRINT = "1e239d49738f3c9a"
 
 
 def _fingerprint(fn) -> str | None:
@@ -137,6 +137,8 @@ def _local_tensor_cached(self, device, dtype=torch.int64) -> torch.Tensor:
         int(self.can_run_draft_cuda_graph),
         int(self.is_health_check),
         self.attention_pairs,
+        int(self.is_shutting_down),
+        self.drain_state,
     )
     key = (str(device), dtype, len(values))
     staging = _LOCAL_STAGING.get(key)
@@ -172,24 +174,20 @@ def _local_tensor_cached(self, device, dtype=torch.int64) -> torch.Tensor:
 
 
 def read_sync_fields(tp0_info_cpu: torch.Tensor):
-    """The ten host-side values of ``dp_attn.py:288-300``, from one ``tolist()``.
-
-    Returned in column order so the caller's assignments read like upstream's.
-    Pure: no sglang import reaches this function, so the CPU test can load it
-    on its own and diff it against upstream's statements.
-    """
+    """Extract host-side DP sync fields from one tp0_info_cpu.tolist()."""
     rows = tp0_info_cpu.tolist()
     return (
-        [r[0] for r in rows],  # global_num_tokens
-        [r[1] for r in rows],  # global_num_tokens_for_logprob
-        bool(min(r[2] for r in rows)),  # can_run_decode_cuda_graph
-        bool(max(r[3] for r in rows)),  # is_extend_in_batch
-        [r[5] for r in rows],  # local_forward_mode, for DPCooperationInfo
-        bool(min(r[6] for r in rows)),  # can_run_prefill_cuda_graph
-        int(max(r[7] for r in rows)),  # prefill_cuda_graph_max_prefix_len
-        bool(min(r[8] for r in rows)),  # can_run_draft_cuda_graph
-        bool(max(r[9] for r in rows)),  # any_health_check
-        [r[10] for r in rows],  # global_attention_pairs
+        [r[0] for r in rows],
+        [r[1] for r in rows],
+        bool(min(r[2] for r in rows)),
+        bool(max(r[3] for r in rows)),
+        [r[5] for r in rows],
+        bool(min(r[6] for r in rows)),
+        int(max(r[7] for r in rows)),
+        bool(min(r[8] for r in rows)),
+        bool(max(r[9] for r in rows)),
+        [r[10] for r in rows],
+        bool(max(r[11] for r in rows)),
     )
 
 
@@ -268,6 +266,7 @@ def all_gather_kunlun(self, device, group, use_all_reduce: bool = False):
         self.can_run_draft_cuda_graph,
         self.any_health_check,
         self.global_attention_pairs,
+        self.any_shutting_down,
     ) = read_sync_fields(tp0_info_cpu)
     self.sync_wait_seconds = time.perf_counter() - sync_start
     if _upstream._ENABLE_METRICS_DP_ATTENTION:
