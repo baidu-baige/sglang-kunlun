@@ -88,19 +88,15 @@ if TYPE_CHECKING:
 # Kunlun kernel. The replacement lives in ``kernel_ops``; only the registration
 # belongs here.
 @plugin_hook(
-    target="sglang.srt.layers.attention.dsa.dsa_indexer.Indexer._weights_proj_bf16_in_fp32_out", type=HookType.REPLACE
+    target="sglang.srt.layers.attention.dsa.dsa_indexer.Indexer._project_head_gates",
+    type=HookType.REPLACE,
 )
-def dsa_weights_proj_bf16_in_fp32_out_kunlun(self, x: torch.Tensor) -> torch.Tensor:
-    """Project the DSA indexer head gates to fp32 without ``aten::mm.dtype``.
-
-    Kunlun reports itself as CUDA, so upstream takes the ``_is_cuda`` branch and
-    calls ``torch.mm(x, w.t(), out_dtype=torch.float32)``. That overload has no
-    Kunlun kernel, so run the projection in the weight dtype and upcast, matching
-    what the Kunlun indexer's own ``_get_logits_head_gate`` does.
-    """
-
+def dsa_project_head_gates_kunlun(self, x) -> torch.Tensor:
+    """Project DSA indexer head gates without CUDA-only aten::mm.dtype."""
+    if isinstance(x, tuple) and len(x) == 3:
+        x = x[2]
     _, weights = _indexer_wk_weights(self, x)
-    return weights.float()
+    return weights if getattr(self, "bf16_head_gate", False) else weights.float()
 
 
 # Attributes we read off the upstream Indexer instance. This is the full coupling

@@ -61,7 +61,7 @@ def _full_topk_prefill_fused(self, inputs) -> bool:
         inputs.out_page_indices[:rows, :topk] = page
     global _LOGGED_FUSED_PREFILL
     if not _LOGGED_FUSED_PREFILL:
-        from sglang.srt.utils.common import log_info_on_rank0
+        from sglang.srt.utils import log_info_on_rank0
 
         _LOGGED_FUSED_PREFILL = True
         log_info_on_rank0(

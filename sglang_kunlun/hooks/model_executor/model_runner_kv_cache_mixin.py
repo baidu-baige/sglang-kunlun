@@ -36,7 +36,7 @@ def _skip_hisparse_coordinator_on_draft(original_fn, self):
         from sglang.srt.mem_cache.allocator.hisparse import (
             DeepSeekV4HiSparseTokenToKVPoolAllocator,
         )
-        from sglang.srt.utils.common import log_info_on_rank0
+        from sglang.srt.utils import log_info_on_rank0
 
         allocator = getattr(self, "token_to_kv_pool_allocator", None)
         if isinstance(allocator, DeepSeekV4HiSparseTokenToKVPoolAllocator) and not hasattr(

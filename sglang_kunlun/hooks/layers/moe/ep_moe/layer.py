@@ -566,7 +566,7 @@ class DeepEPMoE(FusedMoE):
         output.zero_()
 
     a2a_forward_with_output = eager_on_graph(
-        True, capture_stub=_a2a_forward_capture_stub
+        True, on_capture=_a2a_forward_capture_stub
     )(_a2a_forward_with_output_impl)
 
     def forward(

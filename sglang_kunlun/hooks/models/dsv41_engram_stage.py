@@ -11,7 +11,7 @@ import torch
 from sglang.srt.arg_groups.engram_config import EngramPlacement, EngramReplication
 from sglang.srt.plugins.hook_registry import HookType, plugin_hook
 from sglang.srt.runtime_context import get_exec
-from sglang.srt.utils.common import log_info_on_rank0
+from sglang.srt.utils import log_info_on_rank0
 
 logger = logging.getLogger(__name__)
 

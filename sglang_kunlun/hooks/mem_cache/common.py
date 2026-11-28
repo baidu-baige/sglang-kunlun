@@ -8,8 +8,9 @@ from contextlib import nullcontext
 
 import torch
 
+from sglang.srt.mem_cache.utils import get_num_new_pages
 from sglang.srt.plugins.hook_registry import HookType, plugin_hook
-from sglang.srt.utils import get_num_new_pages, next_power_of_2
+from sglang.srt.utils import next_power_of_2
 from sglang_kunlun.kernels.dsv4_mixed_kv import (
     mixed_int8_bytes_per_token as dsv4_mixed_int8_bytes_per_token,
 )
@@ -291,7 +292,7 @@ def dsv4_paged_kv_bytes_per_token_kunlun(original_fn, self, compress_ratio: int 
 )
 def dsv4_pool_configurator_kv_bytes_kunlun(result, self, kvc):
     """Re-price the DSV4 pool coefficients at the Kunlun slot and index-K sizes."""
-    from sglang.srt.utils.common import log_info_on_rank0
+    from sglang.srt.utils import log_info_on_rank0
 
     del kvc
     if low_ratio_index_k_int8_enabled():
@@ -333,7 +334,7 @@ def dsv4_pool_configurator_kv_bytes_kunlun(result, self, kvc):
 def dsv4_indexer_pool_init_kunlun(original_fn, self, *args, **kwargs):
     """Use 132-byte int8 rows for explicitly forced low-ratio pools on V4.1."""
     import inspect
-    from sglang.srt.utils.common import log_info_on_rank0
+    from sglang.srt.utils import log_info_on_rank0
 
     bound = inspect.signature(original_fn).bind(self, *args, **kwargs)
     self.index_k_int8 = (
@@ -467,7 +468,7 @@ def disable_fused_mamba_slot_ops(original_fn, self) -> bool:
 )
 def decline_packed_hicache_mtp_kunlun(original_fn, self, *args, **kwargs):
     """Switch PACKED hicache draft plan to SIDECAR when target/draft dtypes differ."""
-    from sglang.srt.utils.common import log_info_on_rank0
+    from sglang.srt.utils import log_info_on_rank0
 
     plan = original_fn(self, *args, **kwargs)
 

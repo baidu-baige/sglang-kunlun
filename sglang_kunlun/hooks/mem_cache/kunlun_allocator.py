@@ -10,7 +10,8 @@ from __future__ import annotations
 import torch
 
 from sglang.srt.mem_cache.allocator import PagedTokenToKVPoolAllocator
-from sglang.srt.utils import get_bool_env_var, get_num_new_pages, next_power_of_2
+from sglang.srt.mem_cache.utils import get_num_new_pages
+from sglang.srt.utils import get_bool_env_var, next_power_of_2
 
 
 def _alloc_extend_kunlun_xdnn(
