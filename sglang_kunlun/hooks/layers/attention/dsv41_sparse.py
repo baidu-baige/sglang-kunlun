@@ -464,10 +464,6 @@ def low_ratio_compress_torch_kunlun(
 
 def _fused_low_ratio_enabled() -> bool:
     """Return True when decode-side fused low-ratio compress is enabled."""
-    from sglang.srt.environ import envs
-
-    if not envs.SGLANG_OPT_USE_FUSED_LOW_RATIO_COMPRESS.get():
-        return False
     try:
         from sglang_kunlun.compat import server_arg
 

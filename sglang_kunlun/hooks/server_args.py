@@ -226,7 +226,13 @@ def validate_hisparse_dsa_backend_kunlun(original, server_args, attr, label, *a,
     return original(server_args, attr, label, *a, **kw)
 
 
-_HISPARSE_SEAMS_ALLOWED = ("the HiSparse DSA KV pool",)
+_KUNLUN_ALLOWED_OOT_SUBSYSTEMS = frozenset(
+    {
+        "the HiSparse DSA KV pool",
+        "the DeepSeek-V4 KV pool",
+        "the MiniMax sparse-index KV pool",
+    }
+)
 
 
 @plugin_hook(
@@ -234,21 +240,7 @@ _HISPARSE_SEAMS_ALLOWED = ("the HiSparse DSA KV pool",)
     type=HookType.AROUND,
 )
 def reject_out_of_tree_path_kunlun(original, platform, *, subsystem: str, **kwargs):
-    """Let the Kunlun platform through the HiSparse DSA KV pool seam.
-
-    ``kv_cache_configurator.py:2342-2345`` refuses to build
-    ``HiSparseDSATokenToKVPool`` for an out-of-tree platform because the in-tree
-    class is device-keyed. For this pool the device-specific parts are the swap
-    kernels it calls (``transfer_kv_all_layer_mla``,
-    ``copy_all_layer_kv_cache_func``, ``translate_padded_hisparse_locations``),
-    and those resolve through the plugin's own kernel registry -- so the right
-    move is to let the pool build and fix each kernel as it surfaces, rather
-    than to stay blocked at the seam.
-
-    Every other subsystem keeps upstream's refusal: being permissive there is
-    how a device silently gets the CUDA implementation.
-    """
-    if subsystem in _HISPARSE_SEAMS_ALLOWED:
-        logger.info("hisparse: allowing the Kunlun platform through the %s seam", subsystem)
+    """Allow KV pool subsystems that sglang-kunlun implements on Kunlun XPU."""
+    if subsystem in _KUNLUN_ALLOWED_OOT_SUBSYSTEMS:
         return None
     return original(platform, subsystem=subsystem, **kwargs)
