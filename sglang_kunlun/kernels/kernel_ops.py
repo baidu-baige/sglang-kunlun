@@ -8803,6 +8803,13 @@ def top_p_renorm_prob_kunlun(
     return top_p_renorm_prob(probs, top_p)
 
 
+@register_jit_op("sglang.kernels.ops.gemm.tiny_gemm", "can_use_tiny_gemm")
+def can_use_tiny_gemm_kunlun(n: int, k: int) -> bool:
+    """Report CUDA JIT tiny_gemm unavailable on Kunlun so callers use native GEMM."""
+    del n, k
+    return False
+
+
 @register_jit_op("sglang.kernels.ops.gemm.tiny_gemm", "tiny_gemm_bf16")
 def tiny_gemm_bf16_kunlun(
     x: torch.Tensor,

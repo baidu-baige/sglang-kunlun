@@ -302,9 +302,11 @@ def scores_kunlun(original_fn, self, q, k, weights):
 
 # ``dsv41_sparse.py`` hardcodes these linears to bf16 weights (``dtype=torch.bfloat16``
 # / ``params_dtype=torch.bfloat16``), but this deployment runs ``--dtype float16``, so
-# ``F.linear(fp16_x, bf16_weight)`` raises a dtype mismatch on XPU. The two that go
-# through ``Linear.forward`` get a bf16-compute wrapper below.
-_SPARSE_BF16_COMPUTE_ATTRS = ("wkv", "weights_proj", "wk")
+# ``F.linear(fp16_x, bf16_weight)`` raises a dtype mismatch on XPU. ``wkv`` and
+# ``weights_proj`` consume fp16 activations and expect fp16 output; ``wk`` consumes
+# ``Compressor.finish`` (bf16) and feeds ``Indexer.k_norm`` (bf16 -> FP32 RMSNorm),
+# so ``wk`` must keep its native bf16 output rather than downcasting to fp16.
+_SPARSE_BF16_COMPUTE_ATTRS = ("wkv", "weights_proj")
 _SPARSE_LINEAR_ATTRS = ("wkv", "wgate", "wkv_gate", "weights_proj", "wk")
 _LOGGED_DTYPE_ALIGN = False
 
