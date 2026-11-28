@@ -463,13 +463,17 @@ def low_ratio_compress_torch_kunlun(
 
 
 def _fused_low_ratio_enabled() -> bool:
-    """Return True when decode-side fused low-ratio compress is enabled."""
+    """Return True when decode-side fused low-ratio compress supports the KV dtype."""
     try:
         from sglang_kunlun.compat import server_arg
 
         mode = str(server_arg("disaggregation_mode", None) or "null")
+        kv_dtype = str(server_arg("kv_cache_dtype", None) or "auto").lower()
     except Exception:
         mode = "null"
+        kv_dtype = "auto"
+    if kv_dtype == "int8":
+        return False
     return mode != "prefill"
 
 
