@@ -197,26 +197,6 @@ def _simulate_balanced_routing_kunlun(
 
 
 @plugin_hook(
-    "sglang.srt.eplb.expert_distribution._SinglePassGatherer.init_new",
-    type=HookType.AROUND,
-)
-def single_pass_gatherer_init_new_kunlun(original_fn, expert_location_metadata, rank):
-    """Use _SelectExpertsSinglePassGatherer when Kunlun MegaMoE owns MoE A2A."""
-    from sglang.srt.eplb.expert_distribution import _SelectExpertsSinglePassGatherer
-    from sglang.srt.runtime_context import get_exec
-    from sglang_kunlun.hooks.layers.moe.mega_moe import mega_moe_enabled
-
-    if not (
-        mega_moe_enabled()
-        and get_exec().moe.expert_distribution_recorder_mode == "stat"
-        and get_exec().moe.moe_a2a_backend == "deepep"
-        and get_exec().moe.deepep_mode == "low_latency"
-    ):
-        return original_fn(expert_location_metadata, rank)
-    return _SelectExpertsSinglePassGatherer(expert_location_metadata, rank)
-
-
-@plugin_hook(
     "sglang.srt.layers.moe.topk.select_experts",
     type=HookType.REPLACE,
 )

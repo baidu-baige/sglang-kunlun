@@ -78,41 +78,6 @@ def handle_cuda_graph_config_kunlun(original, server_args, *args, **kwargs):
 # ``--enable-dsa-prefill-context-parallel`` flag instead of an env switch.
 
 
-_MEGAMOE_SOURCE = "kunlun_megamoe_backend"
-
-
-def _translate_megamoe_backend(server_args) -> None:
-    """Resolve --moe-a2a-backend megamoe to deepep so DeepEPMoE hosts Kunlun MegaMoE."""
-    from sglang.srt.arg_groups.overrides import declare_resolution, resolving_view
-
-    overrides = getattr(server_args, "_resolved_overrides", ())
-    if any(src == _MEGAMOE_SOURCE for src, _ in overrides):
-        return
-    view = resolving_view(server_args)
-    requested = str(view.moe_a2a_backend or "none")
-    runner = str(getattr(view, "moe_runner_backend", None) or "auto")
-    if requested != "megamoe" and runner != "megamoe":
-        return
-    resolved = {"moe_a2a_backend": "deepep"}
-    if runner == "megamoe":
-        resolved["moe_runner_backend"] = "auto"
-    declare_resolution(server_args, _MEGAMOE_SOURCE, **resolved)
-    logger.info(
-        "moe_a2a_backend='megamoe' resolves to 'deepep' internally so Kunlun "
-        "MegaMoE runs through DeepEPMoE."
-    )
-
-
-@plugin_hook(
-    "sglang.srt.arg_groups.mega_moe_hook.handle_mega_moe",
-    type=HookType.AROUND,
-)
-def handle_mega_moe_kunlun(original, server_args, *args, **kwargs):
-    """Translate megamoe before upstream CUDA SM90/SM100 MegaMoE checks run."""
-    _translate_megamoe_backend(server_args)
-    return original(server_args, *args, **kwargs)
-
-
 @plugin_hook(
     "sglang.srt.arg_groups.moe_hook.handle_a2a_moe",
     type=HookType.AROUND,
@@ -125,8 +90,6 @@ def handle_a2a_moe_deepep_normal_kunlun(original, server_args, *args, **kwargs):
         Phase,
         with_phase,
     )
-
-    _translate_megamoe_backend(server_args)
 
     config_before = resolving_view(server_args).cuda_graph_config
     locked = getattr(server_args, "_cuda_graph_config_locked", set())

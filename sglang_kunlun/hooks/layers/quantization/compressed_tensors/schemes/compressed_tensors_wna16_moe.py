@@ -231,11 +231,6 @@ class KunlunCompressedTensorsWNA16MoE(CompressedTensorsMoEScheme):
                 f"{self.strategy}"
             )
 
-        from sglang_kunlun.hooks.layers.moe import mega_moe
-
-        if mega_moe.mega_moe_enabled() and mega_moe.convert_layer_weights(layer):
-            return
-
         for weight_name, scale_name in (
             ("w13_weight_packed", "w13_weight_scale"),
             ("w2_weight_packed", "w2_weight_scale"),

@@ -84,8 +84,8 @@ def _run_relaxed(original_fn, server_args, env_name: str, what: str):
     if what not in _LOGGED:
         _LOGGED.add(what)
         logger.warning(
-            "sglang-kunlun: %s=1 ⇒ 临时按 dp=1/attn_dp=1/cp=1 放行 %s 的组合校验"
-            "（真实解析结果不变）",
+            "sglang-kunlun: %s=1 -> temporarily relaxing dp/cp checks in %s "
+            "(resolved args unchanged).",
             env_name,
             what,
         )

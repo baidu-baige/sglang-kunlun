@@ -665,13 +665,8 @@ def allow_vision_with_cp(original_fn, self, *args, **kwargs):
     if not getattr(_dsv4, "_kunlun_cp_vision_warned", False):
         _dsv4._kunlun_cp_vision_warned = True
         logging.getLogger(__name__).warning(
-            "V4.1：已放宽 'vision without CP/A2A' 校验"
-            "（真实 attn_cp_size=%s、moe_a2a_backend=%s）。"
-            "ViT 会照常构造并加载权重。放行本身带出的两个缺口已由 "
-            "hooks/model_executor/cp_mm_embeds.py 补上："
-            "(1) CP 下 _execute_extend_cp 不合并图片特征；"
-            "(2) VL 路由偏置因为 mm hash id 而选不中图片 token。"
-            "如需回到上游行为：SGLANG_KUNLUN_ALLOW_VISION_WITH_CP=0",
+            "V4.1: relaxed 'vision without CP/A2A' check "
+            "(attn_cp_size=%s, moe_a2a_backend=%s); ViT builds normally.",
             getattr(_dsv4.get_parallel(), "attn_cp_size", "?"),
             _dsv4.get_moe_a2a_backend(),
         )
