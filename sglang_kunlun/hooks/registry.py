@@ -86,6 +86,9 @@ def register_all() -> None:
     # V4.1 low-ratio (compress_ratio 1/2) kernel replacements. Must be imported
     # before kernel_ops.install(), which snapshots the registration tables.
     from sglang_kunlun.kernels import dsv41_low_ratio as _dsv41_low_ratio  # noqa: F401
+    from sglang_kunlun.hooks.speculative import (  # noqa: F401
+        simulated_accept_torch as _simulated_accept,
+    )
     from sglang_kunlun.kernels import dsv41_mhc as _dsv41_mhc  # noqa: F401
 
     # Must precede kernel_ops.install(): ``sglang.kernels.selector`` caches

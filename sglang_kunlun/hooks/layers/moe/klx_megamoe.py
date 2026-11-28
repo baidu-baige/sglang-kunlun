@@ -188,6 +188,7 @@ def _get_symm_buffer(
     num_topk: int,
     hidden: int,
     intermediate_hidden: int,
+    num_shared_experts: int = 0,
 ):
     """Build and cache one hydrax symmetric workspace per MoE shape."""
     from hydrax.xaccelerator.mega_moe_fusion import get_symm_buffer
@@ -199,6 +200,7 @@ def _get_symm_buffer(
         num_topk,
         hidden,
         intermediate_hidden,
+        num_shared_experts,
     )
     buf = _MegaMoEState.symm_buffers.get(key)
     if buf is None:
@@ -217,7 +219,7 @@ def _get_symm_buffer(
             num_topk=num_topk,
             hidden=hidden,
             intermediate_hidden=intermediate_hidden,
-            num_shared_experts=0,
+            num_shared_experts=num_shared_experts,
             use_fp8_dispatch=False,
         )
         _MegaMoEState.symm_buffers[key] = buf
@@ -290,7 +292,78 @@ def build_megamoe_expert_weights(layer) -> bool:
     return True
 
 
-def megamoe_init_symm_buffer(experts) -> None:
+def _permute_l1_blocks_inplace(t: torch.Tensor) -> None:
+    """Block-interleave [gate; up] along dim 0 in place with 2-block staging."""
+    gran = gate_up_interleave_block()
+    two_i = t.shape[0]
+    half = two_i // 2
+    assert half % gran == 0, f"intermediate_size {half} must be divisible by {gran}"
+    num_blocks = two_i // gran
+    gate_blocks = half // gran
+
+    def inv(src_block: int) -> int:
+        if src_block < gate_blocks:
+            return 2 * src_block
+        return 2 * (src_block - gate_blocks) + 1
+
+    staging = torch.empty((2, gran, *t.shape[1:]), dtype=t.dtype, device=t.device)
+    done = bytearray(num_blocks)
+    for start in range(num_blocks):
+        if done[start]:
+            continue
+        staging[0].copy_(t[start * gran : (start + 1) * gran])
+        cur = start
+        while True:
+            dest = inv(cur)
+            done[cur] = 1
+            if dest == start:
+                t[dest * gran : (dest + 1) * gran].copy_(staging[0])
+                break
+            staging[1].copy_(t[dest * gran : (dest + 1) * gran])
+            t[dest * gran : (dest + 1) * gran].copy_(staging[0])
+            staging[0].copy_(staging[1])
+            cur = dest
+
+
+def build_megamoe_shared_expert_weights(moe) -> bool:
+    """Fuse replicated W8A8 INT8 shared experts into the MegaMoE op in place."""
+    if getattr(moe, "_megamoe_shared_built", False):
+        return True
+    shared = getattr(moe, "shared_experts", None)
+    if shared is None:
+        return False
+    up = getattr(shared, "gate_up_proj", None)
+    down = getattr(shared, "down_proj", None)
+    if up is None or down is None:
+        return False
+    w_up = getattr(up, "weight", None)
+    s_up = getattr(up, "weight_scale", None)
+    w_down = getattr(down, "weight", None)
+    s_down = getattr(down, "weight_scale", None)
+    if (
+        w_up is None
+        or s_up is None
+        or w_down is None
+        or s_down is None
+        or w_up.data.dtype is not torch.int8
+        or w_down.data.dtype is not torch.int8
+    ):
+        return False
+    if getattr(shared, "tp_size", 1) != 1:
+        return False
+    shared_inter = w_up.data.shape[0] // 2
+    if shared_inter % 512 != 0 or shared_inter % gate_up_interleave_block() != 0:
+        return False
+
+    _permute_l1_blocks_inplace(s_up.data.view(-1, 1))
+    _permute_l1_blocks_inplace(w_up.data)
+    moe.mega_shared_l1_weights = (w_up.data, s_up.data.reshape(-1).contiguous())
+    moe.mega_shared_l2_weights = (w_down.data, s_down.data.reshape(-1).contiguous())
+    moe._megamoe_shared_built = True
+    return True
+
+
+def megamoe_init_symm_buffer(experts, num_shared_experts: int = 0) -> None:
     """Allocate symmetric workspace and routing filler ids outside graph capture."""
     if not getattr(experts, "_megamoe_weights_built", False):
         return
@@ -303,6 +376,7 @@ def megamoe_init_symm_buffer(experts) -> None:
         num_topk=config.top_k,
         hidden=config.hidden_size,
         intermediate_hidden=config.intermediate_size_per_partition,
+        num_shared_experts=num_shared_experts,
     )
     _filler_topk_ids(
         capacity,
@@ -313,12 +387,24 @@ def megamoe_init_symm_buffer(experts) -> None:
 
 
 def allocate_megamoe_buffers_for_model(model: torch.nn.Module) -> None:
-    """Ensure symmetric workspaces exist for all converted MoE layers before KV sizing."""
+    """Build fused W8A8 shared experts (if any) and allocate one symmetric buffer per MoE shape."""
     if not get_moe_a2a_backend().is_megamoe():
         return
+    from sglang.srt.models.deepseek_v2 import DeepseekV2MoE
+
+    handled_experts = set()
     for module in model.modules():
-        if getattr(module, "_megamoe_weights_built", False):
-            megamoe_init_symm_buffer(module)
+        if isinstance(module, DeepseekV2MoE) and getattr(
+            module.experts, "_megamoe_weights_built", False
+        ):
+            fused = build_megamoe_shared_expert_weights(module)
+            megamoe_init_symm_buffer(
+                module.experts, num_shared_experts=1 if fused else 0
+            )
+            handled_experts.add(id(module.experts))
+    for module in model.modules():
+        if getattr(module, "_megamoe_weights_built", False) and id(module) not in handled_experts:
+            megamoe_init_symm_buffer(module, num_shared_experts=0)
 
 
 def should_use_megamoe(moe) -> bool:
@@ -388,7 +474,28 @@ def _log_max_tokens(num_tokens: int, capacity: int) -> None:
     )
 
 
-def _run_fused(moe, hidden_states, topk_ids, topk_weights, num_tokens):
+def _routed_scale_of(moe) -> float:
+    if getattr(moe, "routed_scaling_factor_fused_in_topk", False):
+        return 1.0
+    raw = getattr(moe, "routed_scaling_factor", None)
+    return 1.0 if raw in (None, 1.0) else float(raw)
+
+
+def _clamp_moe_output(output: torch.Tensor, target_dtype: torch.dtype) -> torch.Tensor:
+    if target_dtype == torch.float16:
+        limit = float(os.environ.get("SGLANG_FP16_LIMIT_IN_MOE", "10"))
+        return output.clamp(min=-limit, max=limit).to(torch.float16)
+    return output.to(target_dtype)
+
+
+def _run_fused(
+    moe,
+    hidden_states,
+    topk_ids,
+    topk_weights,
+    num_tokens: int,
+    fused_shared: bool = False,
+):
     """Execute hydrax symmetric-memory int8xint4 MegaMoE op."""
     from hydrax.xaccelerator import mega_moe_fusion
 
@@ -420,11 +527,15 @@ def _run_fused(moe, hidden_states, topk_ids, topk_weights, num_tokens):
         num_topk=config.top_k,
         hidden=config.hidden_size,
         intermediate_hidden=config.intermediate_size_per_partition,
+        num_shared_experts=1 if fused_shared else 0,
     )
     _log_max_tokens(num_tokens, capacity)
     x, x_sf, safe_ids, safe_weights = _prepare_inputs(
         hidden_states, topk_ids, topk_weights, experts.num_experts
     )
+    scale = _routed_scale_of(moe)
+    if scale != 1.0:
+        safe_weights = safe_weights * scale
 
     y = torch.empty(
         rows, hidden_size, dtype=torch.bfloat16, device=hidden_states.device
@@ -432,6 +543,9 @@ def _run_fused(moe, hidden_states, topk_ids, topk_weights, num_tokens):
     op_kwargs = {}
     if config.swiglu_limit is not None:
         op_kwargs["activation_clamp"] = float(config.swiglu_limit)
+    if fused_shared:
+        op_kwargs["shared_l1_weights"] = moe.mega_shared_l1_weights
+        op_kwargs["shared_l2_weights"] = moe.mega_shared_l2_weights
     fused_op(
         y,
         x=x,
@@ -444,12 +558,7 @@ def _run_fused(moe, hidden_states, topk_ids, topk_weights, num_tokens):
         **op_kwargs,
     )
     out = y[:num_tokens]
-    if hidden_states.dtype == torch.float16:
-        limit = float(os.environ.get("SGLANG_FP16_LIMIT_IN_MOE", "10"))
-        out = out.clamp(min=-limit, max=limit).to(torch.float16)
-    else:
-        out = out.to(hidden_states.dtype)
-    return out
+    return out.to(hidden_states.dtype) if fused_shared else _clamp_moe_output(out, hidden_states.dtype)
 
 
 def _alt_stream_for(moe):
@@ -500,9 +609,13 @@ def forward_megamoe_deepseek(
     hidden_states = hidden_states.view(-1, hidden_dim)
     num_tokens = hidden_states.shape[0]
 
+    fused_shared = (
+        not skip_shared_experts
+        and getattr(moe, "mega_shared_l1_weights", None) is not None
+    )
     shared_output, alt_stream = (
         (None, None)
-        if skip_shared_experts
+        if (skip_shared_experts or fused_shared)
         else _run_shared_experts(moe, hidden_states, gemm_output_zero_allocator)
     )
 
@@ -539,12 +652,11 @@ def forward_megamoe_deepseek(
     if alt_stream is not None:
         torch.cuda.current_stream().wait_stream(alt_stream)
 
-    out = _run_fused(moe, routed_input, topk_ids, topk_weights, num_tokens)
-    if not getattr(moe, "routed_scaling_factor_fused_in_topk", False):
-        scale = float(getattr(moe, "routed_scaling_factor", 1.0) or 1.0)
-        if scale != 1.0 and num_tokens > 0:
-            out = out * scale
-
+    out = _run_fused(
+        moe, routed_input, topk_ids, topk_weights, num_tokens, fused_shared
+    )
     if shared_output is not None:
         out = out + shared_output
+    if fused_shared:
+        out = _clamp_moe_output(out, hidden_states.dtype)
     return out.view(-1, hidden_dim)

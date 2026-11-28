@@ -843,7 +843,7 @@ def _get_topk_paged(
         max_context_len=max_seq_len,
         clean_logits=False,
         out=logits,
-        use_xfa_boost=False
+        use_xfa_boost=True
     )
     
     logits = logits.reshape(-1, max_seq_len)
@@ -980,7 +980,7 @@ def _get_topk_ragged(
     # bytes holding one fp32 per token.
     k_fp8, k_scale = get_token_to_kv_pool().get_index_k_scale_buffer(
         layer_id=layer_id,
-        seq_len_tensor=indexer_seq_lens,
+        seq_len_tensor=indexer_seq_lens_cpu,
         page_indices=block_tables,
         seq_len_sum=int(indexer_seq_lens_cpu.sum().item()),
         max_seq_len=int(indexer_seq_lens_cpu.max().item()),
@@ -1021,16 +1021,14 @@ def _get_topk_ragged(
     # (`layers/attention/mqa_logits_utils.py:71`), with the free-memory budget
     # behind a callable so the host sync only happens when the static gate
     # passes -- the same behaviour the 0.5.19 method had inline.
-    need_chunk, free_mem = mqa_logits_should_chunk(
+    max_k = int(indexer_seq_lens_cpu.max().item())
+    # Size MQA logits chunking by max_k to match the (q_offset, max_k) buffer layout.
+    need_chunk, _ = mqa_logits_should_chunk(
         num_rows=q_offset,
-        num_cols=k_offset,
+        num_cols=max_k,
         get_budget_bytes=lambda: indexer._get_mqa_logits_budget_bytes(device),
         rocm=_IS_HIP,
     )
-    if need_chunk:
-        import logging
-        logging.warning(f"[NSA] chunk path triggered: q_offset={q_offset}, \
-            k_offset={k_offset}, free_mem={free_mem:.0f}")
 
     context_q_lens_xpu = metadata.get_cu_seqlens_q()
     context_q_lens_cpu = metadata.get_cu_seqlens_q_cpu()
@@ -1038,15 +1036,6 @@ def _get_topk_ragged(
     context_k_lens_cpu = metadata.get_cu_seqlens_k_cpu()
     if not need_chunk:
         assert q_fp8[:q_offset].shape[0] != 0
-
-        # Use max_k layout: logits shape = (q_total, max_k_per_batch).
-        # I8_mqa_logits handles multi-batch correctly with this layout
-        # (each batch's results written from column 0), avoiding the
-        # total_k layout bug where batch 1+ are skipped.
-        # This also makes fast_topk_transform_fused work correctly:
-        # valid K at columns [0, k_len_b) matches LOCAL seq_lens_expanded
-        # and page_table indexing, eliminating per-batch loops entirely.
-        max_k = int(indexer_seq_lens_cpu.max().item())
         logits = torch.full((q_offset, max_k), -1.0, dtype=torch.float32, device=q_fp8.device)
 
         kunlun_ops.I8_mqa_logits(
@@ -1057,7 +1046,7 @@ def _get_topk_ragged(
             context_k_lens=(context_k_lens_cpu, context_k_lens_xpu),
             logits=logits,
             clean_logits=True,
-            use_xfa_boost=False,
+            use_xfa_boost=True,
         )
 
         # Mask logits outside causal range [0, ke_local) per token.
@@ -1113,10 +1102,11 @@ def _get_topk_ragged(
     cu_k_xpu = context_k_lens_xpu.reshape(-1)
 
     q_interval_cpu = chunk_cu_seqlens(context_q_lens_cpu, chunk_size=max_rows)
-    q_interval_xpu = chunk_cu_seqlens(context_q_lens_xpu, chunk_size=max_rows)
     for i in range(len(q_interval_cpu)):
         chunk_q_cpu, _, chunk_range = q_interval_cpu[i]
-        chunk_q_xpu, _, _ = q_interval_xpu[i]
+        chunk_q_xpu = chunk_q_cpu.to(
+            device=device, dtype=context_q_lens_xpu.dtype, non_blocking=True
+        )
         start = int(chunk_range[0].item())
         end = int(chunk_range[1].item())
 
@@ -1144,7 +1134,7 @@ def _get_topk_ragged(
             context_k_lens=(chunk_k_cpu, chunk_k_xpu),
             logits=logits_chunk,
             clean_logits=True,
-            use_xfa_boost=False,
+            use_xfa_boost=True,
         )
 
         # max_k layout: each request's K starts at column 0, so the causal bound
@@ -1173,7 +1163,7 @@ def _get_topk_ragged(
         topk_result[start:end] = dst_page_table
         del logits_chunk
     del ks, q_fp8, k_fp8, k_scale
-    del q_interval_cpu, q_interval_xpu
+    del q_interval_cpu
     return topk_result
 
 def _get_topk_ragged_with_cp(
@@ -1276,7 +1266,7 @@ def _get_topk_ragged_with_cp(
             context_k_lens=(context_k_lens_cpu, context_k_lens_xpu),
             logits=logits,
             clean_logits=True,
-            use_xfa_boost=False,
+            use_xfa_boost=True,
         )
         topk_result = metadata.topk_transform(
             logits,
@@ -1330,7 +1320,7 @@ def _get_topk_ragged_with_cp(
             context_k_lens=(context_k_lens_cpu, context_k_lens_xpu),
             logits=logits,
             clean_logits=True,
-            use_xfa_boost=False,
+            use_xfa_boost=True,
         )
         actual_seq_q = torch.tensor([actual_seq_q], dtype=torch.int32).to(
             device="cuda", non_blocking=True
@@ -1610,9 +1600,15 @@ def _forward_cuda_k_only(
 ):
     assert forward_batch.forward_mode.is_extend_without_speculative()
 
-    # Fast path: only compute and store k cache, skip all q and weights ops
-    # 0.5.19 dropped the ``enable_dual_stream`` parameter from ``_get_k_bf16``.
-    key = indexer._get_k_bf16(x, positions)
+    # Compute and store K cache directly through Kunlun Wk/norm/RoPE/Hadamard ops.
+    key, _ = _indexer_wk_weights(indexer, x)
+    key = _k_norm(indexer, key)
+    k_rope, _ = torch.split(
+        key, [indexer.rope_head_dim, indexer.head_dim - indexer.rope_head_dim], dim=-1
+    )
+    _, k_rope = indexer.rotary_emb(positions, torch.empty_like(k_rope), k_rope)
+    _store_rope_(key, k_rope, indexer.rope_head_dim)
+    key = rotate_activation(key)
     key_shape = key.shape
     key = key.view(-1, indexer.block_size)
     k_fp8 = torch.empty(

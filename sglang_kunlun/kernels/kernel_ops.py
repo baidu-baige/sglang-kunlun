@@ -6628,6 +6628,49 @@ def _chain_block_verification_select(
     return num_accept, residual_scale
 
 
+@register_jit_op(
+    "sglang.kernels.ops.speculative.sampling",
+    "tree_speculative_sampling_target_only",
+)
+def tree_speculative_sampling_target_only_sampling_kunlun(
+    predicts: torch.Tensor,
+    accept_index: torch.Tensor,
+    accept_token_num: torch.Tensor,
+    candidates: torch.Tensor,
+    retrive_index: torch.Tensor,
+    retrive_next_token: torch.Tensor,
+    retrive_next_sibling: torch.Tensor,
+    uniform_samples: torch.Tensor,
+    uniform_samples_for_final_sampling: torch.Tensor,
+    target_probs: torch.Tensor,
+    draft_probs: torch.Tensor,
+    threshold_single: float = 1.0,
+    threshold_acc: float = 1.0,
+    deterministic: bool = True,
+) -> None:
+    """Run EAGLE tree speculative sampling via kunlun_ops."""
+    from sglang_kunlun.kernels.sgl_kernel_kunlun.sampling import (
+        tree_speculative_sampling_target_only as _kunlun_impl,
+    )
+
+    _kunlun_impl(
+        predicts=predicts,
+        accept_index=accept_index,
+        accept_token_num=accept_token_num,
+        candidates=candidates,
+        retrive_index=retrive_index,
+        retrive_next_token=retrive_next_token,
+        retrive_next_sibling=retrive_next_sibling,
+        uniform_samples=uniform_samples,
+        uniform_samples_for_final_sampling=uniform_samples_for_final_sampling,
+        target_probs=target_probs,
+        draft_probs=draft_probs,
+        threshold_single=threshold_single,
+        threshold_acc=threshold_acc,
+        deterministic=deterministic,
+    )
+
+
 @register_jit_op("sglang.kernels.ops.speculative.reject_sampling", "chain_speculative_sampling_triton")
 def chain_speculative_sampling_triton(
     predicts: torch.Tensor,

@@ -113,7 +113,6 @@ def megamoe_build_weights(*args, **kwargs):
 
     from sglang_kunlun.hooks.layers.moe.klx_megamoe import (
         build_megamoe_expert_weights,
-        megamoe_init_symm_buffer,
     )
 
     candidates = list(args) + list(kwargs.values())
@@ -125,8 +124,7 @@ def megamoe_build_weights(*args, **kwargs):
             [type(a).__name__ for a in candidates],
         )
         return
-    if build_megamoe_expert_weights(layer):
-        megamoe_init_symm_buffer(layer)
+    build_megamoe_expert_weights(layer)
 
 
 @plugin_hook(

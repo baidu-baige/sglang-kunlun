@@ -845,6 +845,7 @@ class KunlunDSAAttnBackend(DeepseekSparseAttnBackend):
         page_table_1: torch.Tensor,
         layer: RadixAttention,
         metadata: KunlunDSAMetadata,
+        attn_output: Optional[torch.Tensor] = None,
     ) -> Optional[torch.Tensor]:
         """Sparse MLA attention read straight off the packed INT8 rows."""
         kind, op = _resolve_mixed_attn_impl()
@@ -889,16 +890,21 @@ class KunlunDSAAttnBackend(DeepseekSparseAttnBackend):
         idx = page_table_1
         if idx.dtype != torch.int32:
             idx = idx.to(torch.int32)
-        idx = torch.where(
-            (idx < 0) | (idx >= kv_rows.shape[0]), torch.zeros_like(idx), idx
-        ).contiguous()
+        # Clamp indices into [0, n_kv_rows - 1] in one kernel; -1 maps to zeroed slot 0.
+        n_kv_rows = kv_rows.shape[0]
+        idx = idx.clamp(0, n_kv_rows - 1).contiguous()
         topk = idx.shape[-1]
 
-        out = torch.empty(
-            (n_rows, q_all.shape[1], layer.v_head_dim),
-            dtype=q_all.dtype,
-            device=q_all.device,
-        )
+        out_shape = (n_rows, q_all.shape[1], layer.v_head_dim)
+        if (
+            attn_output is not None
+            and attn_output.dtype == q_all.dtype
+            and attn_output.is_contiguous()
+            and attn_output.numel() == n_rows * q_all.shape[1] * layer.v_head_dim
+        ):
+            out = attn_output.view(out_shape)
+        else:
+            out = torch.empty(out_shape, dtype=q_all.dtype, device=q_all.device)
         # Both outputs are required by the op even though only `out` is used
         # here; 0.5.8 read `lse` only for its DCP merge.
         max_logits = torch.empty(
@@ -918,23 +924,49 @@ class KunlunDSAAttnBackend(DeepseekSparseAttnBackend):
                 # `is_causal=False` in both arms, decode and prefill alike:
                 # each q row carries its own already causal-filtered top-k
                 # list, so there is no triangle left to mask.
-                status = op(
-                    q_all,
-                    kv_rows,
-                    idx,
-                    out,
-                    max_logits,
-                    lse,
-                    layer.scaling,
-                    ql_cpu,
-                    ql_xpu,
-                    kvl_cpu,
-                    kvl_xpu,
-                    False,
-                    topk,
-                    side.cuda_stream,
-                    n_rows * topk if capturing else -1,
-                )
+                if not capturing and n_rows > 4096:
+                    status = 0
+                    for s in range(0, n_rows, 4096):
+                        e = min(s + 4096, n_rows)
+                        c_ql_cpu = ql_cpu[s : e + 1] - ql_cpu[s]
+                        c_kvl_cpu = kvl_cpu[s : e + 1] - kvl_cpu[s]
+                        status = op(
+                            q_all[s:e],
+                            kv_rows,
+                            idx[s:e],
+                            out[s:e],
+                            max_logits[s:e],
+                            lse[s:e],
+                            layer.scaling,
+                            c_ql_cpu,
+                            c_ql_cpu.to(q_all.device),
+                            c_kvl_cpu,
+                            c_kvl_cpu.to(q_all.device),
+                            False,
+                            topk,
+                            side.cuda_stream,
+                            -1,
+                        )
+                        if int(status) != 0:
+                            break
+                else:
+                    status = op(
+                        q_all,
+                        kv_rows,
+                        idx,
+                        out,
+                        max_logits,
+                        lse,
+                        layer.scaling,
+                        ql_cpu,
+                        ql_xpu,
+                        kvl_cpu,
+                        kvl_xpu,
+                        False,
+                        topk,
+                        side.cuda_stream,
+                        n_rows * topk if capturing else -1,
+                    )
             else:
                 status = op(
                     q=q_all,
@@ -1106,7 +1138,13 @@ class KunlunDSAAttnBackend(DeepseekSparseAttnBackend):
             # both). The native op reads the packed row and its embedded
             # scales, so it saves the dense copy below and is what emits the
             # three `fa_xpu3` mixed-cache kernels the operator-set gate wants.
-            native = self._native_mixed_attn(q_all, page_table_1, layer, metadata)
+            native = self._native_mixed_attn(
+                q_all,
+                page_table_1,
+                layer,
+                metadata,
+                attn_output=getattr(forward_batch, "_attn_output", None),
+            )
             if native is not None:
                 return native
             kv = self.token_to_kv_pool.dequant_mixed_kv_table(

@@ -768,8 +768,7 @@ class DeepEPMoE(FusedMoE):
                 hidden_size,
                 ffn_hidden_size,
                 recv_x_int8.device,
-                is_bfp16=self.w13_weight.dtype == torch.bfloat16
-                or self.moe_castte_mode,
+                is_bfp16=self.w13_weight.dtype == torch.bfloat16,
             )
 
         if get_bool_env_var("XSGL_NATIVE_DEEPEP_NORMAL"):

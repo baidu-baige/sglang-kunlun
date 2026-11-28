@@ -126,8 +126,12 @@ def handle_a2a_moe_deepep_normal_kunlun(original, server_args, *args, **kwargs):
     "sglang.srt.arg_groups.overrides._dsa_kv_cache_dtype_default",
     type=HookType.AROUND,
 )
+@plugin_hook(
+    "sglang.srt.arg_groups.model_hook._dsa_kv_cache_dtype_default",
+    type=HookType.AROUND,
+)
 def tolerate_kunlun_int8_kv_cache(original, view, *args, **kwargs):
-    """Let Kunlun int8/fp16 KV cache through the DSA dtype gate."""
+    """Allow Kunlun int8/fp16 KV cache through the DSA dtype gate."""
     if getattr(view, "kv_cache_dtype", None) in ("int8", "fp16"):
         return {}
     return original(view, *args, **kwargs)
@@ -137,34 +141,17 @@ def tolerate_kunlun_int8_kv_cache(original, view, *args, **kwargs):
     "sglang.srt.arg_groups.overrides._tp_lm_head_all_to_all_default",
     type=HookType.AROUND,
 )
+@plugin_hook(
+    "sglang.srt.arg_groups.parallel_hook._tp_lm_head_all_to_all_default",
+    type=HookType.AROUND,
+)
 def decline_tp_lm_head_all_to_all_kunlun(original, view, *args, **kwargs):
-    """Keep the decode LM head on the communication-free DP path.
-
-    0.5.23 added `_tp_lm_head_all_to_all_default` (`overrides.py:1400-1418`),
-    which *infers* `enable_tp_lm_head_all_to_all` rather than defaulting it off:
-    it turns on for exactly this topology -- `disaggregation_mode == "decode"`,
-    `attn_dp_size > 1`, `tp_size == attn_dp_size`, `attn_cp_size == 1`, no
-    `enable_dp_lm_head`. Nobody passes the flag; upstream derives it. The
-    capture path then demands a PyNCCL communicator
-    (`RuntimeError: --enable-tp-lm-head-all-to-all requires an available
-    PyNCCL communicator for CUDA graph capture.`), and this platform has none:
-    the Kunlun `init_model_parallel_group` REPLACE hardcodes `use_pynccl=False`
-    because the pynccl collectives are not available here
-    (`hooks/distributed/parallel_state.py:93` and its comment block).
-
-    So the feature is structurally impossible on Kunlun, and declining it
-    restores the 0.5.8 production behaviour -- a vocab-parallel LM head sharded
-    over the full TP group with no all-to-all. An explicit CLI value still
-    wins: upstream returns `{}` early when the user set it, and this hook only
-    overrides the *inferred* value.
-    """
+    """Decline inferred tp_lm_head_all_to_all when PyNCCL is unavailable on Kunlun."""
     result = original(view, *args, **kwargs)
     if result.get("enable_tp_lm_head_all_to_all"):
         logger.info(
-            "Kunlun: declining the inferred --enable-tp-lm-head-all-to-all; "
-            "this platform runs without a PyNCCL communicator, so the capture "
-            "path cannot use it. The LM head stays vocab-parallel over the TP "
-            "group, as the 0.5.8 production configuration runs it."
+            "Kunlun: declining inferred --enable-tp-lm-head-all-to-all "
+            "(no PyNCCL communicator); keeping vocab-parallel LM head."
         )
         return {"enable_tp_lm_head_all_to_all": False}
     return result

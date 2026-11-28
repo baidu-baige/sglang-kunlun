@@ -640,9 +640,19 @@ def _kunlun_pre_shim() -> None:
     # （实测 D 节点在 tokenizer/HTTP 进程里 `ModuleNotFoundError: No module
     #  named 'deep_gemm'`，整个服务起不来）。这里补一刀兜底。
     try:
+        _shim_blake3_if_missing()
+    except Exception:
+        pass
+
+    try:
+        _shim_triton_jit_compat()
+    except Exception:
+        pass
+
+    try:
         _stub_deep_gemm_if_missing()
     except Exception:
-        logger.warning("Kunlun: deep_gemm 兜底 stub 安装失败", exc_info=True)
+        logger.warning("Kunlun: failed to install deep_gemm fallback stub", exc_info=True)
 
     try:
         _patch_torch_cuda_symm_mem_apis()
@@ -772,7 +782,72 @@ def _stub_deep_gemm_if_missing() -> None:
     if importlib.util.find_spec("deep_gemm") is not None:
         return
     logger.debug(
-        "Kunlun: deep_gemm 未安装；安装空 stub 以通过上游 "
-        "`if is_cuda(): import deep_gemm` 这类裸 import。"
+        "Kunlun: deep_gemm not installed; installing empty stub for bare upstream imports."
     )
     _install_import_stub(("deep_gemm",))
+
+
+def _shim_blake3_if_missing() -> None:
+    """Install a 256-bit hashlib.blake2b fallback when blake3 wheel is absent."""
+    import hashlib
+    import importlib.machinery
+    import importlib.util
+    import sys
+    import types
+
+    if "blake3" in sys.modules or importlib.util.find_spec("blake3") is not None:
+        return
+
+    class _Blake3Fallback:
+        def __init__(self, data: bytes = b"") -> None:
+            self._h = hashlib.blake2b(digest_size=32)
+            if data:
+                self._h.update(data)
+
+        def update(self, data: bytes):
+            self._h.update(data)
+            return self
+
+        def digest(self) -> bytes:
+            return self._h.digest()
+
+        def hexdigest(self) -> str:
+            return self._h.hexdigest()
+
+        def copy(self) -> "_Blake3Fallback":
+            clone = _Blake3Fallback()
+            clone._h = self._h.copy()
+            return clone
+
+    mod = types.ModuleType("blake3")
+    mod.__spec__ = importlib.machinery.ModuleSpec("blake3", None)
+    mod.blake3 = _Blake3Fallback  # type: ignore[attr-defined]
+    mod._kunlun_fallback = True  # type: ignore[attr-defined]
+    sys.modules["blake3"] = mod
+    logger.debug("Kunlun: blake3 wheel not installed; using 256-bit blake2b fallback.")
+
+
+def _shim_triton_jit_compat() -> None:
+    """Drop Triton 3.2+ decorator kwargs when running on Triton < 3.2."""
+    import inspect
+
+    import triton
+
+    orig_jit = getattr(triton, "jit", None)
+    if orig_jit is None or getattr(orig_jit, "_kunlun_compat", False):
+        return
+    try:
+        params = inspect.signature(orig_jit).parameters
+    except (TypeError, ValueError):
+        return
+    if "do_not_specialize_on_alignment" in params:
+        return
+
+    def _jit_compat(fn=None, **kwargs):
+        kwargs.pop("do_not_specialize_on_alignment", None)
+        if fn is not None:
+            return orig_jit(fn, **kwargs)
+        return orig_jit(**kwargs)
+
+    _jit_compat._kunlun_compat = True  # type: ignore[attr-defined]
+    triton.jit = _jit_compat
