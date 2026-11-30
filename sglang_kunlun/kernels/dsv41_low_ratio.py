@@ -1342,10 +1342,17 @@ def fused_store_cache_kunlun(
 # a plain bf16/fp16 half cache, not the FlashMLA packed layout. The hook maps
 # the cache dtype to the op's PLAIN layout (3) in that case, so the fused kernel
 # writes exactly what `fused_store_latent_cache` would.
+#
+# `--kv-cache-dtype int8` uses the Kunlun 604 B/token mixed cache
+# (`dsv4_mixed_kv`), which upstream labels `v4`. That marker is wrong for this
+# pool (584 B/token) and the kernels would silently write 20 B off per token.
+# xspeedgate >= 1.7.0+21d7e64 adds layout 4 (MIXED_INT8) for exactly this pool,
+# so detect it from the cache itself instead of trusting the marker.
 # ---------------------------------------------------------------------------
 
 _LAYOUT_INT = {"v4": 0, "v41": 1, "v41_fp4": 2}
 _LAYOUT_PLAIN = 3
+_LAYOUT_MIXED_INT8 = 4
 
 logger = logging.getLogger(__name__)
 _LOGGED_FUSED_PATHS: set = set()
@@ -1359,21 +1366,34 @@ def _log_fused_once(key, msg, *args) -> None:
     logger.warning(msg, *args)
 
 
-def _low_ratio_layout_int(layout, cache: torch.Tensor) -> int:
+def _low_ratio_layout_int(layout, cache: torch.Tensor, page_size: int) -> int:
     """Upstream KVLayout enum/str -> the xspeedgate op's int layout.
 
     A bf16/fp16 cache is the Kunlun half cache, which is `PLAIN` regardless of
     the marker upstream attached (that marker prices the N-card packing).
+    An int8/uint8 cache is the 604 B/token MIXED_INT8 pool; upstream still
+    reports `v4` for it, so the dtype/width check -- not the marker -- decides.
     """
     if cache.dtype in (torch.bfloat16, torch.float16):
         return _LAYOUT_PLAIN
+    if cache.dtype in (torch.int8, torch.uint8):
+        expected = int(page_size) * dsv4_mixed_kv.STRIDE
+        if int(cache.shape[1]) != expected:
+            raise RuntimeError(
+                "fused low-ratio compress: int8 cache row width "
+                f"{int(cache.shape[1])} != page_size*{dsv4_mixed_kv.STRIDE} "
+                f"= {expected}; refusing MIXED_INT8 to avoid the silent "
+                "per-token misalignment seen without layout 4"
+            )
+        return _LAYOUT_MIXED_INT8
     name = str(getattr(layout, "value", layout)).lower()
     try:
         return _LAYOUT_INT[name]
     except KeyError as exc:
         raise NotImplementedError(
             f"fused low-ratio compress: KV layout {name!r} has no Kunlun "
-            "implementation (only V4/V41/V41_FP4 packed and PLAIN half cache)"
+            "implementation (only V4/V41/V41_FP4 packed, PLAIN half cache "
+            "and MIXED_INT8 int8 cache)"
         ) from exc
 
 
@@ -1432,17 +1452,7 @@ def c1_decode_norm_rope_store_kunlun(
 ) -> torch.Tensor:
     """RMSNorm + tail RoPE + fake-quant + cache store, one XSpeedGate launch."""
     op = _xsg_low_ratio_op("c1_decode_norm_rope_store")
-    layout_int = _low_ratio_layout_int(layout, k_cache)
-    if ("c1", layout_int) not in _LOGGED_FUSED_PATHS:
-        _log_fused_once(
-            ("c1", layout_int),
-            "FUSED LOWRATIO c1: kv_input=%s/%s k_cache=%s/%s page_size=%s "
-            "layout=%s(upstream=%s) out_loc=%s/%s",
-            tuple(kv_input.shape), kv_input.dtype,
-            tuple(k_cache.shape), k_cache.dtype, page_size,
-            layout_int, getattr(layout, "value", layout),
-            tuple(out_loc.shape), out_loc.dtype,
-        )
+    layout_int = _low_ratio_layout_int(layout, k_cache, page_size)
     note_op_path("c1_decode_norm_rope_store", "xspeedgate")
     # fp16 deployment: the ratio-1 `wkv` projection comes back fp16. The op now
     # takes bf16/fp16 directly and widens to fp32 internally, so keep the native
@@ -1489,7 +1499,7 @@ def c2_decode_norm_rope_store_kunlun(
     consecutive drafts and each pairs with the previous row.
     """
     op = _xsg_low_ratio_op("c2_decode_norm_rope_store")
-    layout_int = _low_ratio_layout_int(layout, k_cache)
+    layout_int = _low_ratio_layout_int(layout, k_cache, page_size)
     n_rows = int(kv_input.shape[0])
     if draft_len > 1 and n_rows % draft_len != 0:
         logger.warning(
@@ -1500,20 +1510,6 @@ def c2_decode_norm_rope_store_kunlun(
         logger.warning(
             "FUSED LOWRATIO c2: ring_size %d <= draft_len %d (op requires >)",
             ring_size, draft_len,
-        )
-    if ("c2", layout_int, int(draft_len)) not in _LOGGED_FUSED_PATHS:
-        _log_fused_once(
-            ("c2", layout_int, int(draft_len)),
-            "FUSED LOWRATIO c2: kv_input=%s/%s kv_state=%s/%s k_cache=%s/%s "
-            "page_size=%s ring_size=%s draft_len=%s layout=%s(upstream=%s) "
-            "req=%s/%s raw_out_loc=%s/%s",
-            tuple(kv_input.shape), kv_input.dtype,
-            tuple(kv_state.shape), kv_state.dtype,
-            tuple(k_cache.shape), k_cache.dtype,
-            page_size, ring_size, draft_len,
-            layout_int, getattr(layout, "value", layout),
-            tuple(req.shape), req.dtype,
-            tuple(raw_out_loc.shape), raw_out_loc.dtype,
         )
     note_op_path("c2_decode_norm_rope_store", "xspeedgate")
     return op(
