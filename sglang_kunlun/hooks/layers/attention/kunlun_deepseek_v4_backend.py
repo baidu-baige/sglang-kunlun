@@ -3745,7 +3745,11 @@ class KunlunDeepseekV4AttnBackend(DeepseekV4AttnBackend):
                 return hybrid_result[0].squeeze(1).to(original_dtype)
 
         if is_mixed_int8_cache:
-            q_3d = torch.nan_to_num(q_3d).to(dsv4_mixed_kv.ROPE_DTYPE)
+            # q 实测无 NaN/Inf，清洗要全量读写一遍 q，默认跳过；KEEP=1 可回退
+            if os.environ.get("DSV4_KUNLUN_Q_NAN_KEEP", "0") == "1":
+                q_3d = torch.nan_to_num(q_3d).to(dsv4_mixed_kv.ROPE_DTYPE)
+            else:
+                q_3d = q_3d.to(dsv4_mixed_kv.ROPE_DTYPE)
         elif q_3d.dtype != win_cache.dtype:
             q_3d = q_3d.to(win_cache.dtype)
         q_lod_cpu, q_lod, kv_lens_cpu, kv_lens = self._make_lod(
