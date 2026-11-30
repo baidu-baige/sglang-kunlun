@@ -416,6 +416,14 @@ class KunlunDSAIndexerMetadata(DSAIndexerMetadata):
     ordering inherited from upstream.
     """
 
+    topk_window: int = 0
+
+    def topk_lengths(self, lengths: torch.Tensor) -> torch.Tensor:
+        """Return the eligible prefix lengths after excluding the sliding window."""
+        if self.topk_window:
+            return (lengths - self.topk_window).clamp_min(0)
+        return lengths
+
     def get_seqlens_expanded_cpu(self) -> torch.Tensor:
         """Host mirror of ``dsa_seqlens_expanded``."""
         return self.attn_metadata.dsa_seqlens_expanded_cpu
@@ -473,6 +481,7 @@ class KunlunDSAIndexerMetadata(DSAIndexerMetadata):
             seq_lens_topk = ke_offset
         else:
             seq_lens_topk = self.get_seqlens_expanded()
+        seq_lens_topk = self.topk_lengths(seq_lens_topk)
 
         if batch_idx_list is not None:
             page_table_size_1 = self.attn_metadata.page_table_1[batch_idx_list]
@@ -775,176 +784,10 @@ class KunlunDSAAttnBackend(DeepseekSparseAttnBackend):
     # forward
     # ------------------------------------------------------------------ #
 
-    def _native_mixed_attn(
-        self,
-        q_all: torch.Tensor,
-        page_table_1: torch.Tensor,
-        layer: RadixAttention,
-        metadata: KunlunDSAMetadata,
-        attn_output: Optional[torch.Tensor] = None,
-    ) -> Optional[torch.Tensor]:
-        """Sparse MLA attention read straight off the packed INT8 rows."""
-        kind, op = _resolve_mixed_attn_impl()
-        if op is None:
-            _log_mixed_attn_fallback(
-                "neither xspeedgate_ops::sparse_mixed_attn_int8 nor "
-                "kunlun_ops.dsa_prefill_with_mixed_cache is available"
-            )
-            return None
-
-        ql_cpu = metadata.dsa_cu_seqlens_q_cpu
-        ql_xpu = metadata.dsa_cu_seqlens_q
-        kvl_cpu = metadata.dsa_cu_seqlens_k_cpu
-        kvl_xpu = metadata.dsa_cu_seqlens_k
-        if any(t is None for t in (ql_cpu, ql_xpu, kvl_cpu, kvl_xpu)):
-            _log_mixed_attn_fallback("the DSA lods are absent from the metadata")
-            return None
-
-        kv_rows = self.token_to_kv_pool.mixed_int8_kv_rows(layer.layer_id)
-        q_all = q_all.contiguous()
-        n_rows = q_all.shape[0]
-        n_lod = int(kvl_cpu.numel()) - 1
-        if n_lod > n_rows:
-            # Cuda-graph buckets size these buffers for the batch they were
-            # captured at; a lod with more segments than there are q rows would
-            # make the kernel read q past its end. Slicing from 0 keeps
-            # `data_ptr`, so a recorded launch still reads the same storage on
-            # replay.
-            ql_cpu, ql_xpu = ql_cpu[: n_rows + 1], ql_xpu[: n_rows + 1]
-            kvl_cpu, kvl_xpu = kvl_cpu[: n_rows + 1], kvl_xpu[: n_rows + 1]
-            n_lod = n_rows
-        elif n_lod < n_rows:
-            # TP + partial-DP padding adds q rows the metadata never saw.
-            pad_q = torch.arange(n_lod + 1, n_rows + 1, dtype=torch.int32)
-            ql_cpu = torch.cat([ql_cpu, pad_q])
-            ql_xpu = torch.cat([ql_xpu, pad_q.to(ql_xpu.device)])
-            pad_kv = kvl_cpu[-1:].expand(n_rows - n_lod)
-            kvl_cpu = torch.cat([kvl_cpu, pad_kv])
-            kvl_xpu = torch.cat([kvl_xpu, pad_kv.to(kvl_xpu.device)])
-            n_lod = n_rows
-
-        idx = page_table_1
-        if idx.dtype != torch.int32:
-            idx = idx.to(torch.int32)
-        # Clamp indices into [0, n_kv_rows - 1] in one kernel; -1 maps to zeroed slot 0.
-        n_kv_rows = kv_rows.shape[0]
-        idx = idx.clamp(0, n_kv_rows - 1).contiguous()
-        topk = idx.shape[-1]
-
-        out_shape = (n_rows, q_all.shape[1], layer.v_head_dim)
-        if (
-            attn_output is not None
-            and attn_output.dtype == q_all.dtype
-            and attn_output.is_contiguous()
-            and attn_output.numel() == n_rows * q_all.shape[1] * layer.v_head_dim
-        ):
-            out = attn_output.view(out_shape)
-        else:
-            out = torch.empty(out_shape, dtype=q_all.dtype, device=q_all.device)
-        # Both outputs are required by the op even though only `out` is used
-        # here; 0.5.8 read `lse` only for its DCP merge.
-        max_logits = torch.empty(
-            (n_rows, q_all.shape[1]), dtype=torch.float32, device=q_all.device
-        )
-        lse = torch.empty_like(max_logits)
-
-        side = _mixed_attn_side_stream(q_all.device)
-        capturing = torch.cuda.is_current_stream_capturing()
-        try:
-            if kind == "xspeed":
-                # `max_seq_kv_bound` is a by-value scalar baked into a recorded
-                # launch, so a capture must not let the C++ side derive it from
-                # the (short) warmup lod -- pass the per-bucket upper bound
-                # `n_rows * topk`; eager passes -1 and lets the op compute the
-                # exact last-first value.
-                # `is_causal=False` in both arms, decode and prefill alike:
-                # each q row carries its own already causal-filtered top-k
-                # list, so there is no triangle left to mask.
-                if not capturing and n_rows > 4096:
-                    status = 0
-                    for s in range(0, n_rows, 4096):
-                        e = min(s + 4096, n_rows)
-                        c_ql_cpu = ql_cpu[s : e + 1] - ql_cpu[s]
-                        c_kvl_cpu = kvl_cpu[s : e + 1] - kvl_cpu[s]
-                        status = op(
-                            q_all[s:e],
-                            kv_rows,
-                            idx[s:e],
-                            out[s:e],
-                            max_logits[s:e],
-                            lse[s:e],
-                            layer.scaling,
-                            c_ql_cpu,
-                            c_ql_cpu.to(q_all.device),
-                            c_kvl_cpu,
-                            c_kvl_cpu.to(q_all.device),
-                            False,
-                            topk,
-                            side.cuda_stream,
-                            -1,
-                        )
-                        if int(status) != 0:
-                            break
-                else:
-                    status = op(
-                        q_all,
-                        kv_rows,
-                        idx,
-                        out,
-                        max_logits,
-                        lse,
-                        layer.scaling,
-                        ql_cpu,
-                        ql_xpu,
-                        kvl_cpu,
-                        kvl_xpu,
-                        False,
-                        topk,
-                        side.cuda_stream,
-                        n_rows * topk if capturing else -1,
-                    )
-            else:
-                status = op(
-                    q=q_all,
-                    kv_cache=kv_rows,
-                    indices=idx,
-                    o=out,
-                    max_logits=max_logits,
-                    lse=lse,
-                    qlod_cpu=ql_cpu,
-                    qlod_xpu=ql_xpu,
-                    kvlod_cpu=(
-                        _mixed_attn_bound_kvlod(n_rows, topk)
-                        if capturing
-                        else kvl_cpu
-                    ),
-                    kvlod_xpu=kvl_xpu,
-                    sm_scale=layer.scaling,
-                    is_causal=False,
-                    topk=topk,
-                    side_stream=side.cuda_stream,
-                    use_xfa_boost=False,
-                )
-            if not capturing:
-                # The op farms sub-work out to `side_stream`, so this stream has
-                # to join it before anyone reads `out`. Illegal during capture,
-                # where the graph records the dependency itself.
-                torch.cuda.current_stream(q_all.device).wait_stream(side)
-        except Exception as exc:  # noqa: BLE001 - degrade, do not kill the server
-            _log_mixed_attn_fallback(f"the {kind} op raised: {exc}")
-            return None
-        if int(status) != 0:
-            _log_mixed_attn_fallback(
-                f"the {kind} op returned {int(status)} (1=INVALID_PARAM "
-                f"2=RUNTIME_ERROR 3=NO_ENOUGH_WORKSPACE 4=NOT_IMPLEMENT); "
-                f"capturing={capturing} rows={n_rows} lod={n_lod} topk={topk} "
-                f"q={tuple(q_all.shape)}/{q_all.dtype} "
-                f"kv={tuple(kv_rows.shape)}/{kv_rows.dtype} "
-                f"idx={tuple(idx.shape)}"
-            )
-            return None
-        return out
-
+    def _forward_windowed_sparse_mla(
+        self, q, kv_cache, slots, layer, forward_batch, attn_sink
+    ):
+        return None
 
     def forward_extend(
         self,
@@ -1062,6 +905,12 @@ class KunlunDSAAttnBackend(DeepseekSparseAttnBackend):
                 )
 
         q_all = torch.cat([q_nope, q_rope], dim=-1)
+
+        windowed_out = self._forward_windowed_sparse_mla(
+            q_all, kv_cache, page_table_1, layer, forward_batch, attn_sink
+        )
+        if windowed_out is not None:
+            return windowed_out
 
         # sparse_prefill_fwd_opt takes explicit q/kv lods and needs preallocated
         # output buffers.
@@ -1226,6 +1075,12 @@ class KunlunDSAAttnBackend(DeepseekSparseAttnBackend):
             )
 
         q_all = torch.cat([q_nope, q_rope], dim=-1)
+
+        windowed_out = self._forward_windowed_sparse_mla(
+            q_all, kv_cache, page_table_1, layer, forward_batch, attn_sink
+        )
+        if windowed_out is not None:
+            return windowed_out.unsqueeze(1)
 
         # fwd_kvcache_mla wants a [tokens, 1, heads, head_dim] q and preallocated
         # output buffers.

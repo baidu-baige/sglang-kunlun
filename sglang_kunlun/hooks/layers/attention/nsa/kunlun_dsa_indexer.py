@@ -899,8 +899,11 @@ def _get_topk_paged(
                 f"provenance={getattr(forward_batch, '_kunlun_draft_meta_provenance', None)})"
             )
 
-    topk_result = _paged_topk_transform(
-        logits, indexer.index_topk, metadata, page_table_index
+    topk_result = metadata.topk_transform(
+        logits,
+        indexer.index_topk,
+        ke_offset=seqlens_32 if metadata.topk_window else None,
+        batch_idx_list=page_table_index,
     )
     # Restore possible padding exist in the hidden states.
     if q_offset < q_rows:
@@ -1007,7 +1010,8 @@ def _get_topk_ragged(
     if q_fp8.dtype is torch.int8:
         k_scale /= 127
     ks, ke = metadata.get_indexer_kvcache_range()
-    seq_lens_expanded = metadata.get_seqlens_expanded()
+    causal_lengths = metadata.get_seqlens_expanded()
+    seq_lens_expanded = metadata.topk_lengths(causal_lengths)
     token_to_batch_idx = metadata.get_token_to_batch_idx()
     q_offset = ks.shape[0]
     k_offset = k_fp8.shape[0]
@@ -1072,10 +1076,10 @@ def _get_topk_ragged(
         )
 
         # Mask logits outside causal range [0, ke_local) per token.
-        # In max_k layout each batch's K starts from column 0, so
-        # ks_local = 0 for all tokens and ke_local = seq_lens_expanded.
+        # The mask kernel requires a nonempty causal interval. Only top-k
+        # selection uses the shortened prefix, which can have length zero.
         ks_local = torch.zeros(q_offset, dtype=ks.dtype, device=ks.device)
-        ke_local = seq_lens_expanded.to(dtype=ks.dtype)
+        ke_local = causal_lengths.to(dtype=ks.dtype)
         torch.ops.xspeedgate_ops.mask_for_I8_mqa_logits(
             seq_len_kv=max_k,
             cu_seqlen_ks=ks_local.contiguous(),
@@ -1088,6 +1092,8 @@ def _get_topk_ragged(
         page_table_1 = metadata.get_page_table_1()
         cu_seqlens_q_topk = metadata.attn_metadata.cu_seqlens_q
         dst_page_table = logits.new_empty((logits.size(0), indexer.index_topk), dtype=torch.int32)
+        if metadata.topk_window:
+            dst_page_table.fill_(-1)
         torch.ops.xspeedgate_ops.topk_transform(
             score=logits.contiguous(),
             lengths=seq_lens_expanded.contiguous(),
@@ -1166,7 +1172,7 @@ def _get_topk_ragged(
         # is [0, seq_lens_expanded) for every row.
         lengths_chunk = seq_lens_expanded[start:end]
         ks_local = torch.zeros(end - start, dtype=ks.dtype, device=ks.device)
-        ke_local = lengths_chunk.to(dtype=ks.dtype)
+        ke_local = causal_lengths[start:end].to(dtype=ks.dtype)
         torch.ops.xspeedgate_ops.mask_for_I8_mqa_logits(
             seq_len_kv=chunk_max_k,
             cu_seqlen_ks=ks_local.contiguous(),
@@ -1177,6 +1183,8 @@ def _get_topk_ragged(
         dst_page_table = logits_chunk.new_empty(
             (logits_chunk.size(0), indexer.index_topk), dtype=torch.int32
         )
+        if metadata.topk_window:
+            dst_page_table.fill_(-1)
         torch.ops.xspeedgate_ops.topk_transform(
             score=logits_chunk.contiguous(),
             lengths=lengths_chunk.contiguous(),
@@ -1675,7 +1683,7 @@ def _forward_cuda_k_only(
     # the topk kernel on dummy logits: on 0.5.14 the Kunlun topk_transform
     # requires the score width to fit inside the page-1 table, which
     # `[tokens, index_topk]` dummy logits violate for short sequences.
-    seq_lens_expanded = metadata.get_seqlens_expanded()
+    seq_lens_expanded = metadata.topk_lengths(metadata.get_seqlens_expanded())
     page_table_1 = metadata.get_page_table_1()
     token_to_batch_idx = metadata.get_token_to_batch_idx()
     topk = indexer.index_topk

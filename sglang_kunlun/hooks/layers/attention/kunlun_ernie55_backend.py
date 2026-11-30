@@ -20,7 +20,11 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.deepseek_v4_backend import DEFAULT_INDEX_TOPK
+from sglang.srt.layers.attention.dsa.dsa_backend_mtp_precompute import (
+    compute_cu_seqlens,
+)
 from sglang.srt.mem_cache.ernie55_memory_pool import DSA_PAGE_SIZE
 from sglang.srt.model_executor.forward_context import (
     forward_context,
@@ -32,7 +36,8 @@ from .kunlun_deepseek_v4_backend import (
     KunlunDeepseekV4MultiStepBackend,
     KunlunDSV4AttnMetadata,
 )
-from .kunlun_nsa_backend import KunlunDSAAttnBackend
+from .kunlun_nsa_backend import KunlunDSAAttnBackend, _capturing, _cp_rowwise_split
+from .nsa.kunlun_dsa_indexer import _align_rows_to_q, _live_row_index
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -65,18 +70,247 @@ class KunlunErnie55AttnMetadata(KunlunDSV4AttnMetadata):
 
 
 class KunlunErnie55MlaAttnBackend(KunlunDSAAttnBackend):
-    """DSA sub-backend for ERNIE 5.5's MLA layers, on the Kunlun sparse kernels.
-
-    KUNLUN_TODO(ERNIE55): phase-1 runs plain DSA top-k over the full context.
-    Base's sliding-window top-k (``top-k(prefix) + last window``) needs a Kunlun
-    equivalent of FlashMLA's ``append_window_to_topk``; it only matters for
-    sequences longer than ``index_topk`` (shorter ones select every token, so
-    the result is already exact).
-    """
+    """DSA sub-backend for ERNIE 5.5's MLA layers on Kunlun sparse kernels."""
 
     def __init__(self, model_runner: "ModelRunner", *, window: int, **kwargs):
-        self.window = window  # reserved for the future windowed top-k
+        import kunlun_ops
+
+        self.window = window
         super().__init__(model_runner, **kwargs)
+        if (
+            not envs.SGLANG_DSA_FUSE_TOPK.get()
+            or self.dsa_shards_index_k
+            or self.dsa_kv_cache_store_fp8
+        ):
+            raise RuntimeError(
+                "Windowed sparse MLA requires fused paged top-k and a half KV pool"
+            )
+        self._native_packed_mla = kunlun_ops.sparse_prefill_fwd_opt
+        self._native_packed_decode = kunlun_ops.fwd_kvcache_mla
+        self._cp_prefill_kv_lod = None
+        self._reported_sparse_modes = set()
+
+    def init_forward_metadata(self, forward_batch: "ForwardBatch"):
+        """Prepare the per-row KV LoD for compact interleaved prefill."""
+        super().init_forward_metadata(forward_batch)
+        self._cp_prefill_kv_lod = None
+        if (
+            forward_batch.forward_mode.name == "EXTEND"
+            and forward_batch.attn_cp_metadata is not None
+            and _cp_rowwise_split(forward_batch)
+        ):
+            metadata = self.forward_metadata
+            lengths_cpu = metadata.dsa_seqlens_expanded_cpu.clamp_max(
+                self.dsa_index_topk + self.window
+            )
+            kv_lod_cpu = compute_cu_seqlens(lengths_cpu)
+            kv_lod = kv_lod_cpu.to(metadata.dsa_seqlens_expanded.device, non_blocking=True)
+            self._cp_prefill_kv_lod = (kv_lod_cpu, kv_lod)
+
+    def get_indexer_metadata(self, layer_id, forward_batch):
+        """Return DSA indexer metadata with the ERNIE sliding window reserved."""
+        metadata = super().get_indexer_metadata(layer_id, forward_batch)
+        return dataclasses.replace(metadata, topk_window=self.window)
+
+    def _use_packed_prefill(self, q, slots, forward_batch):
+        metadata = self.forward_metadata
+        # Eager paged top-k writes a complete selected prefix for live rows.
+        # Exclude DP padding and require full causal lengths for those rows.
+        return (
+            forward_batch.forward_mode.name == "EXTEND"
+            and not _capturing()
+            and q.shape[0] == slots.shape[0] == metadata.dsa_seqlens_expanded.numel()
+            and q.shape[0] == int(metadata.cu_seqlens_q_cpu[-1])
+            and metadata.max_seq_len_k <= metadata.page_table_1.shape[1]
+        )
+
+    def _use_packed_generation(self, q, slots, forward_batch):
+        mode = forward_batch.forward_mode
+        if (
+            not (mode.is_decode() or mode.is_target_verify())
+            or forward_batch.attn_cp_metadata is not None
+        ):
+            return False
+        metadata = self.forward_metadata
+        requests = forward_batch.req_pool_indices.numel()
+        if requests == 0:
+            return False
+        q_lod = metadata.cu_seqlens_q_cpu if mode.is_decode() else metadata.cum_q_lod_cpu
+        # In the fixed-width graph, metadata and query storage include the
+        # whole bucket. Slot 0 belongs to the scheduler's padded requests.
+        width = 1 if mode.is_decode() else self.speculative_num_draft_tokens
+        return (
+            q.shape[0] == slots.shape[0] == requests * width
+            and q.shape[0] == sum(metadata.dsa_extend_seq_lens_list)
+            and q.shape[0] == int(q_lod[-1])
+            and metadata.page_table_1.shape[1] > 0
+        )
+
+    def _append_window(self, slots, forward_batch, *, compact=False):
+        metadata = self.forward_metadata
+        table = metadata.page_table_1
+        mode = forward_batch.forward_mode
+        if mode.is_decode_or_idle() or mode.is_target_verify() or mode.is_draft_extend_v2():
+            extend_lens = metadata.dsa_extend_seq_lens_list
+            live_rows = sum(extend_lens)
+            if live_rows == 0:
+                return torch.nn.functional.pad(slots, (0, self.window), value=-1)
+            lengths = (
+                metadata.cache_seqlens_int32 if mode.is_decode_or_idle()
+                else metadata.dsa_seqlens_expanded
+            )
+            lengths = _align_rows_to_q(lengths, extend_lens, live_rows)
+            if table.shape[0] == live_rows:
+                rows = torch.arange(live_rows, device=slots.device)
+            else:
+                rows = _live_row_index(extend_lens, table.shape[0], slots.device)
+                if rows is None or rows.numel() != live_rows:
+                    raise RuntimeError("Windowed sparse MLA cannot align the paged query rows")
+        else:
+            lengths = metadata.dsa_seqlens_expanded
+            rows = metadata.token_to_batch_idx
+            if rows is None:
+                row_ids = torch.arange(lengths.numel(), device=slots.device)
+                rows = torch.searchsorted(metadata.cu_seqlens_q[1:], row_ids, right=True)
+
+        live_rows = lengths.numel()
+        if live_rows == 0 or table.shape[1] == 0:
+            return torch.nn.functional.pad(slots, (0, self.window), value=-1)
+        if live_rows > slots.shape[0]:
+            raise RuntimeError("Windowed sparse MLA has more metadata rows than queries")
+        positions = (lengths.to(torch.int64) - self.window).clamp_min(0)[:, None]
+        positions = positions + torch.arange(self.window, device=slots.device)
+        inside = (positions < lengths[:, None]) & (positions < table.shape[1])
+        window_slots = table[rows.long()[:, None], positions.clamp_max(table.shape[1] - 1)]
+        window_slots = window_slots.to(torch.int32).masked_fill_(~inside, -1)
+        window_slots = torch.nn.functional.pad(
+            window_slots, (0, 0, 0, slots.shape[0] - live_rows), value=-1
+        )
+        if compact:
+            prefix_len = (lengths - self.window).clamp(0, slots.shape[-1])
+            columns = prefix_len.to(torch.int64)[:, None] + torch.arange(
+                self.window, device=slots.device
+            )
+            # Leave the unused tail invalid. The causal kernel only loads the
+            # leading min(visible length, topk + window) entries.
+            indices = torch.nn.functional.pad(slots, (0, self.window), value=-1)
+            return indices.scatter_(1, columns, window_slots)
+        return torch.cat((slots.to(torch.int32), window_slots), dim=-1)
+
+    def _forward_windowed_sparse_mla(
+        self, q, kv_cache, slots, layer, forward_batch, attn_sink
+    ):
+        output_rows = q.shape[0]
+        forward_mode = forward_batch.forward_mode
+        if output_rows == 0:
+            return q.new_empty((*q.shape[:2], layer.v_head_dim))
+        if forward_mode.name == "IDLE":
+            return q.new_zeros((*q.shape[:2], layer.v_head_dim))
+        if slots is None:
+            raise RuntimeError(
+                f"ERNIE sparse MLA requires top-k indices for {forward_mode.name}: "
+                f"q_shape={tuple(q.shape)}"
+            )
+        cp_prefill = (
+            forward_mode.name == "EXTEND"
+            and forward_batch.attn_cp_metadata is not None
+        )
+        packed_cp = cp_prefill and _cp_rowwise_split(forward_batch) and not _capturing()
+        masked_cp = cp_prefill and not packed_cp
+        packed_generation = self._use_packed_generation(q, slots, forward_batch)
+        packed_decode = packed_generation and forward_mode.is_decode()
+        metadata = self.forward_metadata
+        if packed_cp:
+            live_rows = metadata.dsa_seqlens_expanded.numel()
+            if (
+                self._cp_prefill_kv_lod is None
+                or slots.shape != (output_rows, self.dsa_index_topk)
+                or live_rows > output_rows
+                or metadata.dsa_cu_seqlens_q_cpu.numel() <= live_rows
+                or metadata.max_seq_len_k > metadata.page_table_1.shape[1]
+            ):
+                raise RuntimeError(
+                    f"Invalid ERNIE CP prefill metadata: rows={output_rows}, "
+                    f"live_rows={live_rows}, topk_shape={tuple(slots.shape)}"
+                )
+            if live_rows == 0:
+                return q.new_zeros((*q.shape[:2], layer.v_head_dim))
+            # Interleave pads only the end of each rank-local shard.
+            q = q[:live_rows]
+            slots = slots[:live_rows]
+        elif not masked_cp and not (
+            packed_generation or self._use_packed_prefill(q, slots, forward_batch)
+        ):
+            raise RuntimeError(
+                f"Unsupported ERNIE sparse MLA layout for {forward_mode.name}: "
+                f"q_shape={tuple(q.shape)}, topk_shape={tuple(slots.shape)}, "
+                f"cp={forward_batch.attn_cp_metadata is not None}, capture={_capturing()}"
+            )
+        indices = self._append_window(slots, forward_batch, compact=not masked_cp)
+        kv = kv_cache.view(-1, kv_cache.shape[-1])
+        out = q.new_empty((*q.shape[:2], layer.v_head_dim))
+        maximum = q.new_empty(q.shape[:2], dtype=torch.float32)
+        lse = torch.empty_like(maximum)
+        if packed_decode:
+            rc = self._native_packed_decode(
+                q.unsqueeze(1), kv, indices.unsqueeze(1), metadata.cache_seqlens_int32_cpu,
+                out.unsqueeze(1), maximum.unsqueeze(1), lse.unsqueeze(1), layer.scaling,
+                metadata.max_seq_len_k, kv_lod_xpu=metadata.cache_seqlens_int32,
+            )
+            kernel = "fwd_kvcache_mla"
+        elif masked_cp:
+            import xpu_kunlun_ops
+
+            rc = xpu_kunlun_ops.flash_mla_sparse_fwd(
+                q, kv, indices, out, maximum, lse, layer.scaling, False,
+                indices.shape[-1], None, None, None, None, None, None, 0, -1, False,
+            )
+            kernel = "flash_mla_sparse_fwd"
+        else:
+            if packed_cp:
+                # One LoD segment per interleaved query, in rank-local order.
+                q_lod_cpu = metadata.dsa_cu_seqlens_q_cpu[: live_rows + 1]
+                q_lod = metadata.dsa_cu_seqlens_q[: live_rows + 1]
+                kv_lod_cpu, kv_lod = self._cp_prefill_kv_lod
+            else:
+                # VERIFY groups consecutive query positions within each request.
+                q_lod_cpu = (
+                    metadata.cum_q_lod_cpu if packed_generation else metadata.cu_seqlens_q_cpu
+                )
+                q_lod = metadata.cum_q_lod if packed_generation else metadata.cu_seqlens_q
+                kv_lod_cpu, kv_lod = metadata.cu_seqlens_k_cpu, metadata.cu_seqlens_k
+            rc = self._native_packed_mla(
+                q, kv, indices.unsqueeze(1), out, maximum, lse, layer.scaling,
+                qlod_cpu=q_lod_cpu,
+                qlod_xpu=q_lod,
+                kvlod_cpu=kv_lod_cpu,
+                kvlod_xpu=kv_lod,
+                is_causal=True,
+            )
+            kernel = "sparse_prefill_fwd_opt"
+        if isinstance(rc, int) and rc != 0:
+            raise RuntimeError(f"ERNIE sparse MLA failed with status {rc}")
+        if packed_generation:
+            requests = forward_batch.req_pool_indices
+            empty = (requests == 0).repeat_interleave(q.shape[0] // requests.numel())
+            empty = empty.view(-1, 1, 1)
+        else:
+            empty = (indices < 0).all(dim=-1).view(-1, 1, 1)
+        if attn_sink is not None:
+            log_normalizer = maximum + lse.clamp_min(1e-20).log() if packed_decode else lse
+            gate = torch.sigmoid(log_normalizer.unsqueeze(-1) - attn_sink.view(1, -1, 1))
+            out = (out.float() * gate).to(q.dtype)
+        out.masked_fill_(empty, 0)
+        mode = (forward_batch.forward_mode.name, _capturing(), kernel)
+        if mode not in self._reported_sparse_modes:
+            self._reported_sparse_modes.add(mode)
+            logger.info(
+                "ERNIE55 windowed sparse MLA succeeded mode=%s capture=%s kernel=%s width=%s dtype=%s",
+                *mode, indices.shape[-1], q.dtype,
+            )
+        if output_rows != q.shape[0]:
+            out = torch.nn.functional.pad(out, (0, 0, 0, 0, 0, output_rows - q.shape[0]))
+        return out
 
     @contextlib.contextmanager
     def read_rows(self, rows, num_rows):
