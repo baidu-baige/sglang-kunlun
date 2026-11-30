@@ -30,7 +30,80 @@ def _mega_moe_cap():
 
 # T gate. Decode is 1 (draft) or 2 (MTP target-verify); in prefill T is the
 # prompt length and the block diagonal grows as T^2, so fall back above it.
-_VHA_MAX_T = 4
+# At nh=64, hd=512, fp16 the block-diagonal mm still beats vha_postmix at T=5
+# (20.8 vs 23.7 us), so the block-diagonal window ends at 5.
+_VHA_MAX_T = 5
+# The kernel op pays a launch plus whole-token SM staging, so it only wins while
+# the per-rank token count is small; above this bound fall back to upstream.
+_VHA_KOP_MAX_T = int(os.environ.get("EB5_VHA_KOP_MAX_T", "8"))
+# The fused postmix+RoPE launch versus the two launches it replaces, measured
+# the way the model actually runs them -- inside a CUDA graph, where the two
+# torch launches carry no dispatch cost (that is what made the API-microsecond
+# numbers look 3x better than reality). Per layer, nh=64, head_dim=512,
+# fused / unfused: fp16 T=1 0.89x, T=2 0.67x, T=4 0.61x, T=8 0.80x,
+# T=12 0.84x, T=16 1.32x; bf16 T=1 0.60x, T=4 0.48x, T=16 0.98x. T=1 wins
+# because the kernel splits a lone token's output rows across four clusters when
+# there are fewer tokens than clusters (more shards duplicate the whole-token
+# staging and lose that gain). Past T=12 one cluster per token runs out of
+# clusters. Both bounds stay overridable.
+_VHA_ROPE_MIN_T = int(os.environ.get("EB5_VHA_ROPE_MIN_T", "1"))
+_VHA_ROPE_MAX_T = int(os.environ.get("EB5_VHA_ROPE_MAX_T", "12"))
+
+
+def _probe_vha_kop():
+    """``kunlun_ops`` when it exports the VHA postmix kernel, else None.
+
+    Resolved at import time, before any forward or CUDA graph capture: importing
+    a torch extension from the first forward would run inside the captured
+    region and could leave a transient failure cached for the process.
+    """
+    try:
+        import kunlun_ops
+    except Exception:  # noqa: BLE001 - older installs must still serve
+        return None
+    return (
+        kunlun_ops
+        if all(
+            hasattr(kunlun_ops, n)
+            for n in ("vha_postmix", "vha_postmix_supported")
+        )
+        else False
+    )
+
+
+_VHA_KOP = _probe_vha_kop()
+_VHA_KOP_LOGGED = False
+
+
+def _vha_kop():
+    """Cached ``kunlun_ops`` capability probe; see :func:`_probe_vha_kop`."""
+    return _VHA_KOP or None
+
+
+_VHA_ROPE_DIAG = {"done": False}
+
+
+def _rope_diag(msg, *args):
+    """One-shot diagnostic: why the rope fold was or was not taken."""
+    if _VHA_ROPE_DIAG["done"]:
+        return
+    _VHA_ROPE_DIAG["done"] = True
+    logger.info("sglang-kunlun: VHA rope fusion: " + msg, *args)
+
+
+def _typed_mix(self, dtype) -> torch.Tensor:
+    """``self.mix`` in ``dtype``, cached on the module and cleared by ``fold``.
+
+    The buffer is created as fp32 and ``fold`` writes it in place, so the kernel
+    (which needs mix in the activation dtype) cannot read it directly.
+    """
+    cache = getattr(self, "_kl_mix", None)
+    if cache is None:
+        cache = self._kl_mix = {}
+    mix = cache.get(dtype)
+    if mix is None:
+        mix = cache[dtype] = self.mix.to(dtype)
+    return mix
 
 
 def _block_diag(self, mix: torch.Tensor, t: int, dtype) -> torch.Tensor:
@@ -67,25 +140,63 @@ def vha_postmix_forward_kunlun(original_fn, self, o: torch.Tensor):
     T=2. ``out[t,i,d] = sum_j mix[i,j] o[t,j,d]`` is the same result as one 2-D
     mm against ``diag(mix, ..., mix)``. Anything unexpected falls back.
     """
+
     t, nh = o.shape[0], self.num_heads
     if (
         self.sharded
-        or not 0 < t <= _VHA_MAX_T
+        or not 0 < t <= _VHA_KOP_MAX_T
         or o.numel() % (t * nh)
         or o.dtype not in (torch.bfloat16, torch.float16, torch.float32)
     ):
         return original_fn(self, o)
-    try:
-        bd = _block_diag(self, self.mix, t, o.dtype)
-        return torch.mm(bd, o.reshape(t * nh, -1)).reshape(o.shape)
-    except Exception:  # noqa: BLE001 - never take the engine down for a perf path
-        logger.exception(
-            "sglang-kunlun: VhaPostMix block-diagonal failed (o=%s %s); "
-            "falling back to upstream",
-            tuple(o.shape),
-            o.dtype,
-        )
-        return original_fn(self, o)
+
+    if t <= _VHA_MAX_T:
+        # Measured at T=5, nh=64, hd=512 fp16: block-diagonal mm 20.8 us,
+        # vha_postmix 23.7 us, upstream broadcast bmm 36.2 us. So the kernel op
+        # only earns its launch above the block-diagonal window.
+        try:
+            bd = _block_diag(self, self.mix, t, o.dtype)
+            return torch.mm(bd, o.reshape(t * nh, -1)).reshape(o.shape)
+        except Exception:  # noqa: BLE001 - never take the engine down for a perf path
+            logger.exception(
+                "sglang-kunlun: VhaPostMix block-diagonal failed (o=%s %s); "
+                "falling back to upstream",
+                tuple(o.shape),
+                o.dtype,
+            )
+            return original_fn(self, o)
+
+
+    kop = _vha_kop()
+    if kop is not None:
+        # With one group the head order is the flat order, so the kernel's
+        # group/head split is the identity and any x.view(T, 1, -1) works.
+        x = o.reshape(t, 1, -1)
+        mix = _typed_mix(self, o.dtype)
+        if kop.vha_postmix_supported(x, mix):
+            try:
+                out = kop.vha_postmix(x, mix)
+            except Exception:  # noqa: BLE001 - never take the engine down for a perf path
+                logger.exception(
+                    "sglang-kunlun: VhaPostMix kernel failed (o=%s %s); "
+                    "falling back to upstream",
+                    tuple(o.shape),
+                    o.dtype,
+                )
+                return original_fn(self, o)
+            global _VHA_KOP_LOGGED
+            if not _VHA_KOP_LOGGED:
+                _VHA_KOP_LOGGED = True
+                logger.info(
+                    "sglang-kunlun: VHA postmix -> kunlun_ops.vha_postmix "
+                    "(T=%d nh=%d %s)",
+                    t,
+                    nh,
+                    o.dtype,
+                )
+            return out.reshape(o.shape)
+
+    return original_fn(self, o)
 
 
 @plugin_hook(
@@ -97,7 +208,54 @@ def vha_postmix_fold_kunlun(original_fn, self, *args, **kwargs):
     out = original_fn(self, *args, **kwargs)
     if getattr(self, "_kl_bd", None):
         self._kl_bd.clear()
+    if getattr(self, "_kl_mix", None):
+        self._kl_mix.clear()
     return out
+
+
+def fused_postmix_rope(attn, o, positions):
+    """postmix + inverse RoPE in one launch, or None to keep the two passes.
+
+    The live HCA forward is the REPLACE hook in deepseek_v4_precision, which
+    calls ``self.postmix(o)`` and then ``fused_rope_inplace`` inline -- it never
+    reaches ``Ernie5_5HcaAttention._project_wo_a``, so this is the only place
+    the fold can attach.
+    """
+    kop = _vha_kop()
+    if (
+        kop is None
+        or not hasattr(kop, "vha_postmix_rope")
+        or not hasattr(kop, "vha_postmix_rope_supported")
+    ):
+        return None
+    pm = getattr(attn, "postmix", None)
+    if pm is None or pm.sharded:
+        return None
+    t = o.shape[0]
+    if not (_VHA_ROPE_MIN_T <= t <= _VHA_ROPE_MAX_T):
+        _rope_diag("window miss: t=%d", t)
+        return None
+    if o.dtype not in (torch.bfloat16, torch.float16):
+        _rope_diag("dtype miss: %s", o.dtype)
+        return None
+    rope_dim = int(attn.qk_rope_head_dim)
+    mix = _typed_mix(pm, o.dtype)
+    x = o.reshape(t, 1, -1)
+    if not kop.vha_postmix_rope_supported(x, mix, rope_dim):
+        _rope_diag("contract miss: x=%s rope=%d", tuple(x.shape), rope_dim)
+        return None
+    try:
+        out = kop.vha_postmix_rope(x, mix, attn.freqs_cis, positions)
+    except Exception:  # noqa: BLE001 - keep the two-pass fallback
+        logger.exception(
+            "sglang-kunlun: VHA postmix+rope kernel failed (x=%s %s); "
+            "falling back to two passes",
+            tuple(x.shape),
+            o.dtype,
+        )
+        return None
+    _rope_diag("applied t=%d nh=%d rope=%d", t, mix.shape[0], rope_dim)
+    return out.reshape(o.shape)
 
 
 def _ernie55_mega_init_weights(module):
