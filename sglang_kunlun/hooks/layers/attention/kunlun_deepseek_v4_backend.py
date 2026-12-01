@@ -618,7 +618,10 @@ def _mixed_cache_l3_buffer(device, stream):
     costing HBM traffic on every staging round trip.
 
     """
-    key = (device, stream.cuda_stream)
+    # key = (device, stream.cuda_stream)
+    key = torch.device(device)
+    if key.index is None:
+        key = torch.device(key.type, torch.cuda.current_device())
     entry = _MIXED_CACHE_L3_BUFFERS.get(key)
     if entry is not None:
         return entry[0], entry[1]
@@ -646,7 +649,7 @@ def _mixed_cache_l3_buffer(device, stream):
         tier = "GM fallback via use_l3()+torch.empty"
 
     _MIXED_CACHE_L3_BUFFERS[key] = (ptr, nbytes, keepalive)
-    device_keys = [k for k in _MIXED_CACHE_L3_BUFFERS if k[0] == device]
+    device_keys = [k for k in _MIXED_CACHE_L3_BUFFERS if k == key]
     logger.warning(
         "dsv4 mixed-cache scratch: +%.0f MB for %s stream=%s addr=0x%010x [%s] "
         "(device total: %.0f MB in %d buffer(s))",
