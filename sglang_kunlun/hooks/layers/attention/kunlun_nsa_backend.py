@@ -595,27 +595,11 @@ class KunlunDSAAttnBackend(DeepseekSparseAttnBackend):
     def _build_forward_metadata_cuda_graph(
         self,
         bs: int,
-        num_tokens: int,
-        req_pool_indices: torch.Tensor,
         seq_lens: torch.Tensor,
-        seq_lens_cpu: Optional[torch.Tensor],
         forward_mode: ForwardMode,
-        spec_info: Optional[SpecInput],
-        out_cache_loc: Optional[torch.Tensor] = None,
-        actual_forward_mode: Optional[ForwardMode] = None,
     ):
         """Capture-time metadata: upstream build + Kunlun ``cum_q_lod``."""
-        super()._build_forward_metadata_cuda_graph(
-            bs,
-            num_tokens,
-            req_pool_indices,
-            seq_lens,
-            seq_lens_cpu,
-            forward_mode,
-            spec_info,
-            out_cache_loc=out_cache_loc,
-            actual_forward_mode=actual_forward_mode,
-        )
+        super()._build_forward_metadata_cuda_graph(bs, seq_lens, forward_mode)
         self._rewrap_graph_metadata(bs, forward_mode)
 
     def _apply_cuda_graph_metadata(

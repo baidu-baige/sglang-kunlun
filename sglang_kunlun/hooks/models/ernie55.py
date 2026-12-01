@@ -132,7 +132,7 @@ def _ernie55_mega_init_weights(module):
 
 
 @plugin_hook(
-    "sglang.srt.models.ernie55.Ernie5_5Moe._forward_megamoe_experts",
+    "sglang.srt.models.ernie55.Ernie5_5Moe._run_experts",
     type=HookType.AROUND,
 )
 def ernie55_forward_megamoe_experts_kunlun(original_fn, self, latent, topk_output):
@@ -145,7 +145,14 @@ def ernie55_forward_megamoe_experts_kunlun(original_fn, self, latent, topk_outpu
     so the kernel reads the FusedMoE's packed-int4 tensors directly. Runs in the
     ``moe_latent_size`` space; the caller wraps the result
     with ``fc2_latent_proj`` + ``latent_norm`` and adds the shared expert.
+
+    Upstream 0d4d571 renamed the extension point ``_forward_megamoe_experts``
+    to ``_run_experts`` and grew a native SM100 MXFP4 MegaMoE path inside it;
+    this hook keeps the Kunlun W4A8 implementation and delegates every non-
+    megamoe configuration to the original.
     """
+    if not self._use_mega_moe:
+        return original_fn(self, latent, topk_output)
     import kunlun_ops
     import torch
     from hydrax.xaccelerator.mega_moe_fusion import (

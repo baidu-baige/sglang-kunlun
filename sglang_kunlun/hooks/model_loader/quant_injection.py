@@ -336,6 +336,8 @@ def _install_ernie55_dspark_mapper() -> None:
             r"model\.mtp\.\d+\.block_sparse_moe": r"stages\.\d+\.mlp",
             # per-stage attn / layernorms / hyper-connections
             r"model\.mtp\.\d+\.": r"stages\.\d+\.",
+            # The bundled draft owns the feature projection in stage zero.
+            r"model\.mtp\.feature_projection": r"stages\.0\.main_proj",
             # model-level MTP heads hoisted to the draft root
             r"model\.mtp\.": r"",
         }

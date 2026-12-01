@@ -27,7 +27,16 @@ def engram_hash_ids_idle_kunlun(original_fn, self, input_ids, forward_batch):
     type=HookType.REPLACE,
 )
 def evict_swa_with_page_margin_kunlun(self, req, pre_len, *, eviction_interval: int = 1):
-    """Keep the full one-page SWA eviction margin for chunk-cache batches."""
+    """Keep the full one-page SWA eviction margin for chunk-cache batches.
+
+    Upstream 0d4d571 replaced ``free_swa_out_of_window_slots`` with
+    ``retire_window`` -> ``storage.advance``, which derives ``shares_prefixes``
+    from the tree (``supports_prefix_sharing``). Kunlun's pool budget reserves
+    the ``max(window, page)`` margin regardless of what the tree answers, so
+    this mirrors ``retire_window`` with ``shares_prefixes=True``. The
+    ``eviction_interval`` keyword reaches ``storage.advance`` the same way, so
+    the decode-path amortization gate still applies.
+    """
     from sglang.srt.mem_cache.allocation import _storage
 
     assert self.tree_cache.supports_swa(), "prefix cache must support swa"
