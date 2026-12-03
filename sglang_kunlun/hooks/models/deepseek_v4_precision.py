@@ -191,13 +191,15 @@ def initialize_mqa_rope_policy_kunlun(result, self, config, *args, **kwargs):
 )
 def compute_q_b_kunlun(self, q, positions, q_out=None):
     """Write Q norm/RoPE into contiguous local storage before a TP-slice copy."""
-    from sglang.srt.models.deepseek_v4 import fused_q_norm_rope
+    from sglang.srt.models.deepseek_v4 import (
+        fused_q_norm_rope,
+        fused_rope_inplace,
+    )
 
     _dsv4_dump(self, "self_attn.wq_b.input.q_norm", q)
     q, _ = self.wq_b(q)
     _dsv4_dump(self, "self_attn.wq_b.output", q)
     q = q.view(-1, self.n_local_heads, self.head_dim)
-    local_q_out = torch.empty_like(q)
     # Q's per-head weight-free RMSNorm is controlled by `config.q_head_norm`: it
     # is True for V4 and **False for V4.1** (`configs/deepseek_v41.py:48`).
     # Upstream `_compute_q_b` uses exactly this to decide whether to pass eps or
@@ -213,6 +215,22 @@ def compute_q_b_kunlun(self, q, positions, q_out=None):
     # The same decision already exists in the fast path of
     # `hooks/models/deepseek_v4.py`.
     norm_eps = self.eps if getattr(self, "q_head_norm", False) else None
+    if norm_eps is None:
+        # [qrope-inplace-v1] V4.1: no per-head weight-free RMSNorm -> RoPE only.
+        # `q` is the tensor this call just produced from `self.wq_b`, so roping its
+        # tail in place avoids the 67 MB `q_output.copy_` plus the tail
+        # `.contiguous()` / copy-back that the fused entry performs.
+        # Mirrors upstream `deepseek_v4.py`'s non-CUDA branch (`fused_rope_inplace`).
+        fused_rope_inplace(
+            q[..., -self.qk_rope_head_dim :], None, self.freqs_cis, positions
+        )
+        _dsv4_dump(self, "self_attn.q_local_after_norm_rope", q)
+        if q_out is None:
+            return q
+        q_out.copy_(q)
+        return q_out
+
+    local_q_out = torch.empty_like(q)
     fused_q_norm_rope(q, local_q_out, norm_eps, self.freqs_cis, positions)
     _dsv4_dump(self, "self_attn.q_local_after_norm_rope", local_q_out)
     if q_out is None:
