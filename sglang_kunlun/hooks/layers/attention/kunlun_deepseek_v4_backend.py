@@ -3634,11 +3634,6 @@ class KunlunDeepseekV4AttnBackend(DeepseekV4AttnBackend):
                 valid = int(win_lengths.max().item())
                 valid = max(1, min(valid, win_indices.shape[1]))
                 win_indices = win_indices[:, :valid].contiguous()
-            win_indices.masked_fill_(win_indices < 0, 0)
-            win_indices.clamp_(max=win_cache.shape[0] - 1)
-        elif is_mixed_int8_cache:
-            win_indices.masked_fill_(win_indices < 0, 0)
-            win_indices.clamp_(max=win_cache.shape[0] - 1)
         extra_cache = None
         extra_indices = None
         extra_lengths = None
