@@ -3323,7 +3323,16 @@ class KunlunDeepseekV4AttnBackend(DeepseekV4AttnBackend):
                 self.forward_metadata.core_metadata, num_queries, device
             )
 
-        lengths = forward_batch.extend_seq_lens_cpu
+        # decoder SWA bounded replay：最后一个 kv_source 层之后的层只在 tail 行上跑，
+        # extend 长度必须换成 tail 自己的（`min(SWA_WINDOW, extend_len)`）。用
+        # `forward_batch.extend_seq_lens_cpu` 会是整段 chunk，而 q 只有 tail 行，触发
+        # `extend lengths exceed the query rows: lengths=2048, queries=128`。
+        tail = getattr(self.forward_metadata, "late_layer_tail", None)
+        lengths = (
+            tail.extend_seq_lens_cpu
+            if tail is not None
+            else forward_batch.extend_seq_lens_cpu
+        )
         if lengths is None:
             batch_size = forward_batch.seq_lens.shape[0]
             if batch_size == 0 or num_queries % batch_size:
@@ -3442,7 +3451,19 @@ class KunlunDeepseekV4AttnBackend(DeepseekV4AttnBackend):
                 return
             return super().store_cache(layer_id, swa_k, forward_batch)
 
-        scheduler_raw_loc = forward_batch.out_cache_loc
+        # decoder SWA bounded replay 下，最后一个 kv_source 层之后的层只在每个
+        # 请求末尾的 tail 行上跑（`state.take_rows(tail.rows)`），`swa_k` 因此只有
+        # tail 行；而 `out_cache_loc` 始终是整段 extend，直接用会行数不匹配
+        # （`set_k_and_s_v4_with_mapping: k_val.size(0) must equal raw_loc.size(0)`，
+        # 实测 128=SWA_WINDOW vs 2048=chunk/attn_dp_size）。上游 int8 分支走
+        # `get_swa_out_cache_loc` 拿的是**已翻译**的 swa loc，昆仑这个 mapping kernel
+        # 要的是 raw loc，所以这里用同一个 `tail.rows()` 裁 raw 的 out_cache_loc。
+        tail = getattr(self.forward_metadata, "late_layer_tail", None)
+        scheduler_raw_loc = (
+            tail.rows(forward_batch.out_cache_loc)
+            if tail is not None
+            else forward_batch.out_cache_loc
+        )
         raw_loc = scheduler_raw_loc.to(dtype=torch.int32).contiguous()
         mapping = pool.full_to_swa_index_mapping
         assert mapping is not None

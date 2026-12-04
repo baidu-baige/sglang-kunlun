@@ -22,6 +22,7 @@ phases there for full-graph capture, which does not apply to the Kunlun BCG path
 from __future__ import annotations
 
 import logging
+import os
 
 from sglang.srt.plugins.hook_registry import HookType, plugin_hook
 
@@ -142,6 +143,40 @@ def handle_mega_moe_kunlun(original, server_args, *args, **kwargs):
     """
     _translate_megamoe_backend(server_args)
     return original(server_args, *args, **kwargs)
+
+
+@plugin_hook(
+    "sglang.srt.arg_groups.speculative_hook._handle_dspark",
+    type=HookType.AROUND,
+)
+def handle_dspark_kunlun_megamoe(original, server_args):
+    """让 DP-attention 校验看到原始的 megamoe，而不是内部的 deepep。
+
+    上面的翻译把 `megamoe` 改写成 `deepep`，而 `_handle_dspark` 在
+    `attn_dp_size > 1` 时的白名单只有 `none/megamoe/mori`，于是 megamoe+DP
+    在启动期被拒。这里只在校验期间把解析视图临时显示回 `megamoe`，校验结束
+    （含抛异常）立刻恢复 `deepep`：DP 的真实取值不动，`--enable-dp-lm-head`、
+    CP、static verify 等其余检查照旧生效。
+    """
+    if os.environ.get("SGLANG_KUNLUN_MEGA_MOE_BACKEND") != "megamoe":
+        return original(server_args)
+
+    from sglang.srt.arg_groups.overrides import declare_resolution, resolving_view
+
+    if resolving_view(server_args).moe_a2a_backend != "deepep":
+        return original(server_args)
+
+    declare_resolution(
+        server_args, "kunlun_megamoe_dp_attention", moe_a2a_backend="megamoe"
+    )
+    try:
+        return original(server_args)
+    finally:
+        declare_resolution(
+            server_args,
+            "kunlun_megamoe_dp_attention_restore",
+            moe_a2a_backend="deepep",
+        )
 
 
 @plugin_hook(
