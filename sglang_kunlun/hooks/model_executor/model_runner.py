@@ -24,12 +24,15 @@ Part of the float16 KV cache support for DeepSeek V4 on Kunlun (see
 ``kv_cache_dtype`` server-arg string to a ``torch`` dtype and has no ``float16``
 branch, so the value would fall through to the trailing else and raise. Resolve
 it to ``torch.float16`` up front and leave every other dtype to the original.
+
+The second hook runs in the same model-runner window to materialize the
+MegaMoE weight layout before any graph capture; see
+``maybe_transform_mega_moe_weights`` in the EP MoE layer hook.
 """
 
 from __future__ import annotations
 
 import torch
-
 from sglang.srt.plugins.hook_registry import HookType, plugin_hook
 
 
@@ -39,7 +42,33 @@ from sglang.srt.plugins.hook_registry import HookType, plugin_hook
 )
 def configure_kv_cache_dtype_kunlun(original_fn, self):
     """Resolve ``float16`` / ``half`` to ``torch.float16``."""
+    # The original function has no float16 branch: both strings fall through to
+    # the trailing else and raise.
     if self.server_args.kv_cache_dtype in ("float16", "half"):
         self.kv_cache_dtype = torch.float16
         return
+    # Every other dtype keeps the original resolution logic.
     return original_fn(self)
+
+
+@plugin_hook(
+    "sglang.srt.model_executor.model_runner.ModelRunner.init_cuda_graphs",
+    type=HookType.AROUND,
+)
+def init_cuda_graphs_kunlun(original_fn, self, *args, **kwargs):
+    """Build the interleaved MegaMoE L1 weights before any graph capture.
+
+    ``init_cuda_graphs`` is the only safe window for the weight interleave: it
+    always runs (even with graphs disabled, to build the eager runner), after
+    ``init_memory_pool`` and before prefill/decode graph capture -- so the
+    interleave neither races the KV pool allocation nor gets traced into a
+    captured graph. See ``maybe_transform_mega_moe_weights`` for what happens
+    if it runs in the wrong window.
+    """
+    # Imported lazily to avoid a circular dependency with the EP MoE layer hook.
+    from sglang_kunlun.hooks.layers.moe.ep_moe.layer import (
+        maybe_transform_mega_moe_weights,
+    )
+
+    maybe_transform_mega_moe_weights(self.model)
+    return original_fn(self, *args, **kwargs)
