@@ -49,7 +49,7 @@ ARG PROTEUS_ADDR=https://klx-sdk-release-public.su.bcebos.com/guoxiaokang/mega_m
 
 # hydrax (Hydra): MegaMoE 的融合 MoE 算子。xpytorch 的 .run 里自带一个旧版，
 # 这里要用 daily 包覆盖它，见下面单独那一步。
-ARG HYDRAX_ADDR=https://klx-sdk-release-public.su.bcebos.com/guoxiaokang/mega_moe/1113situ/hydrax-0.1.0-cp312-cp312-linux_x86_64.whl
+ARG HYDRAX_ADDR=https://klx-sdk-release-public.su.bcebos.com/guoxiaokang/mega_moe/1202/hydrax-0.1.0-cp312-cp312-linux_x86_64.whl
 ARG XTRITON_ADDR=https://su.bcebos.com/v1/klx-sdk-release-public/DS_PD/xtriton/20250624/output.tar.gz
 ARG XFLASH_MLA_ADDR=https://su.bcebos.com/v1/klx-sdk-release-public/DS_PD/flash_mla/20250529/output.tar.gz
 
