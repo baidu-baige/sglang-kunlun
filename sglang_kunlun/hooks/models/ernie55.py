@@ -123,6 +123,7 @@ def _ernie55_mega_init_weights(module):
         (experts.w13_weight_packed.data, experts.w13_weight_scale.data.squeeze(-1)),
         (experts.w2_weight_packed.data, experts.w2_weight_scale.data.squeeze(-1)),
         activation="situ",
+        w4_down_inplace=True,
     )
     experts.w13_weight_packed.data, experts.w13_weight_scale.data = l1
     experts.w2_weight_packed.data, experts.w2_weight_scale.data = l2
