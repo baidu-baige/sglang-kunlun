@@ -16,6 +16,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import logging
+import os
 from typing import TYPE_CHECKING
 
 import torch
@@ -76,6 +77,9 @@ class KunlunErnie55MlaAttnBackend(KunlunDSAAttnBackend):
         import kunlun_ops
 
         self.window = window
+        self._align_graph_page_table_for_topk = (
+            os.environ.get("ERNIE55_ALIGN_GRAPH_TOPK_PAGE_TABLE", "1") == "1"
+        )
         super().__init__(model_runner, **kwargs)
         if (
             not envs.SGLANG_DSA_FUSE_TOPK.get()
@@ -180,8 +184,11 @@ class KunlunErnie55MlaAttnBackend(KunlunDSAAttnBackend):
             raise RuntimeError("Windowed sparse MLA has more metadata rows than queries")
         positions = (lengths.to(torch.int64) - self.window).clamp_min(0)[:, None]
         positions = positions + torch.arange(self.window, device=slots.device)
-        inside = (positions < lengths[:, None]) & (positions < table.shape[1])
-        window_slots = table[rows.long()[:, None], positions.clamp_max(table.shape[1] - 1)]
+        logical_width = table.shape[1]
+        if metadata.aligned_graph_topk:
+            logical_width = min(logical_width, metadata.max_seq_len_k)
+        inside = (positions < lengths[:, None]) & (positions < logical_width)
+        window_slots = table[rows.long()[:, None], positions.clamp_max(logical_width - 1)]
         window_slots = window_slots.to(torch.int32).masked_fill_(~inside, -1)
         window_slots = torch.nn.functional.pad(
             window_slots, (0, 0, 0, slots.shape[0] - live_rows), value=-1

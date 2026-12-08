@@ -7875,19 +7875,36 @@ def _dsa_write_page_tables(
 
     device = req_to_token.device
     req_idx = req_pool_indices.index_select(0, req_row).long()
-    vals = req_to_token.index_select(0, req_idx)[:, :max_cols].to(torch.int32)
     cols = torch.arange(max_cols, device=device, dtype=torch.int32)
-    live = cols.unsqueeze(0) < kv_lens.unsqueeze(1)
+    source = req_to_token[:, :max_cols]
+    chunk_rows = rows
+    if (
+        page_table_1 is not None
+        and os.environ.get("ERNIE55_ALIGN_GRAPH_TOPK_PAGE_TABLE", "1") == "1"
+    ):
+        # Bound the number of elements in each temporary. Short KV batches
+        # can update a whole graph bucket without a per-row-block launch.
+        short_budget = int(os.environ.get("ERNIE55_PAGE_TABLE_SHORT_BUDGET_MIB_ELEMENTS", "16"))
+        if short_budget not in (16, 24):
+            raise ValueError("ERNIE55_PAGE_TABLE_SHORT_BUDGET_MIB_ELEMENTS must be 16 or 24")
+        element_budget = (short_budget if max_cols <= 131072 else 4) * 1024 * 1024
+        chunk_rows = min(rows, max(1, element_budget // max_cols))
 
-    if page_table_1 is not None:
-        view = page_table_1[:rows, :max_cols]
-        view.copy_(torch.where(live, vals, view))
+    for start in range(0, rows, chunk_rows):
+        end = min(start + chunk_rows, rows)
+        chunk = slice(start, end)
+        vals = source.index_select(0, req_idx[chunk]).to(torch.int32)
+        live = cols.unsqueeze(0) < kv_lens[chunk].unsqueeze(1)
 
-    if real_page_size > 1 and real_page_table is not None:
-        sub_vals = vals[:, ::real_page_size] // real_page_size
-        sub_live = live[:, ::real_page_size]
-        view = real_page_table[:rows, : sub_vals.shape[1]]
-        view.copy_(torch.where(sub_live, sub_vals, view))
+        if page_table_1 is not None:
+            view = page_table_1[chunk, :max_cols]
+            view.copy_(torch.where(live, vals, view))
+
+        if real_page_size > 1 and real_page_table is not None:
+            sub_vals = vals[:, ::real_page_size] // real_page_size
+            sub_live = live[:, ::real_page_size]
+            view = real_page_table[chunk, :sub_vals.shape[1]]
+            view.copy_(torch.where(sub_live, sub_vals, view))
 
 
 def _dsa_store_lens_and_cu(

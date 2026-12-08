@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import logging
+import dataclasses
 import math
 import os
 from dataclasses import dataclass, fields
@@ -16,18 +16,7 @@ import torch
 import kunlun_ops
 import xspeedgate_ops  # noqa: F401  # registers torch.ops.xspeedgate_ops
 
-# `xspeedgate_ops.sparse_attn_fwd` is registered by *this* extension, not by
-# the `xspeedgate_ops` python package: its `__init__` only binds the proxy, the
-# schema comes out of the cocopod .so. The `torch.ops.<ns>` proxy is lazy, so
-# neither `dir()` nor `hasattr` can tell whether an op exists -- enumerating
-# `torch._C._jit_get_all_schemas()` is the only reliable probe. That gives
-#   xspeedgate_ops::sparse_attn_fwd(Tensor q, Tensor kv, Tensor indices,
-#       float sm_scale, int d_v, Tensor topk_length, Tensor? attn_sink=None)
-#       -> Tensor[]
-# The import is for the registration side effect only, exactly like the
-# `xspeedgate_ops` import above.
-import cocopod  # noqa: F401  # registers torch.ops.xspeedgate_ops.sparse_attn_fwd
-
+from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa.dsa_backend_mtp_precompute import (
     compute_cu_seqlens,
@@ -162,6 +151,9 @@ def _paged_topk_transform(
     src_page_table: torch.Tensor,
     topk: int,
     cu_seqlens_q: Optional[torch.Tensor],
+    *,
+    fast_path: bool = True,
+    out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Pick the top-k scored positions and map them to page-1 cache slots.
 
@@ -193,16 +185,19 @@ def _paged_topk_transform(
         and table_width >= _score_fused.shape[1]
         and hasattr(torch.ops.xspeedgate_ops, "topk_transform")
     )
-    _key = (bool(_fused_ok), rows == src_page_table.shape[0], table_width >= width)
+    _key = (bool(_fused_ok), rows == src_page_table.shape[0], table_width >= width, fast_path)
     if _key not in _PAGED_TOPK_PATH_SEEN:
         _PAGED_TOPK_PATH_SEEN.add(_key)
         logger.warning(
-            "ERNIE55 paged topk path=%s rows=%s width=%s table_width=%s topk=%s lengths_dtype=%s",
+            "ERNIE55 paged topk path=%s rows=%s width=%s table_width=%s topk=%s lengths_dtype=%s fast_path=%s",
             "xspeedgate_fused" if _fused_ok else "torch",
-            rows, width, table_width, topk, lengths.dtype,
+            rows, width, table_width, topk, lengths.dtype, fast_path,
         )
     if _fused_ok:
-        dst_page_table = score.new_full((rows, topk), -1, dtype=torch.int32)
+        dst_page_table = (
+            score.new_full((rows, topk), -1, dtype=torch.int32)
+            if out is None else out
+        )
         _sf = _score_fused if _score_fused.is_contiguous() else _score_fused.contiguous()
         try:
             torch.ops.xspeedgate_ops.topk_transform(
@@ -213,11 +208,13 @@ def _paged_topk_transform(
                 topk,
                 None,
                 1,      # page_size: this path's page table is already page-1 cache slots
-                True,   # fast_path
+                fast_path,
             )
         except Exception as exc:  # shape not accepted: fall back to torch for good
             _mark_fused_disabled("topk_transform raised: " + repr(exc)[:160])
-            return _paged_topk_transform(score, lengths, src_page_table, topk, cu_seqlens_q)
+            return _paged_topk_transform(
+                score, lengths, src_page_table, topk, cu_seqlens_q, out=out
+            )
         # Never under capture: the reference path's kernels would be recorded into the
         # graph and replayed every step. The int64 probe caught exactly that -- a
         # [rows, context] masked_fill + topk + sort baked into one decode bucket.
@@ -263,6 +260,9 @@ def _paged_topk_transform(
     slots = torch.where(selected_valid, slots, -torch.ones_like(slots))
     if k < topk:
         slots = torch.nn.functional.pad(slots, (0, topk - k), value=-1)
+    if out is not None:
+        out.copy_(slots)
+        return out
     return slots.to(torch.int32)
 
 
@@ -278,6 +278,7 @@ class KunlunDSAMetadata(DSAMetadata):
     # Cumulative q lengths in *token* space (upstream ``cu_seqlens_q`` is in
     # expanded/per-token space for verify/draft-extend).
     cum_q_lod: Optional[torch.Tensor] = None
+    aligned_graph_topk: bool = False
 
     # (host mirror attribute, device field) pairs.
     _MIRRORED = (
@@ -493,13 +494,21 @@ class KunlunDSAIndexerMetadata(DSAIndexerMetadata):
                 logits, seq_lens_topk, topk, row_starts=ks
             )
         if self.topk_transform_method == TopkTransformMethod.PAGED:
-            # if fused, we return a transformed page table directly
+            # A widened graph page table has storage beyond the legal KV range.
+            logical_width = self.attn_metadata.max_seq_len_k
+            aligned_graph_table = (
+                self.attn_metadata.aligned_graph_topk
+                and logits.shape[1] == page_table_size_1.shape[1]
+            )
+            if aligned_graph_table:
+                seq_lens_topk = seq_lens_topk.clamp(max=logical_width)
             return _paged_topk_transform(
                 score=logits,
                 lengths=seq_lens_topk,
                 src_page_table=page_table_size_1,
                 topk=topk,
                 cu_seqlens_q=cu_seqlens_q_topk,
+                fast_path=not aligned_graph_table,
             )
         if self.topk_transform_method == TopkTransformMethod.RAGGED:
             from sgl_kernel import fast_topk_transform_ragged_fused
@@ -578,12 +587,59 @@ class KunlunDSAAttnBackend(DeepseekSparseAttnBackend):
 
     @staticmethod
     def _to_kunlun_metadata(
-        metadata: DSAMetadata, cum_q_lod: torch.Tensor
+        metadata: DSAMetadata,
+        cum_q_lod: torch.Tensor,
+        *,
+        aligned_graph_topk: bool = False,
     ) -> KunlunDSAMetadata:
         """Re-wrap an upstream metadata object, sharing all tensors."""
         kwargs = {f.name: getattr(metadata, f.name) for f in fields(metadata)}
         kwargs["cum_q_lod"] = cum_q_lod
+        kwargs["aligned_graph_topk"] = aligned_graph_topk
         return KunlunDSAMetadata(**kwargs)
+
+    def _is_aligned_graph_topk(self, metadata: DSAMetadata) -> bool:
+        """Return whether the graph metadata uses an aligned page-1 table."""
+        return (
+            metadata.page_table_1 is not None
+            and getattr(self, "_align_graph_page_table_for_topk", False)
+        )
+
+    def _graph_page_table_width(self, metadata: DSAMetadata) -> int:
+        """Return the logical replay width, excluding physical alignment padding."""
+        if getattr(self, "_align_graph_page_table_for_topk", False) and metadata.page_table_1 is not None:
+            return min(metadata.page_table_1.shape[1], self.req_to_token.shape[1])
+        return super()._graph_page_table_width(metadata)
+
+    def _transform_table_1_to_real(self, page_table: torch.Tensor) -> torch.Tensor:
+        """Convert token-slot mappings to a compact table of physical page IDs."""
+        page_size = self.real_page_span
+        if page_size == 1 or not getattr(self, "_align_graph_page_table_for_topk", False):
+            return super()._transform_table_1_to_real(page_table)
+        page_starts = page_table[:, ::page_size]
+        compact = page_table.new_empty(page_starts.shape)
+        compact.copy_(page_starts)
+        return compact.div_(page_size, rounding_mode="floor")
+
+    def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int):
+        """Initialize graph buffers and align the page-1 table for paged TopK."""
+        super().init_cuda_graph_state(max_bs, max_num_tokens)
+        if not getattr(self, "_align_graph_page_table_for_topk", False) or self.dsa_drop_wide_page_table:
+            return
+        max_ctx_len = self.req_to_token.shape[1]
+        span = self.real_page_span
+        page_table_width = ((max_ctx_len + span - 1) // span) * span
+        cur = self.decode_cuda_graph_metadata.get("page_table")
+        if cur is not None and cur.shape[1] != page_table_width:
+            del cur
+            self.decode_cuda_graph_metadata["page_table"] = None
+            with self._memory_saver_adapter.region(tag=GPU_MEMORY_TYPE_CUDA_GRAPH):
+                self.decode_cuda_graph_metadata["page_table"] = torch.zeros(
+                    max_num_tokens,
+                    page_table_width,
+                    dtype=torch.int32,
+                    device=self.device,
+                )
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Init the metadata for a forward pass."""
@@ -600,6 +656,19 @@ class KunlunDSAAttnBackend(DeepseekSparseAttnBackend):
     ):
         """Capture-time metadata: upstream build + Kunlun ``cum_q_lod``."""
         super()._build_forward_metadata_cuda_graph(bs, seq_lens, forward_mode)
+        if (
+            getattr(self, "_align_graph_page_table_for_topk", False)
+            and self.forward_metadata.page_table_1 is not None
+        ):
+            logical_k = min(
+                self.forward_metadata.page_table_1.shape[1],
+                self.req_to_token.shape[1],
+            )
+            if self.forward_metadata.max_seq_len_k != logical_k:
+                self.forward_metadata = dataclasses.replace(
+                    self.forward_metadata, max_seq_len_k=logical_k
+                )
+                self.decode_cuda_graph_metadata[bs] = self.forward_metadata
         self._rewrap_graph_metadata(bs, forward_mode)
 
     def _apply_cuda_graph_metadata(
@@ -614,27 +683,41 @@ class KunlunDSAAttnBackend(DeepseekSparseAttnBackend):
         actual_forward_mode: Optional[ForwardMode] = None,
     ):
         """Shared capture+replay body: upstream apply + Kunlun ``cum_q_lod``."""
-        already_built = bs in self.decode_cuda_graph_metadata
-        super()._apply_cuda_graph_metadata(
-            bs,
-            req_pool_indices,
-            seq_lens,
-            seq_lens_cpu,
-            forward_mode,
-            spec_info,
-            out_cache_loc=out_cache_loc,
-            actual_forward_mode=actual_forward_mode,
-        )
-        # On the first call, super dispatches to our build override, which
-        # already wraps the freshly built metadata and initializes its mirrors.
-        if already_built:
-            self._rewrap_graph_metadata(
-                bs, forward_mode, seq_lens_cpu=seq_lens_cpu
+        live_max_cols = None
+        if (
+            getattr(self, "_align_graph_page_table_for_topk", False)
+            and forward_mode.is_target_verify()
+            and bs in self.decode_cuda_graph_metadata
+            and seq_lens_cpu is not None
+            and seq_lens_cpu.device.type == "cpu"
+            and seq_lens_cpu.numel() >= bs > 0
+        ):
+            live_max_cols = (
+                int(seq_lens_cpu[:bs].max()) + self.speculative_num_draft_tokens
             )
-
-    def _refresh_paged_mqa_schedule_metadata(self, metadata, seqlens_32_2d):
-        """Kunlun paged MQA reads context lengths directly, without this plan."""
-        return
+        orig_fused_verify = getattr(self, "_fused_verify_metadata", None)
+        if live_max_cols is not None and orig_fused_verify is not None:
+            def _bounded_fused_verify_metadata(*args, **kwargs):
+                """Limit fused VERIFY metadata updates to this batch's live columns."""
+                if "max_seqlen_k" in kwargs and kwargs["max_seqlen_k"] is not None:
+                    kwargs["max_seqlen_k"] = min(kwargs["max_seqlen_k"], live_max_cols)
+                return orig_fused_verify(*args, **kwargs)
+            self._fused_verify_metadata = _bounded_fused_verify_metadata
+        try:
+            super()._apply_cuda_graph_metadata(
+                bs,
+                req_pool_indices,
+                seq_lens,
+                seq_lens_cpu,
+                forward_mode,
+                spec_info,
+                out_cache_loc=out_cache_loc,
+                actual_forward_mode=actual_forward_mode,
+            )
+        finally:
+            if live_max_cols is not None and orig_fused_verify is not None:
+                self._fused_verify_metadata = orig_fused_verify
+        self._rewrap_graph_metadata(bs, forward_mode)
 
     def init_forward_metadata_replay_cuda_graph_from_precomputed(
         self,
@@ -738,7 +821,9 @@ class KunlunDSAAttnBackend(DeepseekSparseAttnBackend):
             return
 
         metadata = self._to_kunlun_metadata(
-            metadata, self._cum_q_lod_for_graph(bs, forward_mode)
+            metadata,
+            self._cum_q_lod_for_graph(bs, forward_mode),
+            aligned_graph_topk=self._is_aligned_graph_topk(metadata),
         )
         object.__setattr__(metadata, "_kunlun_query_lod_key", key)
         self.forward_metadata = metadata

@@ -32,6 +32,7 @@ import torch
 import kunlun_ops
 from einops import rearrange
 
+from sglang.srt.environ import envs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
 
 # Experimental DSA prefix attention-sink: number of leading positions to pin
@@ -764,54 +765,6 @@ def _get_topk_paged(
         kv_cache_fp8.shape[0], block_kv, num_heads_kv, head_dim
     ).to(torch.int8)
     
-    # KUNLUN_PERF: gather_paged_scale takes a slow path when a single call carries
-    # more than 8 rows (101.7 us -> 22543.9 us per call under graph replay); that is
-    # the concurrency cliff at 8 -> 9 requests per rank. The op is per-row, so issuing
-    # it in 8-row chunks is bit-exact. Disable with ERNIE55_GATHER_SCALE_CHUNK=0.
-    _gs_chunk = int(os.environ.get("ERNIE55_GATHER_SCALE_CHUNK", "8"))
-    _gs_rows = block_tables.shape[0]
-    if _gs_chunk > 0 and _gs_rows > _gs_chunk:
-        _gs_parts = []
-        for _gs_i in range(0, _gs_rows, _gs_chunk):
-            _gs_parts.append(
-                torch.ops.xspeedgate_ops.gather_paged_scale(
-                    kv_cache=kv_cache_fp8,
-                    block_tables=block_tables[_gs_i:_gs_i + _gs_chunk],
-                    page_size=page_size,
-                    head_dim=head_dim,
-                    max_seq_len=max_seq_len,
-                    scale_offset=page_size * head_dim,
-                    context_lens=seqlens_32[_gs_i:_gs_i + _gs_chunk],
-                )
-            )
-        k_scale = torch.cat(_gs_parts, dim=0)
-    else:
-        k_scale = torch.ops.xspeedgate_ops.gather_paged_scale(
-            kv_cache=kv_cache_fp8,
-            block_tables=block_tables,
-            page_size=page_size,
-            head_dim=head_dim,
-            max_seq_len=max_seq_len,
-            scale_offset=page_size * head_dim,
-            context_lens=seqlens_32,
-        )
-
-    # NOTE: reverted luno-4142 (1830d8ea) -- scale here instead of relying on the
-    # kernel's q_is_int8 argument.
-    #
-    # KUNLUN_PERF(ERNIE55 1122): the 1/127 used to divide ``k_scale``, which is
-    # ``[rows, max_seq_len]`` fp32 -- 168 MB per DSA layer at 512K context, measured as
-    # tensor_calc_scalar<3, float, ...> 1.873 ms/step (12 calls, 156 us each). The op
-    # multiplies by ``weights`` and ``k_scale`` both, and ``weights`` is only
-    # ``[rows, n_heads]`` (20 KB) and already carries q_scale * softmax_scale, so fold it
-    # there instead. Verified on device: max relative difference 2.8e-07 (2-3 fp32 ulp),
-    # i.e. rounding order only. ERNIE55_FOLD_Q127_INTO_WEIGHTS=0 restores the old form.
-    if q_fp8.dtype is torch.int8:
-        if _FOLD_Q127:
-            weights = weights / 127
-        else:
-            k_scale /= 127
-        
     # The deployed native API accepts a strided page axis; avoid copying the
     # whole index-K pool on every decode. Keep the packed fallback outside the
     # independently validated INT8-query / packed-inner-dim contract.
@@ -840,7 +793,86 @@ def _get_topk_paged(
             % (direct_key, forward_batch.forward_mode, tuple(k_fp8.stride())),
             flush=True,
         )
-    fused_kv_cache = [k_fp8 if direct_key else k_fp8.contiguous(), k_scale.contiguous()]
+    index_k = k_fp8 if direct_key else k_fp8.contiguous()
+    page_table_1 = metadata.get_page_table_1()
+    logical_width = metadata.attn_metadata.max_seq_len_k
+    if (
+        metadata.attn_metadata.aligned_graph_topk
+        and page_table_1 is not None
+        and page_table_1.shape == (q_offset, max_seq_len)
+        and q_offset > 0
+        and q_fp8.shape[1] == 1
+        and metadata.topk_transform_method.name == "PAGED"
+        and not metadata.force_unfused_topk
+        and envs.SGLANG_DSA_FUSE_TOPK.get()
+        and os.environ.get("ERNIE55_FUSED_PAGED_TOPK", "1") != "0"
+    ):
+        return _get_topk_paged_chunked(
+            indexer.index_topk, q_fp8, weights, seqlens_32_cpu, seqlens_32,
+            block_tables, page_table_1, logical_width, metadata, index_k,
+            kv_cache_fp8, page_size, head_dim,
+        )
+
+    # KUNLUN_PERF: gather_paged_scale takes a slow path when a single call carries
+    # more than 8 rows (101.7 us -> 22543.9 us per call under graph replay); that is
+    # the concurrency cliff at 8 -> 9 requests per rank. The op is per-row, so issuing
+    # it in 8-row chunks is bit-exact. Disable with ERNIE55_GATHER_SCALE_CHUNK=0.
+    _gs_chunk = int(os.environ.get("ERNIE55_GATHER_SCALE_CHUNK", "8"))
+    _gs_rows = block_tables.shape[0]
+    if _gs_chunk > 0 and _gs_rows > _gs_chunk:
+        stream_scale_chunks = os.environ.get("ERNIE55_ALIGN_GRAPH_TOPK_PAGE_TABLE", "1") == "1"
+        scale_parts = []
+        k_scale = None
+        for start in range(0, _gs_rows, _gs_chunk):
+            end = min(start + _gs_chunk, _gs_rows)
+            part = torch.ops.xspeedgate_ops.gather_paged_scale(
+                kv_cache=kv_cache_fp8,
+                block_tables=block_tables[start:end],
+                page_size=page_size,
+                head_dim=head_dim,
+                max_seq_len=max_seq_len,
+                scale_offset=page_size * head_dim,
+                context_lens=seqlens_32[start:end],
+            )
+            if stream_scale_chunks:
+                # Release each chunk after copying it on the same stream.
+                # Retaining every chunk until cat duplicates the full scale buffer.
+                if k_scale is None:
+                    k_scale = part.new_empty((_gs_rows, *part.shape[1:]))
+                k_scale[start:end].copy_(part)
+                del part
+            else:
+                scale_parts.append(part)
+        if not stream_scale_chunks:
+            k_scale = torch.cat(scale_parts, dim=0)
+    else:
+        k_scale = torch.ops.xspeedgate_ops.gather_paged_scale(
+            kv_cache=kv_cache_fp8,
+            block_tables=block_tables,
+            page_size=page_size,
+            head_dim=head_dim,
+            max_seq_len=max_seq_len,
+            scale_offset=page_size * head_dim,
+            context_lens=seqlens_32,
+        )
+
+    # NOTE: reverted luno-4142 (1830d8ea) -- scale here instead of relying on the
+    # kernel's q_is_int8 argument.
+    #
+    # KUNLUN_PERF(ERNIE55 1122): the 1/127 used to divide ``k_scale``, which is
+    # ``[rows, max_seq_len]`` fp32 -- 168 MB per DSA layer at 512K context, measured as
+    # tensor_calc_scalar<3, float, ...> 1.873 ms/step (12 calls, 156 us each). The op
+    # multiplies by ``weights`` and ``k_scale`` both, and ``weights`` is only
+    # ``[rows, n_heads]`` (20 KB) and already carries q_scale * softmax_scale, so fold it
+    # there instead. Verified on device: max relative difference 2.8e-07 (2-3 fp32 ulp),
+    # i.e. rounding order only. ERNIE55_FOLD_Q127_INTO_WEIGHTS=0 restores the old form.
+    if q_fp8.dtype is torch.int8:
+        if _FOLD_Q127:
+            weights = weights / 127
+        else:
+            k_scale /= 127
+        
+    fused_kv_cache = [index_k, k_scale.contiguous()]
     logits = torch.empty(
         (q_in.shape[0], q_in.shape[1], max_seq_len),
         dtype=torch.float32,
@@ -917,6 +949,90 @@ def _get_topk_paged(
         topk_result = torch.cat([topk_result, padding], dim=0)
     del logits
     return topk_result
+
+
+def _get_topk_paged_chunked(
+    topk, q, weights, lengths_cpu, lengths, block_tables, page_table,
+    logical_width, metadata, index_k, kv_cache, page_size, head_dim,
+):
+    """Process aligned paged indexer rows without full-batch scale or logits."""
+    from sglang_kunlun.hooks.layers.attention.kunlun_nsa_backend import (
+        _paged_topk_transform,
+    )
+
+    rows, width = page_table.shape
+    configured_rows = int(os.environ.get("ERNIE55_INDEXER_TOPK_CHUNK_ROWS", "160"))
+    if configured_rows not in (32, 64, 128, 160):
+        raise ValueError("ERNIE55_INDEXER_TOPK_CHUNK_ROWS must be one of 32, 64, 128, 160")
+    chunk_rows = min(rows, configured_rows)
+    scores = torch.empty((chunk_rows, 1, width), dtype=torch.float32, device=q.device)
+    selected = torch.full((q.shape[0], topk), -1, dtype=torch.int32, device=q.device)
+    if q.dtype == torch.int8 and _FOLD_Q127:
+        weights = weights / 127
+    eligible_lengths = metadata.topk_lengths(lengths).clamp(max=logical_width)
+    eligible_lengths = eligible_lengths.to(torch.int32)
+    direct_scale = os.environ.get("ERNIE55_INDEXER_DIRECT_SCALE") == "1"
+    direct_topk = os.environ.get("ERNIE55_INDEXER_DIRECT_TOPK") == "1"
+    scale_chunk = 64 if direct_scale else 8
+    scale_buffer = None
+    for start in range(0, rows, chunk_rows):
+        end = min(start + chunk_rows, rows)
+        row_slice = slice(start, end)
+        chunk_scores = scores[:end - start]
+        if end - start <= scale_chunk:
+            scale = torch.ops.xspeedgate_ops.gather_paged_scale(
+                kv_cache=kv_cache,
+                block_tables=block_tables[row_slice],
+                page_size=page_size,
+                head_dim=head_dim,
+                max_seq_len=width,
+                scale_offset=page_size * head_dim,
+                context_lens=lengths[row_slice],
+            )
+        else:
+            # Keep gather on its <=64-row fast path while amortizing logits and TopK launches.
+            for scale_start in range(start, end, scale_chunk):
+                scale_end = min(scale_start + scale_chunk, end)
+                scale_rows = slice(scale_start, scale_end)
+                part = torch.ops.xspeedgate_ops.gather_paged_scale(
+                    kv_cache=kv_cache,
+                    block_tables=block_tables[scale_rows],
+                    page_size=page_size,
+                    head_dim=head_dim,
+                    max_seq_len=width,
+                    scale_offset=page_size * head_dim,
+                    context_lens=lengths[scale_rows],
+                )
+                if scale_buffer is None:
+                    scale_buffer = part.new_empty((chunk_rows, *part.shape[1:]))
+                scale_buffer[scale_start - start:scale_end - start].copy_(part)
+                del part
+            scale = scale_buffer[:end - start]
+        if q.dtype == torch.int8 and not _FOLD_Q127:
+            scale /= 127
+        kunlun_ops.I8_paged_mqa_logits(
+            q=q[row_slice],
+            fused_kv_cache=[index_k, scale.contiguous()],
+            weights=weights[row_slice],
+            context_lens=[lengths_cpu[row_slice], lengths[row_slice]],
+            block_table=block_tables[row_slice],
+            max_context_len=width,
+            clean_logits=False,
+            out=chunk_scores,
+            use_xfa_boost=False,
+        )
+        del scale
+        flat_scores = chunk_scores.view(end - start, width)
+        if _PREFIX_SINK > 0:
+            flat_scores[:, :min(_PREFIX_SINK, width)] += _PREFIX_SINK_BOOST
+        destination = selected[row_slice]
+        result = _paged_topk_transform(
+            flat_scores, eligible_lengths[row_slice], page_table[row_slice],
+            topk, None, fast_path=False, out=destination if direct_topk else None,
+        )
+        if not direct_topk:
+            destination.copy_(result)
+    return selected
 
 
 def _get_topk_ragged(
