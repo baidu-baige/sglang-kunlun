@@ -39,9 +39,10 @@ def _remember(engine, lo: int, hi: int) -> None:
     _REGISTERED.setdefault(id(engine), []).append((lo, hi))
 
 
-def _try_register(engine, ptr: int, length: int):
+def _try_register(engine, ptr: int, length: int, register=None):
     try:
-        rc = engine.batch_register([ptr], [length])
+        register = register or engine.batch_register
+        rc = register([ptr], [length])
     except Exception as exc:  # noqa: BLE001
         return exc
     if rc == 0 or rc is None:
@@ -49,7 +50,7 @@ def _try_register(engine, ptr: int, length: int):
     return rc
 
 
-def _register_region(engine, ptr, length, *, align: bool = True) -> bool:
+def _register_region(engine, ptr, length, *, align: bool = True, register=None) -> bool:
     """Register an entire buffer or verify an existing MR contains it."""
     ptr, length = int(ptr), int(length)
     end = ptr + length
@@ -60,7 +61,7 @@ def _register_region(engine, ptr, length, *, align: bool = True) -> bool:
     if align:
         base = ptr - ptr % ALIGNMENT_2M
         span = (end - base + ALIGNMENT_2M - 1) // ALIGNMENT_2M * ALIGNMENT_2M
-        aligned_rc = _try_register(engine, base, span)
+        aligned_rc = _try_register(engine, base, span, register)
         if aligned_rc == 0 or aligned_rc is None:
             return True
         if (base, span) == (ptr, length):
@@ -70,7 +71,7 @@ def _register_region(engine, ptr, length, *, align: bool = True) -> bool:
             )
             return False
 
-    exact_rc = _try_register(engine, ptr, length)
+    exact_rc = _try_register(engine, ptr, length, register)
     ok = exact_rc == 0 or exact_rc is None
     if exact_rc == _MC_RC_OVERLAPPED:
         ok = _covered(engine, ptr, end)
@@ -81,6 +82,69 @@ def _register_region(engine, ptr, length, *, align: bool = True) -> bool:
             ptr, length, aligned_rc, exact_rc, ok,
         )
     return ok
+
+
+class _KunlunRegistrationEngine:
+    """Track actual MR bases while MooncakeTransport keeps logical addresses."""
+
+    def __init__(self, engine, host_aux):
+        """Wrap registration calls and delegate other operations to the engine."""
+        self._engine = engine
+        self._host_aux = host_aux
+        self._logical_ranges = {}
+
+    def __getattr__(self, name):
+        """Delegate transfer and session methods to the original engine."""
+        return getattr(self._engine, name)
+
+    def batch_register(self, ptrs, lengths):
+        """Register buffers individually and retain their covering MR ranges."""
+        # The framework wrapper tolerates overlap without checking coverage.
+        # Use the native return code so -7 is accepted only for a known range.
+        register = self._engine.engine.batch_register_memory
+        regions = sorted(zip(ptrs, lengths), key=lambda region: region not in self._host_aux)
+        added = []
+        try:
+            for ptr, length in regions:
+                if ptr in self._logical_ranges:
+                    continue
+                if not _register_region(
+                    self, ptr, length, align=(ptr, length) not in self._host_aux,
+                    register=register,
+                ):
+                    raise RuntimeError(f"Mooncake could not register buffer at {ptr:#x}")
+                covering = next(
+                    region for region in _REGISTERED[id(self)]
+                    if region[0] <= ptr and ptr + length <= region[1]
+                )
+                self._logical_ranges[ptr] = covering
+                added.append(ptr)
+        except Exception:
+            self.batch_deregister(added)
+            raise
+
+    def batch_deregister(self, ptrs):
+        """Release physical MRs when their last logical buffer is gone."""
+        removed = {
+            ptr: self._logical_ranges[ptr]
+            for ptr in ptrs if ptr in self._logical_ranges
+        }
+        remaining = {
+            region for ptr, region in self._logical_ranges.items() if ptr not in removed
+        }
+        released = set(removed.values()) - remaining
+        if released:
+            rc = self._engine.batch_deregister(sorted({lo for lo, _ in released}))
+            if rc not in (0, None):
+                return rc
+            _REGISTERED[id(self)] = [
+                region for region in _REGISTERED[id(self)] if region not in released
+            ]
+        for ptr in removed:
+            del self._logical_ranges[ptr]
+        if not self._logical_ranges:
+            _REGISTERED.pop(id(self), None)
+        return 0
 
 
 @plugin_hook(
@@ -102,6 +166,12 @@ def register_buffer_to_engine_kunlun(self):
     host_aux = set()
     if envs.SGLANG_MOONCAKE_CUSTOM_MEM_POOL.get() != "INTRA_NODE_NVLINK":
         host_aux = set(zip(self.kv_args.aux_data_ptrs, self.kv_args.aux_data_lens))
+    if hasattr(self, "_kv_args_registrations"):
+        if not isinstance(self.transport._engine, _KunlunRegistrationEngine):
+            self.transport._engine = _KunlunRegistrationEngine(self.engine, host_aux)
+        self.transport.register_all(self._kv_args_registrations())
+        return
+
     regions = self._registerable_regions()
     regions = sorted(regions, key=lambda region: region not in host_aux)
     ok = sum(

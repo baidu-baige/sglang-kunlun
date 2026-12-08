@@ -23,6 +23,18 @@ MODE_VERIFY = 1
 MM_PAD_SHIFT_VALUE = 1_000_000
 
 
+def host_engram_replication() -> Optional[str]:
+    """Return the configured CPU table layout for either SGLang API."""
+    legacy = getattr(envs, "SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE", None)
+    if legacy is not None:
+        return envs.SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT.get() if legacy.get() else None
+
+    from sglang.srt.runtime_context import get_exec
+
+    config = get_exec().offload.engram_config
+    return config.replication if config is not None and config.placement == "cpu" else None
+
+
 def _stage_enabled() -> bool:
     """Return True when EngramConfig places a per-node shared table on CPU."""
     if os.environ.get("SGLANG_KUNLUN_ENGRAM_STAGE", "1").strip().lower() in (
@@ -31,16 +43,7 @@ def _stage_enabled() -> bool:
         "no",
     ):
         return False
-    try:
-        cfg = get_exec().offload.engram_config
-    except Exception:
-        return False
-    if cfg is None:
-        return False
-    return (
-        cfg.placement == EngramPlacement.CPU
-        and cfg.replication == EngramReplication.PER_NODE
-    )
+    return host_engram_replication() in ("shared", "per_node")
 
 
 class EngramHostStager:
