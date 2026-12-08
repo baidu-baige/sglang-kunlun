@@ -93,6 +93,9 @@ _PAGED_TOPK_FUSED_DISABLED = False
 _PAGED_TOPK_SELFCHECK_DONE = False
 _MIRROR_COALESCE_LOGGED = False
 
+_DSA_GATHER_MULTISTREAM_ENV = "XPU_DSA_USE_GATHER_MULTISTREAM"
+_DSA_GATHER_STREAMS: dict[torch.device, tuple[torch.cuda.Stream, torch.cuda.Stream]] = {}
+
 
 def _mark_fused_disabled(reason):
     """Disable the fused path for good and log why."""
@@ -112,6 +115,114 @@ def _capturing() -> bool:
         return bool(get_is_capture_mode())
     except Exception:  # noqa: BLE001
         return False
+
+
+def _gather_multistream_enabled() -> bool:
+    """Return whether XPU_DSA_USE_GATHER_MULTISTREAM is enabled.
+
+    libxops_blocks only allocates the 90 MiB L3 buffer when the env var is
+    literally "1", whereas XFA parses other truthy strings such as "true".
+    Reject ambiguous values so the two layers never disagree.
+    """
+    val = os.environ.get(_DSA_GATHER_MULTISTREAM_ENV)
+    if val is None or val == "" or val.lower() in ("0", "false"):
+        return False
+    if val == "1":
+        return True
+    raise RuntimeError(
+        f"{_DSA_GATHER_MULTISTREAM_ENV}={val!r} is unsupported: "
+        "set '1' to enable dual-stream gather or '0'/unset to disable."
+    )
+
+
+def _get_dsa_gather_streams(device: torch.device):
+    """Return a cached pair of distinct non-default streams for gather/SDNN overlap."""
+    streams = _DSA_GATHER_STREAMS.get(device)
+    if streams is None:
+        main_stream = torch.cuda.Stream(device=device)
+        side_stream = torch.cuda.Stream(device=device)
+        main_handle = main_stream.cuda_stream
+        side_handle = side_stream.cuda_stream
+        if main_handle == 0 or side_handle == 0 or main_handle == side_handle:
+            raise RuntimeError(
+                "sparse_prefill_fwd_opt multistream requires two distinct non-default "
+                f"streams, got main_stream={main_handle}, side_stream={side_handle} "
+                "(check XPU_USE_DEFAULT_CTX)."
+            )
+        streams = (main_stream, side_stream)
+        _DSA_GATHER_STREAMS[device] = streams
+    return streams
+
+
+def sparse_prefill_fwd_opt_kunlun(
+    q: torch.Tensor,
+    kv: torch.Tensor,
+    indices: torch.Tensor,
+    out: torch.Tensor,
+    max_logits: torch.Tensor,
+    lse: torch.Tensor,
+    sm_scale: float,
+    *,
+    qlod_cpu: Optional[torch.Tensor] = None,
+    qlod_xpu: Optional[torch.Tensor] = None,
+    kvlod_cpu: Optional[torch.Tensor] = None,
+    kvlod_xpu: Optional[torch.Tensor] = None,
+    is_causal: bool = True,
+    op=None,
+):
+    """Call ``kunlun_ops.sparse_prefill_fwd_opt``, bridging dual streams when enabled.
+
+    When ``XPU_DSA_USE_GATHER_MULTISTREAM=1``, XFA unconditionally enters the
+    producer-consumer dual-stream kernel (Cluster KV gather on ``main_stream``
+    and SDNN attention on ``side_stream``), so every call in the process must
+    run on two distinct non-default streams and satisfy XFA's preconditions.
+    """
+    native_op = kunlun_ops.sparse_prefill_fwd_opt if op is None else op
+    call_kwargs = dict(
+        q=q,
+        kv=kv,
+        indices=indices,
+        out=out,
+        max_logits=max_logits,
+        lse=lse,
+        sm_scale=sm_scale,
+        is_causal=is_causal,
+        qlod_cpu=qlod_cpu,
+        qlod_xpu=qlod_xpu,
+        kvlod_cpu=kvlod_cpu,
+        kvlod_xpu=kvlod_xpu,
+    )
+    if not _gather_multistream_enabled():
+        return native_op(**call_kwargs)
+
+    if _capturing():
+        raise RuntimeError(
+            f"{_DSA_GATHER_MULTISTREAM_ENV}=1 is incompatible with CUDA/XPU Graph "
+            "capture (libxops_blocks performs xpu_malloc/xpu_wait/xpu_free per call)."
+        )
+
+    topk = int(indices.shape[-1])
+    if topk % 2 != 0:
+        raise RuntimeError(
+            f"sparse_prefill_fwd_opt multistream requires even topk, got {topk}."
+        )
+
+    main_stream, side_stream = _get_dsa_gather_streams(q.device)
+    caller_stream = torch.cuda.current_stream(q.device)
+
+    main_stream.wait_stream(caller_stream)
+    side_stream.wait_stream(main_stream)
+    try:
+        with torch.cuda.stream(main_stream):
+            rc = native_op(**call_kwargs, side_stream=side_stream.cuda_stream)
+    finally:
+        for tensor in (q, kv, indices, out, max_logits, lse, qlod_xpu, kvlod_xpu):
+            if isinstance(tensor, torch.Tensor) and tensor.is_cuda:
+                tensor.record_stream(main_stream)
+                tensor.record_stream(side_stream)
+        main_stream.wait_stream(side_stream)
+        caller_stream.wait_stream(main_stream)
+    return rc
 
 
 def _selfcheck_fused(dst, score, lengths, src_page_table, topk, cu_seqlens_q):
@@ -1054,7 +1165,7 @@ class KunlunDSAAttnBackend(DeepseekSparseAttnBackend):
             kv_lod = metadata.dsa_cu_seqlens_k
             kv_lod_cpu = metadata.dsa_cu_seqlens_k_cpu
 
-        kunlun_ops.sparse_prefill_fwd_opt(
+        rc = sparse_prefill_fwd_opt_kunlun(
             q=q_all,
             kv=kv_cache.contiguous().view(-1, kv_cache.size(-1)),
             indices=page_table_1.unsqueeze(1),
@@ -1068,6 +1179,8 @@ class KunlunDSAAttnBackend(DeepseekSparseAttnBackend):
             kvlod_cpu=kv_lod_cpu,
             kvlod_xpu=kv_lod,
         )
+        if isinstance(rc, int) and rc != 0:
+            raise RuntimeError(f"sparse_prefill_fwd_opt failed with status {rc}")
 
         # Defensive: replace NaN with 0 (e.g. when kv_lod has 0-length padding)
         o_ = torch.nan_to_num(o_, nan=0.0)

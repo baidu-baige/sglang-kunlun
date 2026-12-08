@@ -37,7 +37,12 @@ from .kunlun_deepseek_v4_backend import (
     KunlunDeepseekV4MultiStepBackend,
     KunlunDSV4AttnMetadata,
 )
-from .kunlun_nsa_backend import KunlunDSAAttnBackend, _capturing, _cp_rowwise_split
+from .kunlun_nsa_backend import (
+    KunlunDSAAttnBackend,
+    _capturing,
+    _cp_rowwise_split,
+    sparse_prefill_fwd_opt_kunlun,
+)
 from .nsa.kunlun_dsa_indexer import _align_rows_to_q, _live_row_index
 
 if TYPE_CHECKING:
@@ -286,13 +291,20 @@ class KunlunErnie55MlaAttnBackend(KunlunDSAAttnBackend):
                 )
                 q_lod = metadata.cum_q_lod if packed_generation else metadata.cu_seqlens_q
                 kv_lod_cpu, kv_lod = metadata.cu_seqlens_k_cpu, metadata.cu_seqlens_k
-            rc = self._native_packed_mla(
-                q, kv, indices.unsqueeze(1), out, maximum, lse, layer.scaling,
+            rc = sparse_prefill_fwd_opt_kunlun(
+                q=q,
+                kv=kv,
+                indices=indices.unsqueeze(1),
+                out=out,
+                max_logits=maximum,
+                lse=lse,
+                sm_scale=layer.scaling,
                 qlod_cpu=q_lod_cpu,
                 qlod_xpu=q_lod,
                 kvlod_cpu=kv_lod_cpu,
                 kvlod_xpu=kv_lod,
                 is_causal=True,
+                op=self._native_packed_mla,
             )
             kernel = "sparse_prefill_fwd_opt"
         if isinstance(rc, int) and rc != 0:
