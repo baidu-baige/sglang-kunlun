@@ -587,3 +587,130 @@ def ernie55_expert_location_model_config_kunlun(original_fn, model_config):
         num_logical_experts=hf_config.n_routed_experts,
         num_groups=None,
     )
+# ---------------------------------------------------------------------------
+# Prefill breakable CUDA graph: where the graph has to break.
+#
+# The HCA/DSA attention bodies cannot be captured on XPU at all (capture ends in
+# "unrecognized error code"), so they stay eager breaks. The MLA layers need one
+# step more: capturing their pre-attention segment (the fused qkv/MQA
+# projections) lets startup pass, but the first replay after the previous MoE
+# break faults inside that XPU GEMM. Breaking at the layer boundary instead
+# keeps the whole MLA forward between two captured segments.
+#
+# The result is copied into a module-owned buffer: a graph-pool output would be
+# reused by the next captured segment while the tail of this layer still reads
+# it.
+# ---------------------------------------------------------------------------
+def _ernie_mla_forward_bcg_impl(
+    original, self, positions, hidden_states, forward_batch, zero_allocator, out
+):
+    out.copy_(original(self, positions, hidden_states, forward_batch, zero_allocator))
+
+
+_ernie_mla_forward_eager = None
+
+
+def _get_ernie_mla_forward_eager():
+    global _ernie_mla_forward_eager
+    if _ernie_mla_forward_eager is None:
+        from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+            eager_on_graph,
+        )
+
+        _ernie_mla_forward_eager = eager_on_graph(True)(_ernie_mla_forward_bcg_impl)
+    return _ernie_mla_forward_eager
+
+
+def _bcg_mla_output_buffer(self, hidden_states):
+    """The layer's output buffer, kept outside the graph pool.
+
+    Only the newest row count is retained: a long-lived process would otherwise
+    keep one activation-sized buffer per row count it ever saw, per layer.
+    """
+    cache = getattr(self, "_bcg_mla_out_cache", None)
+    if cache is None:
+        cache = self._bcg_mla_out_cache = {}
+    key = (int(hidden_states.shape[0]), hidden_states.dtype, str(hidden_states.device))
+    buf = cache.get(key)
+    if buf is None:
+        buf = torch.empty_like(hidden_states)
+        cache.clear()
+        cache[key] = buf
+    return buf
+
+
+@plugin_hook(
+    "sglang.srt.models.ernie55.Ernie5_5MlaAttention.forward",
+    type=HookType.AROUND,
+)
+def ernie_mla_forward_bcg_kunlun(
+    original, self, positions, hidden_states, forward_batch, zero_allocator
+):
+    """Run the whole MLA layer (projections + DSA attention) as an eager break.
+
+    Only for the non-CP DP body: under CP the layer geometry is already owned by
+    the CP prefill path and this break would fight it. A zero-row call (idle DP
+    rank) stays inside the graph so it can still take part in the a2a.
+
+    Args:
+        original: upstream ``Ernie5_5MlaAttention.forward``.
+        self: the MLA layer module.
+        positions: token positions for this forward.
+        hidden_states: layer input.
+        forward_batch: the replay batch.
+        zero_allocator: upstream's zero-filled allocator.
+
+    Returns:
+        The layer output, either upstream's tensor or a copy in this module's
+        buffer outside the graph pool.
+    """
+    from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+        is_in_breakable_cuda_graph,
+    )
+    from sglang.srt.runtime_context import get_parallel
+
+    if (
+        is_in_breakable_cuda_graph()
+        and getattr(get_parallel(), "attn_cp_size", 1) == 1
+        and hidden_states.shape[0] > 0
+    ):
+        out = _bcg_mla_output_buffer(self, hidden_states)
+        _get_ernie_mla_forward_eager()(
+            original,
+            self,
+            positions,
+            hidden_states,
+            forward_batch,
+            zero_allocator,
+            out,
+        )
+        return out
+    return original(self, positions, hidden_states, forward_batch, zero_allocator)
+
+
+@plugin_hook(
+    "sglang_kunlun.hooks.layers.attention.kunlun_ernie55_backend."
+    "KunlunErnie55MlaAttnBackend._forward_windowed_sparse_mla",
+    type=HookType.AROUND,
+)
+def _skip_windowed_sparse_mla_in_bcg_kunlun(
+    original_fn, self, q, kv_cache, slots, layer, forward_batch, attn_sink
+):
+    """Keep the prefill breakable-graph path on the plain sparse-prefill kernel.
+
+    The windowed/packed sparse-MLA path was added upstream to cut DSA indexer
+    memory. It refuses the whole breakable-graph scope (its ``_use_packed_prefill``
+    requires ``not _capturing()``, and ``get_is_capture_mode()`` stays True for
+    capture *and* replay), and forcing it through anyway costs 46% input
+    throughput at 64K/c8 (15.8K vs 29.2K tok/s). Returning None lets
+    ``KunlunDSAAttnBackend.forward_extend`` fall through to its original
+    ``sparse_prefill_fwd_opt`` call, which is what the prefill graph was
+    validated against. Decode and TARGET_VERIFY keep the windowed path.
+    """
+    from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+        is_in_breakable_cuda_graph,
+    )
+
+    if is_in_breakable_cuda_graph() and forward_batch.forward_mode.is_extend():
+        return None
+    return original_fn(self, q, kv_cache, slots, layer, forward_batch, attn_sink)

@@ -17,7 +17,7 @@ import contextlib
 import dataclasses
 import logging
 import os
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Optional
 
 import torch
 
@@ -51,6 +51,7 @@ from .nsa.kunlun_dsa_indexer import (
     _live_row_index,
     paged_topk_chunk_rows,
 )
+
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -592,14 +593,68 @@ class KunlunErnie55AttnBackend(KunlunDeepseekV4AttnBackend):
     def init_forward_metadata_for_breakable_cuda_graph_capture(
         self, forward_batch: "ForwardBatch"
     ):
-        """Reject breakable prefill CUDA graphs.
+        """Build HCA metadata with the captured-metadata contract, and rebuild
+        the MLA sub-backend's metadata eagerly.
 
-        The MLA layers' metadata would not be refreshed on replay (base
-        ``Ernie5_5AttnBackend`` raises the same way).
+        The HCA path needs ``use_prefill_cuda_graph=True`` so its compression
+        metadata is shaped by the captured out_cache_loc bucket (DSV4's BCG
+        contract). The MLA sub-backend has no captured-metadata contract, but
+        its attention/indexer are eager BCG breaks, so freshly built metadata
+        is exactly what replay reads.
         """
-        raise NotImplementedError(
-            "ERNIE 5.5 Flash does not support breakable prefill CUDA graphs"
+        metadata = super().init_forward_metadata_for_breakable_cuda_graph_capture(
+            forward_batch
         )
+        self._dispatch_sub("init_forward_metadata", forward_batch)
+        return metadata
+
+    def prepare_forward_metadata_for_breakable_cuda_graph_replay(
+        self,
+        capture_metadata,
+        forward_batch: "ForwardBatch",
+        *,
+        static_forward_batch=None,
+    ) -> None:
+        """Refresh the HCA metadata in place, rebuild the MLA metadata eagerly."""
+        super().prepare_forward_metadata_for_breakable_cuda_graph_replay(
+            capture_metadata,
+            forward_batch,
+            static_forward_batch=static_forward_batch,
+        )
+        replay_batch = (
+            static_forward_batch if static_forward_batch is not None else forward_batch
+        )
+        # One int32 seq_lens mirror per step, not per layer: the attention body
+        # reads it 43 times per step and the values cannot change inside a step.
+        try:
+            from sglang_kunlun.hooks.layers.attention.kunlun_deepseek_v4_backend import (
+                bump_seqlens_epoch,
+            )
+
+            bump_seqlens_epoch(replay_batch)
+        except (AssertionError, AttributeError, ImportError, RuntimeError, ValueError):
+            # Without the epoch the mirror falls back to copying per attention
+            # call (correct, just slower) -- say so instead of failing silently.
+            logger.warning(
+                "[bcg] seq_lens mirror epoch not bumped; falling back to a "
+                "per-layer copy",
+                exc_info=True,
+            )
+        self._dispatch_sub("init_forward_metadata", replay_batch)
+
+    def get_indexer_metadata(
+        self, layer_id: int, forward_batch: "ForwardBatch"
+    ) -> Optional[Any]:
+        """Resolve the MLA layers' indexer metadata through the DSA sub-backend.
+
+        Within a breakable prefill graph the indexer runs as an eager break, so
+        the forward context carries this top-level backend rather than the
+        sub-backend ``mla_layer_context`` published on the eager path. The HCA
+        path never asks this method for its (separate) indexer.
+        """
+        if self.mla_attn_backend is None:
+            return None
+        return self.mla_attn_backend.get_indexer_metadata(layer_id, forward_batch)
 
     def shared_read_ends(self, fm):
         """Return the later read end of the HCA path and the MLA sub-backend."""

@@ -53,6 +53,32 @@ def _ernie_eager_prefill(original_fn, self, forward_batch, *args, **kwargs):
 
 
 @plugin_hook(
+    "sglang.srt.model_executor.runner.prefill_cuda_graph_runner.PrefillCudaGraphRunner._run_forward",
+    type=HookType.AROUND,
+)
+def _ernie_prefill_graph_prenorm(original_fn, self, forward_batch, *args, **kwargs):
+    """Scope the XDLL prenorm for the *prefill CUDA graph* path.
+
+    ``_ERNIE_XDLL_PRENORM`` used to be set only by ``EagerRunner._execute_extend``
+    and by the decode/verify hook, so a prefill that runs through
+    ``PrefillCudaGraphRunner`` (warmup + capture) recorded the torch fallback
+    prenorm for every mHC block: cast to fp32 + square/reduce/sqrt/reciprocal +
+    an fp32 GEMM + mul, ~16 kernels per layer instead of the single fused
+    ``hc_mix_stats_fast``.  Measured at 64K/c8 that is +77 ms/step, i.e. most of
+    the BCG-vs-eager regression.
+
+    Unconditional: the flag is exactly as valid here as on the eager path, and a
+    graph that captured the fallback would replay the slower arithmetic for the
+    life of the process.
+    """
+    token = _ERNIE_XDLL_PRENORM.set(True)
+    try:
+        return original_fn(self, forward_batch, *args, **kwargs)
+    finally:
+        _ERNIE_XDLL_PRENORM.reset(token)
+
+
+@plugin_hook(
     "sglang.srt.models.ernie55.Ernie5_5_MoeForCausalLM.forward",
     type=HookType.AROUND,
 )
@@ -176,6 +202,7 @@ def _row_rms_recip(x: torch.Tensor, eps: float) -> torch.Tensor:
 
 
 # ------------------------------------------------------------------ stage 1-2
+
 def _prenorm_gemm(
     x_flat: torch.Tensor, w_f32: torch.Tensor, eps: float
 ) -> Optional[torch.Tensor]:

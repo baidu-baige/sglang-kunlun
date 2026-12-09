@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from typing import Dict, List, Literal, Optional, Tuple
 
+import contextlib
+import contextvars
 import functools
 import inspect
 import logging
@@ -321,6 +323,60 @@ def _hybrid_trace_before(arguments, layer_id, context):
 def _hybrid_trace_after(record, arguments, rc):
     """No diagnostic synchronization or tensor inspection in production."""
     return None
+
+
+_PREFILL_KV_LENS_CACHE = {}
+
+
+def _seq_lens_i32(forward_batch, batch_size: int, device):
+    """Cast prefill seq_lens to int32 without a replay-time D2D copy.
+
+    torch_xmlir's eager copy kernel fails for a graph-pool ``seq_lens`` slice
+    during non-CP BCG replay (``copy_kernel.cpp`` runtime error), so the replay
+    path copies into a preallocated int32 buffer instead.
+
+    The buffer is refreshed **once per step**, not once per attention call:
+    ``seq_lens`` cannot change inside a forward, and this function runs for every
+    layer.  The runner bumps ``forward_batch._kunlun_seqlens_epoch`` in its
+    per-step replay prep, which is what makes the copy once-per-step; a batch
+    without an epoch copies on every call.
+    """
+    if not is_in_breakable_cuda_graph():
+        return forward_batch.seq_lens[:batch_size].to(torch.int32)
+    key = (str(forward_batch.seq_lens.device), int(batch_size))
+    epoch = getattr(forward_batch, _KUNLUN_SEQLENS_EPOCH_ATTR, None)
+    entry = _PREFILL_KV_LENS_CACHE.get(key)
+    if epoch is None:
+        # No per-step epoch on this batch (callers outside the ERNIE replay
+        # prep): caching under ``None`` would compare equal forever and hand
+        # back a stale mirror, so copy every time instead.
+        return forward_batch.seq_lens[:batch_size].to(torch.int32)
+    if entry is None or entry[1] != epoch:
+        buf = (
+            torch.empty(batch_size, dtype=torch.int32, device=device)
+            if entry is None
+            else entry[0]
+        )
+        buf.copy_(forward_batch.seq_lens[:batch_size])
+        if len(_PREFILL_KV_LENS_CACHE) >= _PREFILL_KV_LENS_CACHE_MAX and key not in _PREFILL_KV_LENS_CACHE:
+            # Bounded: one mirror per (device, batch size) is all the replay
+            # needs, and a long-lived process must not accumulate them.
+            _PREFILL_KV_LENS_CACHE.clear()
+        _PREFILL_KV_LENS_CACHE[key] = (buf, epoch)
+        return buf
+    return entry[0]
+
+
+_PREFILL_KV_LENS_CACHE_MAX = 16
+
+_KUNLUN_SEQLENS_EPOCH_ATTR = "_kunlun_seqlens_epoch"
+_KUNLUN_SEQLENS_EPOCH = [0]
+
+
+def bump_seqlens_epoch(forward_batch) -> None:
+    """Invalidate the per-step int32 seq_lens mirror (see ``_seq_lens_i32``)."""
+    _KUNLUN_SEQLENS_EPOCH[0] += 1
+    setattr(forward_batch, _KUNLUN_SEQLENS_EPOCH_ATTR, _KUNLUN_SEQLENS_EPOCH[0])
 
 
 _KUNLUN_HYBRID_SEQ_LENS_ATTR = "_kunlun_hybrid_seq_lens_i32"
@@ -1305,6 +1361,40 @@ def _as_packed_out(tensor: torch.Tensor, what: str):
     if tensor.is_contiguous():
         return tensor, None
     return tensor.contiguous(), tensor
+
+
+_ATTN_OUT_BUF = contextvars.ContextVar("kunlun_attn_out_buf", default=None)
+
+
+@contextlib.contextmanager
+def attention_output_buffer(buf: Optional[torch.Tensor]):
+    """Point the compressed-attention kernel at the caller's output buffer.
+
+    ``deepseek_v4_attention_with_output`` gives the backend no output buffer and
+    then copies the returned tensor home (``output[:T].view(ret.shape).copy_``).
+    Under BCG that body runs as an eager break, so the copy is a real 268 MB D2D
+    ``memcpy_1d`` per HCA layer (~0.29 ms x 43 layers per step) that eager
+    execution does not pay. The kernel writes every output element, so the
+    caller's buffer can be its destination and the copy disappears.
+    """
+    token = _ATTN_OUT_BUF.set(buf)
+    try:
+        yield
+    finally:
+        _ATTN_OUT_BUF.reset(token)
+
+
+def _take_attention_out_buffer(q_3d: torch.Tensor) -> Optional[torch.Tensor]:
+    """The caller's buffer reshaped to the kernel output, or None."""
+    buf = _ATTN_OUT_BUF.get()
+    if (
+        buf is None
+        or buf.dtype != q_3d.dtype
+        or not buf.is_contiguous()
+        or buf.numel() != q_3d.numel()
+    ):
+        return None
+    return buf.view(q_3d.shape)
 
 
 def _is_graph_extend_mode(forward_mode) -> bool:
@@ -3411,7 +3501,7 @@ class KunlunDeepseekV4AttnBackend(DeepseekV4AttnBackend):
                 aux = q_lod_cpu, q_lod, kv_lens_cpu, kv_lens
                 self._attention_decode_aux[batch_size] = aux
             q_lod_cpu, q_lod, kv_lens_cpu, kv_lens = aux
-            kv_lens.copy_(forward_batch.seq_lens[:batch_size].to(torch.int32))
+            kv_lens.copy_(_seq_lens_i32(forward_batch, batch_size, device))
             if os.environ.get("DSV4_KUNLUN_DECODE_HOST_KVLEN", "1") == "1":
                 # ``kv_lens_cpu`` previously kept its ``ones`` initial value (only
                 # the device side was backfilled), so
@@ -3477,12 +3567,15 @@ class KunlunDeepseekV4AttnBackend(DeepseekV4AttnBackend):
             if batch_size == 0 or num_queries % batch_size:
                 raise ValueError("cannot derive Kunlun DSV4 extend lengths")
             lengths = [num_queries // batch_size] * batch_size
-        return self._get_extend_lod_aux(
-            device,
-            lengths,
-            num_queries,
-            forward_batch.seq_lens,
-            forward_batch.seq_lens_cpu,
+        batch_size = len(lengths)
+        q_lod_cpu = torch.zeros(batch_size + 1, dtype=torch.int32)
+        if batch_size:
+            torch.cumsum(torch.tensor(lengths, dtype=torch.int32), 0, out=q_lod_cpu[1:])
+        kv_lens = _seq_lens_i32(forward_batch, batch_size, device)
+        kv_lens_cpu = (
+            forward_batch.seq_lens_cpu[:batch_size].to(torch.int32)
+            if forward_batch.seq_lens_cpu is not None
+            else kv_lens.to("cpu", non_blocking=False)
         )
 
     def _get_extend_lod_aux(
@@ -3703,7 +3796,17 @@ class KunlunDeepseekV4AttnBackend(DeepseekV4AttnBackend):
         # TEMP DEBUG: confirm the Kunlun backend forward is really on the call chain.
         if self.mtp_enabled and forward_batch.forward_mode.is_idle():
             return q.new_empty(q.shape[0], q.shape[1], layer.v_head_dim)
-        assert k is v, "DeepseekV4 shares k and v"
+        # A breakable-graph eager break slices k and v separately before the
+        # call, so `is` fails even though they are one storage. Compare the
+        # data pointer instead; the DSV4 path only reads k.
+        if not (
+            v is None
+            or k is v
+            or (k.data_ptr() == v.data_ptr() and k.shape == v.shape)
+        ):
+            # Not an ``assert``: ``python -O`` strips those, and a call that
+            # splits k/v would then silently attend over the wrong KV.
+            raise ValueError("DeepseekV4 shares k and v")
         if save_kv_cache:
             self.store_cache(layer.layer_id, k, forward_batch)
 
@@ -3944,8 +4047,18 @@ class KunlunDeepseekV4AttnBackend(DeepseekV4AttnBackend):
             ).contiguous()
             effective_ratio = compress_ratio
 
-        out = torch.empty_like(q_3d)
-        max_logits = torch.empty(
+        # Explicit shape (not ``zeros_like``): ``zeros_like`` keeps the input's
+        # strides, so a strided ``q_3d`` would hand the vendor op a strided
+        # output. When the caller passed its own buffer (see
+        # ``attention_output_buffer``) both this zero-fill and the copy back
+        # into that buffer vanish; otherwise allocate, which also keeps the
+        # kernel's output contiguous and in place.
+        out = _take_attention_out_buffer(q_3d)
+        if out is None:
+            out = torch.zeros(
+                q_3d.shape, dtype=q_3d.dtype, device=q_3d.device
+            )
+        max_logits = torch.zeros(
             (q_3d.shape[0], q_3d.shape[1]),
             dtype=torch.float32,
             device=q_3d.device,
