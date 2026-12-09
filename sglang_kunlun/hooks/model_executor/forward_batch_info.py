@@ -83,8 +83,8 @@ def _align_global_num_tokens(self) -> None:
     if not _LOGGED_ALIGNMENT:
         _LOGGED_ALIGNMENT = True
         logger.info(
-            "kunlun: mlp-sync token 数按 lcm(attn_tp=%d, tokens/req=%d)=%d 对齐 "
-            "(%s -> %s)",
+            "kunlun: mlp-sync token counts aligned to lcm(attn_tp=%d, tokens/req=%d)"
+            "=%d (%s -> %s)",
             attn_tp_size,
             per_req,
             align,

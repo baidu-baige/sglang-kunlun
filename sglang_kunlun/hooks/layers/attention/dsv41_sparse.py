@@ -439,3 +439,137 @@ def small_gemm_bf16_dtype_guard_kunlun(original_fn, x, w, out=None):
         return y if y.dtype == x.dtype else y.to(x.dtype)
     y = torch.nn.functional.linear(x.to(w.dtype), w)
     return y if out is None else out.copy_(y)
+
+
+@plugin_hook(
+    "sglang.srt.layers.attention.dsv4.dsv41_sparse.DeepseekV41Compressor.pool_pairs",
+    type=HookType.REPLACE,
+)
+def pool_pairs_kunlun(kv2, score2):
+    """Pool a [n, 2, D] pair into [n, D] without a generic softmax.
+
+    softmax over a 2-long axis is sigmoid(a0 - a1), so the blend is one sigmoid
+    plus a lerp over [n, D] instead of a softmax, multiply and sum over [n, 2, D].
+    Mathematically identical, not bit-identical.
+    """
+    if kv2.ndim != 3 or kv2.shape[1] != 2 or score2.shape[1] != 2:
+        return (kv2 * score2.softmax(dim=1)).sum(dim=1)
+    w0 = torch.sigmoid((score2[:, 0] - score2[:, 1]).float())
+    lo = kv2[:, 1].float()
+    out = lo + (kv2[:, 0].float() - lo) * w0
+    return out.to(kv2.dtype)
+
+
+@plugin_hook(
+    "sglang.srt.layers.attention.deepseek_v4_backend"
+    ".DeepseekV4AttnBackend._low_ratio_compress_torch",
+    type=HookType.AROUND,
+)
+def low_ratio_compress_torch_kunlun(
+    original_fn, self, layer, x, req, pos, projected=None, *, fuse_index_store=False
+):
+    """Blend the ratio-2 pair from the two [n, D] operands directly.
+
+    Only the ratio-2 branch is taken over; everything else defers upstream.
+    Same result as `pool_pairs(stack([partner, cur]), stack([pscore, score]))`
+    with the stack and its strided slice copies removed.
+    """
+    if getattr(layer, "compress_ratio", None) != 2:
+        return original_fn(
+            self, layer, x, req, pos, projected, fuse_index_store=fuse_index_store
+        )
+    num_tokens = pos.shape[0]
+    if not num_tokens:
+        return
+    core = self.forward_metadata.core_metadata
+    kv, score = projected if projected is not None else layer.compressor.project(x)
+    partner_kv, partner_score = self._low_ratio_pair_partners(
+        layer_id=layer.layer_id,
+        kv=kv,
+        score=score,
+        req=req,
+        pos=pos,
+        pad=core.raw_out_loc[:num_tokens] == 0,
+    )
+    # softmax over a 2-long axis is sigmoid of the difference; upstream stacks
+    # partner at index 0 and the current token at index 1.
+    w = torch.sigmoid((partner_score - score).float())
+    cur = kv.float()
+    pooled = (cur + (partner_kv.float() - cur) * w).to(kv.dtype)
+    group_pos = torch.where(pos % 2 == 1, pos - 1, pos)
+    out_loc = core.c2_out_loc[:num_tokens]
+    slots = torch.where(out_loc >= 0, out_loc, torch.zeros_like(out_loc))
+    self._low_ratio_write_group(
+        layer, pooled, slots, group_pos, fuse_index_store=fuse_index_store
+    )
+
+
+_LOGGED_FUSED_LOW_RATIO: set = set()
+
+
+def _fused_low_ratio_enabled() -> bool:
+    """Fused low-ratio compress is on by default, decode side only.
+
+    The fused ops implement decode / target-verify only; a prefill worker that
+    turned them on would reach ``c2_prefill_norm_rope_store``, which has no
+    implementation and raises. Keep prefill on the decomposed path even when
+    the switch keeps its default.
+    """
+    enabled = os.environ.get(
+        "SGLANG_OPT_USE_FUSED_LOW_RATIO_COMPRESS", "1"
+    ).strip().lower() in ("1", "true", "yes", "on")
+    if not enabled:
+        return False
+    try:
+        from sglang_kunlun.compat import server_arg
+
+        mode = str(server_arg("disaggregation_mode", None) or "null")
+    except Exception:  # unpublished runtime / non-server context
+        mode = "null"
+    return mode != "prefill"
+
+
+@plugin_hook(
+    "sglang.srt.layers.attention.dsv4.dsv41_sparse.DeepseekV41Compressor.__init__",
+    type=HookType.AROUND,
+)
+def dsv41_compressor_init_fused_kunlun(original_fn, self, *args, **kwargs):
+    """Force ``fused_compress`` on when the fused low-ratio path is enabled.
+
+    ``use_fused_compress`` otherwise comes from ``fused_low_ratio_compress_supported()``,
+    which requires sm100 and is therefore always False on Kunlun. Injecting the
+    flag at construction (not at call time) keeps the two things it controls in
+    sync: the ratio-2 weight layout becomes a single ``wkv_gate`` (the loader
+    concatenates the checkpoint's ``wkv``/``wgate``), and the runtime branches to
+    ``_low_ratio_compress_fused``.
+
+    Default off: with the env var unset this hook is a no-op and the decomposed
+    torch path stays in place.
+    """
+    global _LOGGED_FUSED_LOW_RATIO
+    enabled = _fused_low_ratio_enabled()
+    # Experiment/rollback knob: keep ratio-1 (c1) on the decomposed path while
+    # ratio-2 stays fused. c1 is the only op needing a per-step fp16->bf16 cast.
+    skip_ratio1 = os.environ.get(
+        "SGLANG_KUNLUN_FUSED_SKIP_RATIO1", "0"
+    ).strip().lower() in ("1", "true", "yes", "on")
+    ratio_arg = kwargs.get("compress_ratio")
+    if ratio_arg is None and len(args) >= 3:
+        ratio_arg = args[2]
+    if enabled and "fused_compress" not in kwargs:
+        kwargs["fused_compress"] = False if (skip_ratio1 and ratio_arg == 1) else True
+    result = original_fn(self, *args, **kwargs)
+    # Log after __init__ ran: compress_ratio / use_fused_compress only exist now.
+    # One line per compress_ratio so ratio-1 and ratio-2 both show up.
+    ratio = getattr(self, "compress_ratio", None)
+    if ratio not in _LOGGED_FUSED_LOW_RATIO:
+        _LOGGED_FUSED_LOW_RATIO.add(ratio)
+        logger.warning(
+            "[kunlun] low-ratio compressor ratio=%s env=%s -> "
+            "use_fused_compress=%s use_fused_gate=%s",
+            ratio,
+            "ON" if enabled else "OFF",
+            getattr(self, "use_fused_compress", None),
+            getattr(self, "use_fused_gate", None),
+        )
+    return result

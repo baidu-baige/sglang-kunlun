@@ -18,29 +18,27 @@ def _enable_kunlun_attention_choice(module) -> None:
     try:
         annotations = module.ServerArgs.__annotations__
         raw_annotation = annotations["kv_cache_dtype"]
-        # dsv4.1 把这个字段声明成 `Annotated[str, Arg(choices=[...])]`，老版本是字符串化
-        # 的 `Literal[...]`。argparse 读的是前者的列表，所以往那里追加；`Arg` 可能是
-        # frozen dataclass，就地改列表可以避免重新赋值属性。
-        appended = False
-        for meta in getattr(raw_annotation, "__metadata__", ()) or ():
-            choices = getattr(meta, "choices", None)
-            if isinstance(choices, list):
-                if "fp16" not in choices:
-                    choices.append("fp16")
-                appended = True
-        if not appended and isinstance(raw_annotation, str):
-            choices_start = raw_annotation.find("choices=[")
-            choices_end = raw_annotation.find("]", choices_start)
-            if (
-                choices_start >= 0
-                and choices_end > choices_start
-                and "'fp16'" not in raw_annotation[choices_start:choices_end]
-            ):
-                annotations["kv_cache_dtype"] = (
-                    raw_annotation[:choices_end]
-                    + ", 'fp16'"
-                    + raw_annotation[choices_end:]
-                )
+        extra_dtypes = ("fp16", "int8")
+        for dtype in extra_dtypes:
+            for meta in getattr(raw_annotation, "__metadata__", ()) or ():
+                choices = getattr(meta, "choices", None)
+                if isinstance(choices, list):
+                    if dtype not in choices:
+                        choices.append(dtype)
+                    appended = True
+            if not appended and isinstance(raw_annotation, str):
+                choices_start = raw_annotation.find("choices=[")
+                choices_end = raw_annotation.find("]", choices_start)
+                if (
+                    choices_start >= 0
+                    and choices_end > choices_start
+                    and f"'{dtype}'" not in raw_annotation[choices_start:choices_end]
+                ):
+                    annotations["kv_cache_dtype"] = (
+                        raw_annotation[:choices_end]
+                        + f", '{dtype}'"
+                        + raw_annotation[choices_end:]
+                    )
     except Exception:
         pass
 

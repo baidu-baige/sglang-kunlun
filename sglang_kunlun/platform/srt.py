@@ -163,9 +163,7 @@ class KunlunSRTPlatform(KunlunDeviceMixin, SRTPlatform):
                         original(args, model_arch)
                         return
 
-                    if requested_kv_dtype == "fp16":
-                        # `_deepseek_v4_kv_cache_dtype` 只接受 fp8_e4m3/bfloat16，
-                        # 先把 fp16 藏起来，跑完再声明回去。
+                    if requested_kv_dtype in ("fp16", "int8"):
                         declare_resolution(
                             args,
                             "kunlun_compressed",

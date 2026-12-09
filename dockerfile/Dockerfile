@@ -36,19 +36,20 @@ ARG DEBIAN_FRONTEND=noninteractive
 
 # Kunlun artifacts. Keep the versions aligned with the Kunlun release notes:
 # https://ku.baidu-int.com/knowledge/HFVrC7hq1Q/BeQck0ZK7s/wsEROHhNNf/_mpWzFJuSciXhX
-ARG XRE_ADDR=https://klx-sdk-release-public.su.bcebos.com/xre/kl3-release/5.45.0.0/peermem/xre-Linux-x86_64-5.45.0.0.tar.gz
+ARG XRE_ADDR=https://klx-sdk-release-public.su.bcebos.com/xre/kl3-release/5.49.0.0/peermem/xre-Linux-x86_64-5.49.0.0.tar.gz
 ARG XCCL_ADDR=https://su.bcebos.com/v1/klx-sdk-release-public/xccl/release/3.1.8.1/xccl_Linux_x86_64_cuda12.tar.gz
-ARG XDLL_ADDR=https://aihc-private-hcd.bj.bcebos.com/zhangchi/xdll/xdll_ops-1.0.0%2B8bf033d.torch29-cp312-cp312-linux_x86_64.whl
-ARG XPYTORCH_ADDR=https://klx-sdk-release-public.su.bcebos.com/kunlun2jituan/20260930/xpytorch-cp312-torch290-ubuntu2004-x64.run
-ARG KUNLUN_OPS_ADDR=https://klx-sdk-release-public.su.bcebos.com/shiguangyong/zhiban/1109/kunlun_ops-0.1.277%2B6eb1aa78-cp312-cp312-linux_x86_64.whl
+ARG XDLL_ADDR=http://aihc-private-hcd.bj.bcebos.com/xdll_release/kl3/torch29_cp312/20261123_185840/xdll_ops-1.0.0+da9d995.torch29-cp312-cp312-linux_x86_64.whl
+ARG XPYTORCH_ADDR=https://klx-sdk-release-public.su.bcebos.com/kunlun2jituan/20261123/xpytorch-cp312-torch290-ubuntu2004-x64.run
+ARG KUNLUN_OPS_ADDR=https://aihc-private-hcd.bj.bcebos.com/zhouzhengsen/tmp_kunlun_ops/kunlun_ops-0.1.288%2B6c7e920d-cp312-cp312-linux_x86_64.whl
 ARG CHEN_OPS_ADDR=https://aihc-private-hcd.bj.bcebos.com/zhz/chen_ops-0.2.0%2Bflashmla.20261028-cp312-cp312-linux_x86_64.whl
-ARG XSPEEDGATE_OPS_ADDR=http://aihc-private-hcd.bj.bcebos.com/xspeedgate_release/torch29-cp312/20261111_212326/xspeedgate_ops-1.7.0+5711265.torch29-cp312-cp312-linux_x86_64.whl
-ARG COCOPOD_ADDR=https://aihc-private-hcd.bj.bcebos.com/zhz/cocopod-1.7.0%2Bf98939a.torch29.dev-cp312-cp312-linux_x86_64.whl
+ARG XSPEEDGATE_OPS_ADDR=https://aihc-private-hcd.bj.bcebos.com/xspeedgate_release/torch29-cp312-xpy38/20261130_102739/xspeedgate_ops-1.7.0%2B21d7e64.torch29-cp312-cp312-linux_x86_64.whl
 ARG DEEPEP_ADDR=https://klx-sdk-release-public.su.bcebos.com/xccl/release/3.2.8.0/deep_ep-cp312-cp312-linux_x86_64_cuda12.tar.gz
 ARG XMOONCAKE_ADDR=https://aihc-private-hcd.bj.bcebos.com/tangshiwen/kvcache/mooncake_transfer_engine-0.3.12.post1-cp312-cp312-manylinux_2_31_x86_64.whl
+ARG PROTEUS_ADDR=https://klx-sdk-release-public.su.bcebos.com/guoxiaokang/mega_moe/1113situ/proteus-0.1.0-cp312-cp312-linux_x86_64.whl
+
 # hydrax (Hydra): MegaMoE 的融合 MoE 算子。xpytorch 的 .run 里自带一个旧版，
 # 这里要用 daily 包覆盖它，见下面单独那一步。
-ARG HYDRAX_ADDR=https://klx-sdk-release-public.su.bcebos.com/Hydra/daily/20261105/hydrax_py312_torch290.tar.gz
+ARG HYDRAX_ADDR=https://klx-sdk-release-public.su.bcebos.com/guoxiaokang/mega_moe/1113situ/hydrax-0.1.0-cp312-cp312-linux_x86_64.whl
 ARG XTRITON_ADDR=https://su.bcebos.com/v1/klx-sdk-release-public/DS_PD/xtriton/20250624/output.tar.gz
 ARG XFLASH_MLA_ADDR=https://su.bcebos.com/v1/klx-sdk-release-public/DS_PD/flash_mla/20250529/output.tar.gz
 
@@ -146,13 +147,23 @@ RUN set -eux; \
 # Measured: 20s for the whole step with both pinned, 5-10 min without.
 ENV PATH=${VENV}/bin:/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     VIRTUAL_ENV=${VENV}
-ARG UV_INSTALLER_GITHUB_BASE_URL=https://github.com
+ARG UV_VERSION=0.13.9
+ARG UV_DIST_BASE=https://github.com/astral-sh/uv/releases/download
 ARG UV_PYTHON_INSTALL_MIRROR=https://github.com/astral-sh/python-build-standalone/releases/download
 RUN set -eux; \
-    curl -LsSf --retry 5 --retry-delay 5 https://astral.sh/uv/install.sh \
-        | UV_INSTALLER_GITHUB_BASE_URL="${UV_INSTALLER_GITHUB_BASE_URL}" sh; \
+    curl -fsSL --retry 5 --retry-delay 5 -o /tmp/uv.tar.gz \
+        "${UV_DIST_BASE}/${UV_VERSION}/uv-x86_64-unknown-linux-gnu.tar.gz"; \
+    mkdir -p /tmp/uvdist; \
+    tar -xzf /tmp/uv.tar.gz -C /tmp/uvdist --strip-components=1; \
+    test -x /tmp/uvdist/uv; \
+    install -m 0755 /tmp/uvdist/uv /tmp/uvdist/uvx /usr/local/bin/; \
+    rm -rf /tmp/uvdist /tmp/uv.tar.gz; \
+    uv --version; \
     UV_PYTHON_INSTALL_MIRROR="${UV_PYTHON_INSTALL_MIRROR}" \
+    UV_DEFAULT_INDEX="${PIP_INDEX}" \
+    UV_INSECURE_HOST="${PIP_HOST}" \
         uv venv --seed --python 3.12 "${VENV}"; \
+    "${VENV}/bin/pip" -V; \
     rm -rf /root/.cache/uv
 
 # torch must match the xpytorch build (torch 2.9.0).
@@ -277,13 +288,10 @@ RUN set -eux; \
     # URL-install loop. Putting it in the tar loop below makes `tar -xzf`
     # fail with "gzip: stdin has more than one entry".
     for spec in "kunlun_ops=${KUNLUN_OPS_ADDR}" "xspeedgate_ops=${XSPEEDGATE_OPS_ADDR}" \
-                "chen_ops=${CHEN_OPS_ADDR}" "cocopod=${COCOPOD_ADDR}" \
+                "chen_ops=${CHEN_OPS_ADDR}" "proteus=${PROTEUS_ADDR}"\
                 "xdll_ops=${XDLL_ADDR}" "xmooncake=${XMOONCAKE_ADDR}"; do \
         name="${spec%%=*}"; url="${spec#*=}"; \
-        # Install straight from the URL: pip derives the real wheel filename.
-        # Downloading to "${name}.whl" first makes pip reject the archive as
-        # "Invalid wheel filename (wrong number of parts)".
-        pip install --no-deps --retries 5 "${url}"; \
+        pip install --no-deps --force-reinstall --retries 5 "${url}"; \
         echo "${name}=${url}" >> /versions; \
     done; \
     for spec in "deep_ep=${DEEPEP_ADDR}" \
@@ -307,28 +315,31 @@ RUN set -eux; \
     sp="$(python -c 'import sysconfig;print(sysconfig.get_paths()["purelib"])')"; \
     for so in libapiinfer.so libinnerinfer.so; do \
         ln -sf "${sp}/kunlun_ops/${so}" "${sp}/torch_xmlir/${so}"; \
+    done; \
+    # kunlun_ops 0.1.288 起 libxpuapi.so 只是 link/ 下的 ld script，dlopen 用不了。
+    ln -sf "${sp}/kunlun_ops/libxpu_klops_api.so" "${sp}/torch_xmlir/libxpuapi.so"; \
+    # 临时过渡：补齐 kunlun_ops 目录下的 JIT 工具链。
+    # kunlun_ops 的 libxpujitc_cudnn_xblas.so 用 RUNPATH=$ORIGIN 找编译器，即
+    # 要求 clang / ld.lld / *_builtins_p800.enc 与它同目录；但 kunlun_ops wheel
+    # 不带这些文件，整套工具链只在 torch_xmlir 里有一份。缺了它们，凡是要 JIT
+    # 的 GEMM（fp16、W8A8 int8 等非 AOT shape）都会失败，日志依次是：
+    #   Clang not found or not executable - path: .../kunlun_ops/clang
+    #   fatal error: cannot open file .../kunlun_ops/sdnn_builtins_p800.enc
+    #   ASSERT-FAIL(CUBLAS_STATUS_NOT_SUPPORTED ... launch_kernel.cpp:471)
+    #   ValueError: Check 0 == r failed, left operand=0, xopsblock::xops_fc_block failed
+    # 软链补齐即可；等 kunlun_ops / xtdk 3.10.0.1 的布局对齐后删掉本段。
+    for f in clang ld.lld sdnn_builtins_p800.enc cluster_builtins_p800.enc \
+             xccl_builtins_p800.enc xbfloat16_wrapper.enc; do \
+        if [ -e "${sp}/torch_xmlir/${f}" ] && [ ! -e "${sp}/kunlun_ops/${f}" ]; then \
+            ln -sf "../torch_xmlir/${f}" "${sp}/kunlun_ops/${f}"; \
+        fi; \
     done
 
 # hydrax (Hydra) daily：MegaMoE 的融合 MoE 算子（`int8_int4_mega_moe`）。
-#
-# 必须单独一步、必须 --force-reinstall：上面那个 xpytorch 的 .run 已经装过一个
-# hydrax，版本偏旧、没有我们要用的 MegaMoE 入口。普通 `pip install` 看到
-# 版本号相同就直接跳过，所以只有 --force-reinstall 才能盖掉。
-#
-# --no-deps 不能省：--force-reinstall 会连依赖一起强制重装，而 hydrax 声明了
-# torch。那会把上面钉死的 torch 2.9.0+cu129（xpytorch 配套的那份）换成 PyPI 的
-# 普通构建，整个昆仑后端随之报废。两个参数必须一起给。
-#
-# 这个 tarball 里只有一个 cp312 的 whl（`hydrax_py312_torch290/hydrax-*.whl`），
-# 所以没套上面那个跳过非 cp312 的循环。
 RUN set -eux; \
-    cd /tmp; \
-    curl -fsSL --retry 5 -o hydrax.tar.gz "${HYDRAX_ADDR}"; \
-    mkdir -p unpack && tar -xzf hydrax.tar.gz -C unpack; \
-    whl="$(find unpack -name 'hydrax-*cp312*.whl' | head -n 1)"; test -n "${whl}"; \
-    pip install --no-deps --force-reinstall --retries 5 "${whl}"; \
+    pip install --no-deps --force-reinstall --retries 5 "${HYDRAX_ADDR}"; \
     python -c "from hydrax.xaccelerator.mega_moe_fusion import int8_int4_mega_moe, get_symm_buffer; import hydrax; print('hydrax', hydrax.__version__)"; \
-    rm -rf unpack hydrax.tar.gz /root/.cache/pip; \
+    rm -rf /root/.cache/pip; \
     echo "hydrax=${HYDRAX_ADDR}" >> /versions
 
 # SGLang and this plugin are used from source through PYTHONPATH, so only the
@@ -355,7 +366,11 @@ RUN set -eux; \
 #     get_deepep_buffer() with
 #     "AttributeError: 'NoneType' object has no attribute
 #      get_low_latency_rdma_size_hint".
-#   - libxpuapi.so: only torch_xmlir ships it, and xdll_ops links it.
+#   - libxpuapi.so: cocopod / xdll_ops link it by that name. kunlun_ops now
+#     ships kunlun_ops/libxpuapi.so, and kunlun_ops/__init__.py ctypes-loads
+#     libxops_blocks.so (RUNPATH=$ORIGIN) first, which pulls the api library in
+#     under its own SONAME before cocopod / xdll_ops are imported. So it needs
+#     neither an alias in torch_xmlir nor an entry on this list.
 #
 # Do NOT reorder this ahead of ${VENV}/xcudart: torch_xmlir carries no
 # libcudart, so it cannot shadow the Kunlun shim described below.

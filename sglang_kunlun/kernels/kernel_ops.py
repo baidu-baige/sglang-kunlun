@@ -14,6 +14,7 @@ from typing import Callable, Dict, List, Mapping, Optional, Tuple
 import torch
 
 from sglang.srt.plugins.hook_registry import HookType, plugin_hook
+from sglang_kunlun.kernels import dsv4_mixed_kv
 
 logger = logging.getLogger(__name__)
 _ENABLE_DSV4_ACCURACY_DUMPS = False
@@ -1727,6 +1728,25 @@ def dsv4_compress_norm_rope_store_v2_kunlun(
     plan_raw = plan[1].contiguous()
     if plan_raw.shape[0] == 0:
         return
+
+    int8_mixed_cache = kvcache.shape[1] == page_size * dsv4_mixed_kv.STRIDE
+
+    if int8_mixed_cache and kv.shape[-1] != (
+        dsv4_mixed_kv.NOPE_DIM + dsv4_mixed_kv.ROPE_DIM
+    ):
+        raise ValueError(
+            f"int8 mixed KV cache ({dsv4_mixed_kv.STRIDE} B/token) but the "
+            f"compressor produced {kv.shape[-1]} columns, expected "
+            f"{dsv4_mixed_kv.NOPE_DIM + dsv4_mixed_kv.ROPE_DIM}"
+        )
+
+    if not int8_mixed_cache and kvcache.dtype == torch.int8:
+        raise ValueError(
+            f"int8 KV cache buffer of stride {kvcache.shape[1]} with "
+            f"page_size={page_size}, expected {page_size * dsv4_mixed_kv.STRIDE} "
+            f"({dsv4_mixed_kv.STRIDE} B/token)"
+        )
+
     freq_real = (
         torch.view_as_real(freq_cis).flatten(-2)
         if freq_cis.is_complex()
@@ -1744,7 +1764,10 @@ def dsv4_compress_norm_rope_store_v2_kunlun(
         plan.is_decode,
         plan.compress_ratio,
         page_size,
-        bf16_store,
+        # ``int8_store`` 与 ``bf16_store`` 互斥：算子按 int8 分支走时自己做
+        # 量化并写 [nope | rope | scale]，不能再被当成半精度存储。
+        False if int8_mixed_cache else bf16_store,
+        int8_mixed_cache,
     )
 
 
@@ -4292,29 +4315,61 @@ def moe_fused_gate_dsv4_kunlun(
             "packed_out (FlashInfer routed-MoE form) is not supported by the "
             "Kunlun fused gate"
         )
-    if sqrtsoftplus_log1p and scoring_func.lower() == "sqrtsoftplus":
-        # Deliberately NOT honoured: run the native fused op anyway. This is the
-        # dev-kunlun-0.5.19-dsv4.1 behaviour (which did it silently, via
-        # ``del sqrtsoftplus_log1p``), restored because the faithful torch
-        # transcription below costs 1.522ms per [16384,384] call against the
-        # native op's 0.503ms -- about 21ms per full 16384-token prefill chunk
-        # once the 21 MoE layers that see the full chunk are summed.
-        #
-        # The flag asks for two things: sqrtsoftplus evaluated as
-        # ``sqrt(log1p(exp(x)))`` with an x>20 passthrough, and NaN logits ranked
-        # FIRST rather than last. Measured against
-        # ``_moe_gate_sqrtsoftplus_log1p`` on this checkpoint's layer-0 bias over
-        # seven [16384,384] input families -- gaussian at scale 0.5/1/2/5/10,
-        # 8-level quantisation giving ~48-way exact ties, 1% scattered NaN,
-        # all-NaN rows, 1% +-Inf, and fp16 overflow -- every one gave 0 rows with
-        # a differing routed top-k set, weights within one fp32 ulp (<=1.19e-07),
-        # and identical NaN propagation. Both forms rank NaN first in practice.
-        #
-        # ``_moe_gate_sqrtsoftplus_log1p`` is kept as the reference
-        # implementation for that comparison. It is no longer on any hot path;
-        # do not remove it as dead code.
-        _log_gate_path("native kunlun_ops.moe_fused_gate_dsv4", scores, bias_alt)
+    if scoring_func.lower() == "sqrtsoftplus":
+        # Prefer the XSpeedGate single-kernel gate when the router width is
+        # covered (<= 512 experts). It implements the same sqrtsoftplus/log1p +
+        # NaN-first + min-expert-id contract and takes fp16/bf16 logits directly
+        # (no fp32 cast). The V4.1 VL routing contract passes a per-row
+        # alternative bias for image tokens, so run the gate once per bias and
+        # select per row; text-only rows keep the main bias. The 1e-20 renorm
+        # epsilon is absorbed by the op's zero-sum guard (below fp32 resolution
+        # for routed_sum > 0).
+        xsg_gate = getattr(
+            torch.ops.xspeedgate_ops, "deepseek_v4_moe_fused_gate", None
+        )
+        if xsg_gate is not None and bias is not None and scores.shape[1] <= 512:
+            if not scores.is_contiguous():
+                scores = scores.contiguous()
 
+            def _fused_gate(bias_vec):
+                return xsg_gate(
+                    scores,
+                    bias_vec,
+                    topk,
+                    scoring_func,
+                    num_fused_shared_experts,
+                    renormalize,
+                    routed_scaling_factor,
+                    apply_routed_scaling_factor_on_output,
+                )
+
+            use_alt = (
+                bias_alt is not None
+                and input_ids is not None
+                and bias_alt_token_id is not None
+            )
+            if use_alt:
+                alt = (
+                    input_ids.to(torch.int64) == int(bias_alt_token_id)
+                ).unsqueeze(-1)
+                w_main, i_main = _fused_gate(bias)
+                w_alt, i_alt = _fused_gate(bias_alt)
+                topk_weights = torch.where(alt, w_alt, w_main)
+                topk_indices = torch.where(alt, i_alt, i_main)
+            else:
+                topk_weights, topk_indices = _fused_gate(bias)
+            if num_token_non_padded is not None:
+                limit = num_token_non_padded.to(device=scores.device).reshape(())
+                padded = (
+                    torch.arange(scores.shape[0], device=scores.device) >= limit
+                ).unsqueeze(-1)
+                topk_weights = topk_weights.masked_fill(padded, 0.0)
+                topk_indices = topk_indices.masked_fill(padded, -1)
+            _log_gate_path("xsg.deepseek_v4_moe_fused_gate", scores, bias_alt)
+            return topk_weights, topk_indices
+        if sqrtsoftplus_log1p:
+            # Widths beyond the op's coverage keep the native fused op.
+            _log_gate_path("native kunlun_ops.moe_fused_gate_dsv4", scores, bias_alt)
     import kunlun_ops
 
     if scoring_func == "sigmoid" and apply_routed_scaling_factor_on_output:
@@ -6349,6 +6404,37 @@ def dsv4_fused_k_norm_rope_flashmla_kunlun(
         and not getattr(dsv4_fused_k_norm_rope_flashmla_kunlun, "_dumped", False)
     )
     rotated_rows = rotated.reshape(rotated.shape[0], -1)
+    if kvcache.dtype == torch.int8 and kvcache.shape[1] == (
+        page_size * dsv4_mixed_kv.STRIDE
+    ):
+        committed_rotated = (
+            torch.where(
+                committed,
+                rotated_rows,
+                torch.zeros((), dtype=rotated_rows.dtype, device=rotated_rows.device),
+            )
+            .to(dsv4_mixed_kv.ROPE_DTYPE)
+            .contiguous()
+        )
+        flat = kvcache.view(torch.int8).reshape(-1, dsv4_mixed_kv.STRIDE)
+        loc_i32 = loc.to(torch.int32).contiguous()
+        kunlun_ops.quantize_mla_kv_cache_split_v2(
+            committed_rotated,
+            loc_i32,
+            flat,
+            dsv4_mixed_kv.NOPE_DIM,
+            dsv4_mixed_kv.ROPE_DIM,
+            dsv4_mixed_kv.GROUP_SIZE,
+        )
+        return
+
+    if kvcache.dtype == torch.int8:
+        raise ValueError(
+            f"int8 KV cache buffer of stride {kvcache.shape[1]} with "
+            f"page_size={page_size}, expected {page_size * dsv4_mixed_kv.STRIDE} "
+            f"({dsv4_mixed_kv.STRIDE} B/token)"
+        )
+
     if rotated_rows.dtype != kvcache.dtype:
         # ``set_k_and_s_v4_with_mapping`` copies 2-byte elements without
         # converting, so handing it bf16 rows for an fp16 cache
@@ -7908,6 +7994,32 @@ def dsv4_dequantize_k_cache_paged_kunlun(
     _assert_v4_kv_layout(layout, "dequantize_k_cache_paged")
     buf = quant_k_cache.reshape(quant_k_cache.shape[0], -1)
     width = buf.shape[1]
+    if quant_k_cache.dtype == torch.int8:
+        stride = dsv4_mixed_kv.STRIDE
+        assert width >= page_size * stride, (
+            f"page of {width} bytes cannot hold {page_size} x {stride} int8 slots"
+        )
+        token_ids = page_table_1_flattened.reshape(-1).to(torch.long)
+        if width == page_size * stride:
+            rows = buf.reshape(-1, stride).index_select(0, token_ids)
+        else:
+            slot_start = (
+                torch.div(token_ids, page_size, rounding_mode="floor") * width
+                + (token_ids % page_size) * stride
+            )
+            lane = torch.arange(stride, device=buf.device)
+            rows = (
+                buf.reshape(-1)
+                .take((slot_start.unsqueeze(1) + lane.unsqueeze(0)).reshape(-1))
+                .reshape(-1, stride)
+            )
+        dense = dsv4_mixed_kv.unpack_mixed_int8(rows.contiguous()).reshape(
+            -1, 1, DSV4_KV_DIM
+        )
+        if out is None:
+            return dense
+        out.copy_(dense)
+        return out
     # A page is `page_size` contiguous 512-wide slots, possibly followed by
     # padding: the compressed pools allocate the widest ratio's page and the
     # reader slices `page_size * DSV4_KV_DIM` off the front (see the

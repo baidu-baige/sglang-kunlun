@@ -16,8 +16,14 @@ _BACKEND = (
     "sglang.srt.model_executor.runner_backend.full_cuda_graph_backend."
     "FullCudaGraphBackend"
 )
+_DECODE_RUNNER = (
+    "sglang.srt.model_executor.runner.decode_cuda_graph_runner.DecodeCudaGraphRunner"
+)
 _capture_sampler = ContextVar("kunlun_dspark_greedy_capture_sampler", default=None)
 _markov_greedy = ContextVar("kunlun_dspark_greedy_markov", default=False)
+# One graph per (batch size, attention variant) adds up to hundreds of lines, so the
+# per-shape record is debug-only and a single summary is logged once capture ends.
+_CAPTURED: dict = {}
 
 
 @plugin_hook(f"{_SAMPLER}.maybe_build_draft_sampler", type=HookType.AFTER)
@@ -154,8 +160,34 @@ def capture_greedy_graph(original_fn, self, shape_key, *args, **kwargs):
         self._graphs[shape_key] = normal_graph
         self._outputs[shape_key] = normal_output
         offset.copy_(saved_offset)
-    logger.info("DSPARK all-greedy graph captured: %s", shape_key)
+    variant = getattr(shape_key, "attention_variant", None) or "default"
+    size = getattr(shape_key, "size", None)
+    seen = _CAPTURED.setdefault(variant, [])
+    seen.append(size)
+    logger.debug("DSPARK all-greedy graph captured: %s", shape_key)
     return result
+
+
+@plugin_hook(f"{_DECODE_RUNNER}.capture", type=HookType.AFTER)
+def log_greedy_capture_summary(result, *args, **kwargs):
+    """Collapse the per-shape capture records into one line.
+
+    Runs once, after `DecodeCudaGraphRunner.capture` returns, so nothing here is on
+    the per-step replay path. Every rank logs its own line so that a rank which
+    captured a different set is visible; per-shape detail stays at debug.
+    """
+    if not _CAPTURED:
+        return None
+    parts = []
+    total = 0
+    for variant, sizes in sorted(_CAPTURED.items()):
+        total += len(sizes)
+        known = [s for s in sizes if isinstance(s, int)]
+        span = "bs %d-%d" % (min(known), max(known)) if known else "bs ?"
+        parts.append("%s x%d (%s)" % (variant, len(sizes), span))
+    logger.info("DSPARK all-greedy graphs: %d captured (%s)", total, ", ".join(parts))
+    _CAPTURED.clear()
+    return None
 
 
 @plugin_hook(f"{_BACKEND}.replay", type=HookType.AROUND)

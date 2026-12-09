@@ -1,10 +1,19 @@
 """Kunlun-backed DeepSeek V4 HiCache host<->device transfer kernels.
 
-The Kunlun runtime exposes only the layer-first, full-page MLA transfer
-operators (``torch.ops.xspeedgate_ops.transfer_kv_*``). These wrappers make
-them importable from the Kunlun kernel layer; the HiCache hooks in
+The Kunlun runtime exposes the layer-first MLA operators and the
+page-first-direct family (``*_direct_lf_pf`` / ``*_direct_pf_lf``). These
+wrappers make them importable from the Kunlun kernel layer; the HiCache hooks in
 ``hooks/mem_cache/kunlun_hicache.py`` call through here instead of invoking the
 raw ops.
+
+The ``*_lf_pf`` name means "layer-first source, page-first destination" -- the
+device-to-host direction.  ``*_pf_lf`` is the reverse.  Every ``*_direct_*``
+operator takes whole tensors (or pointer/layer lists) and folds indices itself
+via ``page_size``.
+
+Wrapper names deliberately omit the operator's ``_v1`` suffix: the version is an
+implementation detail of the XSpeedGate op and is called out in each docstring
+where it applies.  Do not add or remove the suffix on the Python side.
 """
 
 from __future__ import annotations
@@ -71,4 +80,87 @@ def transfer_kv_per_layer_mla(
         item_size=item_size,
         block_quota=block_quota,
         num_warps_per_block=num_warps_per_block,
+    )
+
+
+def transfer_kv_all_layer_direct_lf_pf(
+    src_ptrs,
+    dst_ptrs,
+    src_indices,
+    dst_indices,
+    page_size: int,
+) -> None:
+    """Device-to-host backup of every layer for the page-first-direct layout.
+
+    ``src_ptrs`` is the per-layer list of device buffers.  ``dst_ptrs`` holds
+    the page-first host buffer shaped ``[total_pages, num_layers, page_size,
+    ...]``.  Indices are page-row indices, so callers pass ``page_size=1``.
+
+    This is the ``_v1`` implementation: it gathers pages into a device staging
+    buffer and coalesces the D2H into a few large copies.
+    """
+    _ops().transfer_kv_all_layer_direct_lf_pf_v1.default(
+        src_ptrs, dst_ptrs, src_indices, dst_indices, page_size
+    )
+
+
+def transfer_kv_per_layer_direct_pf_lf(
+    src_ptrs,
+    dst_ptrs,
+    src_indices,
+    dst_indices,
+    layer_id: int,
+    page_size: int,
+) -> None:
+    """Host-to-device load of one layer for the page-first-direct layout.
+
+    ``src_ptrs`` holds the single page-first host buffer and ``layer_id`` picks
+    the layer inside its per-page stride.
+    """
+    _ops().transfer_kv_per_layer_direct_pf_lf.default(
+        src_ptrs, dst_ptrs, src_indices, dst_indices, layer_id, page_size
+    )
+
+
+def transfer_kv_all_layer_direct_pf_lf(
+    src_ptrs,
+    dst_ptrs,
+    src_indices,
+    dst_indices,
+    page_size: int,
+) -> None:
+    """Host-to-device load of every layer for the page-first-direct layout.
+
+    This is the default H2D path: it gathers contiguous host page spans into a
+    device staging buffer and scatters them to the per-layer device buffers in
+    one operation, instead of issuing one small copy per layer and page.  There
+    is no ``layer_ids`` argument: host layer ``s`` is written to ``dst_ptrs[s]``,
+    so callers pass the device buffers in host layer order.
+
+    This is the ``_v1`` implementation.  The non-``_v1`` operator does not exist
+    for this direction.
+    """
+    _ops().transfer_kv_all_layer_direct_pf_lf_v1.default(
+        src_ptrs, dst_ptrs, src_indices, dst_indices, page_size
+    )
+
+
+def transfer_kv_chunk_layer_direct_pf_lf(
+    src_ptrs,
+    dst_ptrs,
+    src_indices,
+    dst_indices,
+    layer_ids,
+    page_size: int,
+) -> None:
+    """Host-to-device load of a layer chunk for the page-first-direct layout.
+
+    Semantically identical to ``transfer_kv_per_layer_direct_pf_lf``, but moves
+    ``layer_ids`` in one call so the operator can gather pages into a device
+    staging buffer and coalesce the H2D instead of issuing one small copy per
+    layer and page.  ``layer_ids`` are absolute host layer indices, ascending;
+    ``layer_ids[s]`` is written to ``dst_ptrs[s]``.
+    """
+    _ops().transfer_kv_chunk_layer_direct_pf_lf.default(
+        src_ptrs, dst_ptrs, src_indices, dst_indices, layer_ids, page_size
     )

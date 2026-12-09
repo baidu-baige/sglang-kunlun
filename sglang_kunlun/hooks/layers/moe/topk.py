@@ -23,6 +23,8 @@ statistic regenerate it on demand via ``kunlun_ops.gen_block_statistic``.
 """
 from __future__ import annotations
 
+import logging
+
 import torch
 from sglang.srt.plugins.hook_registry import HookType, plugin_hook
 from sglang.srt.layers.moe import get_moe_runner_backend
@@ -40,11 +42,20 @@ from sglang.srt.layers.moe.topk import (
     fused_topk_softmax_torch_raw_logits
 )
 from typing import Optional, Tuple
+from sglang.srt.environ import envs
 from sglang.srt.eplb import expert_location_dispatch
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.eplb.expert_location_dispatch import ExpertLocationDispatchInfo
+from sglang.srt.layers.moe.utils import is_moe_input_scattered_across_dp_ranks
+from sglang.srt.runtime_context import get_forward, get_parallel
 import kunlun_ops
 from sglang_kunlun.kernels.moe_router import route_k3_torch
+
+
+logger = logging.getLogger(__name__)
+
+# One-shot guard for the benchmark routing-override warning.
+_routing_override_logged = False
 
 
 # NOTE: the JIT replacement for ``sglang.jit_kernel.grouped_topk.grouped_topk``
@@ -107,6 +118,169 @@ def _kunlun_biased_grouped_topk(
         topk_group=topk_group,
     )
     return topk_weights, topk_ids
+
+
+def _routing_override_mode() -> Optional[str]:
+    """``"uniform"`` / ``"round_robin"`` while the benchmark routing override is
+    on, else ``None``. Mirrors upstream ``topk.py:2581``-2588."""
+    uniform = envs.SGLANG_SIMULATE_UNIFORM_EXPERTS.get()
+    round_robin = envs.SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS.get()
+    if uniform and round_robin:
+        raise ValueError(
+            "SGLANG_SIMULATE_UNIFORM_EXPERTS and "
+            "SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS are mutually exclusive"
+        )
+    if uniform:
+        return "uniform"
+    if round_robin:
+        return "round_robin"
+    return None
+
+
+def _log_routing_override_once(mode: str, num_ranks: int, num_experts: int) -> None:
+    """Shout once per process that the router's decision is being thrown away.
+
+    Own flag rather than ``logger.warning_once``: that helper is not on the
+    stdlib ``Logger`` every sglang build patches, and this runs on every MoE
+    forward of every layer, so the guard has to be a plain bool read.
+    """
+    global _routing_override_logged
+    if _routing_override_logged:
+        return
+    _routing_override_logged = True
+    logger.warning(
+        "MoE routing OVERRIDDEN for benchmarking: mode=%s, ep_size=%d, "
+        "num_experts=%d. The router's top-k is discarded and replaced with a "
+        "balanced assignment (weights = 1/k), so expert load is synthetic and "
+        "OUTPUT ACCURACY IS MEANINGLESS. Unset "
+        "SGLANG_SIMULATE_%s_EXPERTS for any accuracy or production run.",
+        mode,
+        num_ranks,
+        num_experts,
+        "UNIFORM" if mode == "uniform" else "ROUND_ROBIN",
+    )
+
+
+def _simulate_balanced_routing_kunlun(
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    num_experts: int,
+    *,
+    random: bool,
+    num_ranks: int,
+    layer_id: Optional[int],
+    token_shard_rank: int,
+    num_token_shards: int,
+) -> None:
+    """Torch port of upstream ``_simulate_balanced_routing`` (topk.py:492).
+
+    In place: overwrite ``topk_ids`` with a balanced expert assignment and
+    ``topk_weights`` with ``1/k``. **Benchmark-only** — it discards what the
+    router decided, so accuracy is meaningless under it. Its purpose is the one
+    upstream states: keep dummy/random benchmark tokens from skewing MoE load.
+
+    Upstream fuses this into one Triton kernel, which Kunlun cannot run, so this
+    is plain torch — a few elementwise ops on a ``[num_tokens, k]`` tensor,
+    captured into the decode CUDA graph like any other op.
+
+    ``random=False`` reproduces upstream's round-robin exactly: slot
+    ``d = t * k + j + deal_offset`` goes to EP rank ``d % num_ranks`` and to
+    expert ``(d // num_ranks) % experts_per_rank`` inside it, so consecutive
+    slots land on consecutive ranks.
+
+    ``random=True`` deviates deliberately. Upstream reseeds ``tl.rand`` per
+    launch; a graph-safe torch equivalent would need a CPU generator plus an H2D
+    copy, whose values get baked at capture anyway. A positional integer hash is
+    used instead: not random across replays, but balanced by construction.
+
+    Both emit GLOBAL expert ids — any EPLB logical->physical remap happens
+    afterwards in ``_post_process_topk_ids``.
+    """
+    num_tokens, k = topk_ids.shape
+    if num_tokens == 0 or k == 0:
+        return
+    assert 0 <= token_shard_rank < num_token_shards
+    assert num_ranks >= 1 and num_experts % num_ranks == 0, (num_experts, num_ranks)
+    experts_per_rank = num_experts // num_ranks
+    slot = torch.arange(
+        num_tokens * k, device=topk_ids.device, dtype=torch.int64
+    ).view(num_tokens, k)
+    if random:
+        # Hash the GLOBAL token index so scattered DP shards diverge.
+        global_t = (slot // k) * num_token_shards + token_shard_rank
+        base = (global_t * 2654435761 + (layer_id or 0) * 40503) % num_experts
+        gid = (base + (slot % k) * max(num_experts // k, 1)) % num_experts
+    else:
+        # Rank rotation keeps different shards' partial tail blocks off the same
+        # ranks; the expert rotation (a multiple of num_ranks, so the rank is
+        # untouched) keeps small batches from piling every shard's slots onto
+        # the same one or two experts of each rank. 
+        rank_rotation = (
+            token_shard_rank * max(num_ranks, num_token_shards)
+        ) // num_token_shards
+        expert_rotation = token_shard_rank * num_ranks
+        deal = (
+            slot
+            + (0 if layer_id is None else layer_id)
+            + rank_rotation
+            + expert_rotation
+        )
+        gid = (deal % num_ranks) * experts_per_rank + (
+            deal // num_ranks
+        ) % experts_per_rank
+    topk_ids.copy_(gid.to(topk_ids.dtype))
+    topk_weights.fill_(1.0 / k)
+
+
+@plugin_hook(
+    "sglang.srt.eplb.expert_distribution._SinglePassGatherer.init_new",
+    type=HookType.AROUND,
+)
+def single_pass_gatherer_init_new_kunlun(original_fn, expert_location_metadata, rank):
+    """Use the select-experts gatherer when MegaMoE owns the MoE all-to-all.
+
+    Upstream picks the gatherer off ``moe_a2a_backend`` / ``deepep_mode``
+    (``eplb/expert_distribution.py:412``) and its own comment at :424 says a
+    MegaMoE a2a goes through "the standard topk select_experts". But on Kunlun
+    MegaMoE is not a distinct a2a backend: it is installed as DeepEP's
+    ``forward_impl``, so the server still reports ``moe_a2a_backend='deepep'``
+    with ``deepep_mode='low_latency'`` and upstream hands out
+    ``_DeepepLowLatencySinglePassGatherer``. That gatherer is fed only by
+    ``on_deepep_dispatch_low_latency``, which MegaMoE never calls, and its
+    ``on_select_experts`` is the base-class no-op (:435) -- so
+    ``--expert-distribution-recorder-mode stat`` dumps an all-zero
+    ``logical_count`` with no error and no warning (measured 2026-11-17:
+    0/384 non-zero experts over 1000 recorded steps).
+
+    Routing itself still goes through ``select_experts_kunlun``, which calls
+    ``on_select_experts`` below, so ``_SelectExpertsSinglePassGatherer`` is both
+    correct and sufficient. It masks ids outside
+    ``[0, num_physical_experts)`` (:621), which drops the ``-1`` rows
+    ``_post_process_topk_ids`` writes for padded tokens.
+
+    Only ``stat`` is redirected: ``per_token`` already works (its detail
+    gatherer records ``on_select_experts`` itself) and ``stat_approx`` wants
+    CPU-side DeepEP counts, so both keep upstream's choice.
+    """
+    from sglang.srt.eplb.expert_distribution import _SelectExpertsSinglePassGatherer
+    from sglang.srt.runtime_context import get_exec
+
+    from sglang_kunlun.hooks.layers.moe.mega_moe import mega_moe_enabled
+
+    if not (
+        mega_moe_enabled()
+        and get_exec().moe.expert_distribution_recorder_mode == "stat"
+        and get_exec().moe.moe_a2a_backend == "deepep"
+        and get_exec().moe.deepep_mode == "low_latency"
+    ):
+        return original_fn(expert_location_metadata, rank)
+
+    logger.info(
+        "MegaMoE owns the MoE a2a: recording expert distribution through "
+        "_SelectExpertsSinglePassGatherer instead of the DeepEP low-latency "
+        "gatherer, which MegaMoE bypasses (would dump all zeros)."
+    )
+    return _SelectExpertsSinglePassGatherer(expert_location_metadata, rank)
 
 
 @plugin_hook(
@@ -343,6 +517,48 @@ def select_experts_kunlun(
             gating_output=router_logits,
             topk=num_routed_topk if _use_aiter else top_k,
             renormalize=renormalize,
+        )
+
+    override_mode = _routing_override_mode()
+    if override_mode is not None:
+        # Benchmark-only balanced-routing override. Upstream applies it here,
+        # between the router and ``_post_process_topk_ids`` (topk.py:2829), so
+        # the EPLB remap and the padded-row masking still run on the result.
+        parallel = get_parallel()
+        _log_routing_override_once(
+            override_mode, parallel.moe_ep_size, router_logits.shape[1]
+        )
+        if is_moe_input_scattered_across_dp_ranks():
+            token_shard_rank = parallel.attn_dp_rank
+            num_token_shards = parallel.attn_dp_size
+            forward = get_forward()
+            if forward.attn_tp_sequence_sharded or forward.attn_input_scattered:
+                # Attention-TP-local rows: each attention-TP rank holds its own
+                # slice of the DP shard, so it is a shard of its own.
+                token_shard_rank = (
+                    token_shard_rank * parallel.attn_tp_size + parallel.attn_tp_rank
+                )
+                num_token_shards *= parallel.attn_tp_size
+        else:
+            # Gathered MoE shows one global token buffer to every rank, so the
+            # routing must stay identical across those replicas.
+            token_shard_rank, num_token_shards = 0, 1
+
+        override_topk_ids, override_topk_weights = topk_ids, topk_weights
+        if num_routed_topk < top_k:
+            # Only the routed columns are simulated; a fused shared-expert
+            # column keeps the id and weight the router gave it.
+            override_topk_ids = topk_ids[:, :num_routed_topk]
+            override_topk_weights = topk_weights[:, :num_routed_topk]
+        _simulate_balanced_routing_kunlun(
+            override_topk_ids,
+            override_topk_weights,
+            router_logits.shape[1],
+            random=(override_mode == "uniform"),
+            num_ranks=parallel.moe_ep_size,
+            layer_id=layer_id,
+            token_shard_rank=token_shard_rank,
+            num_token_shards=num_token_shards,
         )
 
     topk_ids, topk_weights, _ = _post_process_topk_ids(

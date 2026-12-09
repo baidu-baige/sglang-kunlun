@@ -70,6 +70,17 @@ def is_leader() -> bool:
     return _active and _tp_rank == 0
 
 
+def group_size() -> int:
+    """Number of ranks sharing one host allocation, or 1 when inactive.
+
+    Co-located ranks in one sharing group map the same host buffer, so the
+    group counts as a single host-memory consumer.
+    """
+    if not _active or _tp_group is None:
+        return 1
+    return max(torch.distributed.get_world_size(group=_tp_group), 1)
+
+
 def skip_write() -> bool:
     """Return whether this rank must skip host KV writes."""
     return _active and _tp_rank != 0
@@ -249,12 +260,19 @@ def _restore_mempolicy(saved) -> None:
         logger.debug("Failed to restore NUMA memory policy", exc_info=True)
 
 
-def configure(tp_rank: int, tp_group) -> None:
+def configure(tp_rank: int, tp_group, *, strict: bool = False) -> None:
     """Enable shared mode for the current DSV4 TP group.
 
     The capability checks and the tag exchange are collective.  If the feature
     is explicitly enabled but the host setup is invalid, all ranks fail before
     any host pool is constructed.
+
+    ``strict`` decides what a degenerate (size-1) sharing group means.  Callers
+    on a path that is about to build HiCache host pools pass ``strict=True`` so
+    a multi-rank job whose topology collapsed the group fails fast instead of
+    silently falling back to a private pool per rank; other callers (e.g. the
+    radix-cache constructor hook, which also fires without HiCache) keep the
+    quiet return.
     """
     global _active, _tp_rank, _tp_group, _tag
     _tp_rank, _tp_group = tp_rank, tp_group
@@ -266,6 +284,17 @@ def configure(tp_rank: int, tp_group) -> None:
         torch.distributed.get_world_size(group=tp_group) if tp_group is not None else 1
     )
     if world_size <= 1:
+        if (
+            strict
+            and torch.distributed.is_available()
+            and torch.distributed.is_initialized()
+            and torch.distributed.get_world_size() > 1
+        ):
+            raise RuntimeError(
+                "HICACHE_SHARED_HOST_KV is enabled but the sharing group has "
+                "world_size=1 on a multi-rank job, so no host buffer can be "
+                "shared. Check the parallel topology that selected the group."
+            )
         return
 
     local_ok = os.path.isdir(SHARED_DIR) and os.access(SHARED_DIR, os.W_OK)

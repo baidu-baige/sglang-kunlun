@@ -147,9 +147,10 @@ def mqa_forward_prepare_kunlun(
     # caller run attention / ring store on a buffer nobody ever wrote.
     if q_rope_out is not None or k_nope_out is not None or k_rope_out is not None:
         raise NotImplementedError(
-            "Kunlun 的 _forward_prepare 快路径不产出 unified_kv fp8 的打包 Q/K "
-            "(q_rope_out/k_nope_out/k_rope_out)；请用 SGLANG_DSV4_UNIFIED_KV_FP8=0，"
-            "或让这些 batch 走上游实现。"
+            "Kunlun's _forward_prepare fast path does not produce the unified_kv fp8 "
+            "packed Q/K (q_rope_out/k_nope_out/k_rope_out). Use "
+            "SGLANG_DSV4_UNIFIED_KV_FP8=0, or route these batches to the upstream "
+            "implementation."
         )
 
     x_linear = x_quant if x_quant is not None else x
@@ -619,19 +620,21 @@ def allow_vision_with_cp(original_fn, self, *args, **kwargs):
     if os.environ.get("SGLANG_KUNLUN_ALLOW_VISION_WITH_CP", "1") != "1":
         return original_fn(self, *args, **kwargs)
 
+    # 放行本身带出两个缺口，都由 hooks/model_executor/cp_mm_embeds.py 补上：
+    # (1) CP 下 _execute_extend_cp 不合并图片特征；
+    # (2) VL 路由偏置因为 mm hash id 而选不中图片 token。
     if not getattr(_dsv4, "_kunlun_cp_vision_warned", False):
         _dsv4._kunlun_cp_vision_warned = True
-        logging.getLogger(__name__).warning(
-            "V4.1：已放宽 'vision without CP/A2A' 校验"
-            "（真实 attn_cp_size=%s、moe_a2a_backend=%s）。"
-            "ViT 会照常构造并加载权重。放行本身带出的两个缺口已由 "
-            "hooks/model_executor/cp_mm_embeds.py 补上："
-            "(1) CP 下 _execute_extend_cp 不合并图片特征；"
-            "(2) VL 路由偏置因为 mm hash id 而选不中图片 token。"
-            "如需回到上游行为：SGLANG_KUNLUN_ALLOW_VISION_WITH_CP=0",
-            getattr(_dsv4.get_parallel(), "attn_cp_size", "?"),
-            _dsv4.get_moe_a2a_backend(),
-        )
+        import torch as _torch
+
+        if not _torch.distributed.is_initialized() or _torch.distributed.get_rank() == 0:
+            logging.getLogger(__name__).warning(
+                "V4.1 vision+CP relaxed: attn_cp_size=%s a2a=%s; ViT is built and "
+                "loaded as usual and the mm-embed and VL-bias gaps are patched in "
+                "cp_mm_embeds.py. Set SGLANG_KUNLUN_ALLOW_VISION_WITH_CP=0 to revert.",
+                getattr(_dsv4.get_parallel(), "attn_cp_size", "?"),
+                _dsv4.get_moe_a2a_backend(),
+            )
 
     real_get_parallel = _dsv4.get_parallel
     real_get_a2a = _dsv4.get_moe_a2a_backend

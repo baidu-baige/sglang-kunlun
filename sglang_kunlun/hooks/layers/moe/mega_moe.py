@@ -12,7 +12,9 @@ the real checkpoint (see `文档/性能对标/megamoe接入摸底-1106.md`):
   `sf13 [E, 2*ffn] float32`.
 * `l2_weights = (w2, sf2)` with `w2 [E, hidden, ffn // 2] int8` and
   `sf2 [E, hidden] float32`.
-* gate/up rows must be interleaved at `MEGA_MOE_L1_INTERLEAVE_GRANULARITY` (256).
+* gate/up rows must be interleaved at the算子包 own
+  `MEGA_MOE_L1_INTERLEAVE_GRANULARITY` (256 on 0.1.0+b9eb31e, 32 on
+  0.1.0+0a2e126) -- see `interleave_granularity()`.
 * scales are raw absmax, i.e. the checkpoint scale times
   `INT4_SIGNED_SCALE_MULT` (7) -- the same convention the Kunlun `moe_fc_v3`
   path already uses. Measured cosine 0.999858 / ratio 0.997 against a torch
@@ -40,8 +42,10 @@ from sglang_kunlun.hooks.layers.quantization.compressed_tensors.utils import (
 
 logger = logging.getLogger(__name__)
 
-# hydrax.xaccelerator.mega_moe.MEGA_MOE_L1_INTERLEAVE_GRANULARITY
-INTERLEAVE_GRANULARITY = 256
+# gate/up 交织粒度，必须和算子包一致：hydrax 0.1.0+b9eb31e 是 256，
+# 0.1.0+0a2e126 改成了 32。写死一个值换包就会静默算错（实测跨版本输出
+# cos 只有 0.29，服务端直接吐乱码），所以从算子包导出的常量里读。
+_FALLBACK_INTERLEAVE_GRANULARITY = 256
 # sglang_kunlun.hooks.layers.quantization.compressed_tensors.INT4_SIGNED_SCALE_MULT
 INT4_SCALE_MULT = 7.0
 
@@ -51,19 +55,62 @@ INT4_SCALE_MULT = 7.0
 _SYMM_BUFFERS = {}
 
 
-def mega_moe_enabled() -> bool:
-    """Whether to route MoE through MegaMoE. On by default.
+# 用户用 `--moe-a2a-backend megamoe` 表达"要走 MegaMoE"，
+# `hooks/server_args.py: handle_a2a_moe_*_kunlun` 在 arg 解析阶段把它记在这个环境
+# 变量里，然后把解析结果改写成 `deepep`（MegaMoE 的 forward 钩子挂在 DeepEPMoE 上，
+# 且上游 `megamoe` 后端走的是 NV 自己那条路，kunlun 用不了）。
+_BACKEND_ENV = "SGLANG_KUNLUN_MEGA_MOE_BACKEND"
 
-    Set `SGLANG_KUNLUN_MEGA_MOE=0` to fall back to the DeepEP path, which also
-    restores the `moe_fc_v3` weight layout -- the two layouts differ by the
-    gate/up 256-row interleave and a process keeps only one, so this is a
-    start-up decision, not a per-forward one.
+
+def requested_backend() -> str:
+    """用户实际请求的 a2a 后端（改写前的原值），没记就返回空串。"""
+    return os.environ.get(_BACKEND_ENV, "").strip().lower()
+
+
+def mega_moe_enabled() -> bool:
+    """是否把 MoE 路由到 MegaMoE。
+
+    默认只认 `--moe-a2a-backend megamoe`：
+      * 传 `megamoe`  -> 开（真正的 a2a 由 MegaMoE 算子自己做）
+      * 传 `deepep`   -> 不开，就是纯 DeepEP（两者不再混在一起）
+      * `SGLANG_KUNLUN_MEGA_MOE=1/0` 可以强制开/关，`=1` 是给还在用
+        `--moe-a2a-backend deepep` 的老脚本留的过渡开关
+
+    注意这是**启动期**决定：MegaMoE 的权重布局和 `moe_fc_v3` 的不一样，
+    专家权重太大存不了两份，所以不能按 batch 回退。
     """
-    return os.environ.get("SGLANG_KUNLUN_MEGA_MOE", "1").strip().lower() not in (
-        "0",
-        "false",
-        "no",
-    )
+    force = os.environ.get("SGLANG_KUNLUN_MEGA_MOE", "").strip().lower()
+    if force in ("0", "false", "no"):
+        return False
+    if force in ("1", "true", "yes"):
+        return True
+    return requested_backend() == "megamoe"
+
+
+def interleave_granularity() -> int:
+    """算子期望的 gate/up 交织粒度。
+
+    优先取 `hydrax.xaccelerator.mega_moe.MEGA_MOE_L1_INTERLEAVE_GRANULARITY`
+    （算子包自己导出的值），取不到再退回 256；
+    `SGLANG_KUNLUN_MEGA_MOE_INTERLEAVE_GRAN` 可以手动覆盖，用来验证算子包。
+    """
+    env = os.environ.get("SGLANG_KUNLUN_MEGA_MOE_INTERLEAVE_GRAN", "").strip()
+    if env:
+        return max(1, int(env))
+    try:
+        from hydrax.xaccelerator.mega_moe import (
+            MEGA_MOE_L1_INTERLEAVE_GRANULARITY as gran,
+        )
+
+        return max(1, int(gran))
+    except Exception as exc:  # 老算子包没导出，或者 hydrax 根本 import 不起来
+        logger.warning(
+            "MegaMoE cannot read MEGA_MOE_L1_INTERLEAVE_GRANULARITY from hydrax "
+            "(%s: %s); falling back to %d. Set "
+            "SGLANG_KUNLUN_MEGA_MOE_INTERLEAVE_GRAN to override.",
+            type(exc).__name__, exc, _FALLBACK_INTERLEAVE_GRANULARITY,
+        )
+        return _FALLBACK_INTERLEAVE_GRANULARITY
 
 
 def min_experts_for_mega() -> int:
@@ -84,6 +131,23 @@ def min_experts_for_mega() -> int:
         return 256
 
 
+def prefill_enabled() -> bool:
+    """Whether a prefill-mode server may also convert to the MegaMoE layout.
+
+    Off by default: a prefill call is far larger than a decode one, so the
+    symmetric buffer has to be sized for it (`SGLANG_KUNLUN_MEGA_MOE_MAX_TOKENS`)
+    or `forward` raises on the first request. Set
+    `SGLANG_KUNLUN_MEGA_MOE_PREFILL=1` together with a cap that covers
+    `chunked_prefill_size / attn_cp_size` rows.
+    """
+    return os.environ.get("SGLANG_KUNLUN_MEGA_MOE_PREFILL", "0").strip().lower() not in (
+        "0",
+        "",
+        "false",
+        "no",
+    )
+
+
 def max_tokens_per_rank() -> int:
     """Token capacity of the symmetric buffer, rounded up by the op itself.
 
@@ -96,8 +160,9 @@ def max_tokens_per_rank() -> int:
         return 384
 
 
-def interleave_rows(a: torch.Tensor, b: torch.Tensor, gran: int = INTERLEAVE_GRANULARITY):
+def interleave_rows(a: torch.Tensor, b: torch.Tensor, gran: Optional[int] = None):
     """`[N, ...] x2 -> [2N, ...]`: `a[0:gran], b[0:gran], a[gran:2gran], ...`"""
+    gran = interleave_granularity() if gran is None else gran
     n = a.shape[0]
     if n % gran:
         raise ValueError(f"MegaMoE interleave needs rows divisible by {gran}, got {n}")
@@ -117,8 +182,9 @@ def pack_to_mega_int4(packed_int32: torch.Tensor) -> torch.Tensor:
     return packed_int32.view(torch.int8).bitwise_xor(0x88)
 
 
-def _interleave_gate_up(t: torch.Tensor, gran: int = INTERLEAVE_GRANULARITY):
+def _interleave_gate_up(t: torch.Tensor, gran: Optional[int] = None):
     """`[E, 2F, ...]` with gate in the first F rows -> gate/up interleaved by `gran`."""
+    gran = interleave_granularity() if gran is None else gran
     two_f = t.shape[1]
     f = two_f // 2
     if f % gran:
@@ -150,16 +216,101 @@ def mega_moe_reachable() -> Tuple[bool, str]:
     backend = str(server_arg("moe_a2a_backend", None) or "none")
     if backend != "deepep":
         return False, (
-            f"moe_a2a_backend={backend!r}，MegaMoE 的 forward 钩子只挂在 DeepEP "
-            "的 forward_impl 上，转了权重就没人用，会静默算错"
+            f"moe_a2a_backend={backend!r}（用户请求的是 {requested_backend()!r}）。"
+            "MegaMoE 的 forward 钩子只挂在 DeepEPMoE 的 forward_impl 上，"
+            "所以 `--moe-a2a-backend megamoe` 会在 arg 解析阶段被改写成 deepep；"
+            "解析结果不是 deepep 说明改写没生效，转了权重就没人用、会静默算错"
         )
     mode = str(server_arg("disaggregation_mode", None) or "null")
-    if mode == "prefill":
+    if mode == "prefill" and not prefill_enabled():
         return False, (
-            "disaggregation_mode='prefill'，一次 chunked prefill 的 token 数远超 "
-            f"symmetric buffer 的 {max_tokens_per_rank()}，forward 会直接抛错"
+            "disaggregation_mode='prefill'，一次 chunked prefill 的 token 数通常远超 "
+            f"symmetric buffer 的 {max_tokens_per_rank()}，forward 会直接抛错；"
+            "确认 SGLANG_KUNLUN_MEGA_MOE_MAX_TOKENS 足够大后用 "
+            "SGLANG_KUNLUN_MEGA_MOE_PREFILL=1 放开"
         )
     return True, ""
+
+
+def _moe_ep_world() -> Optional[int]:
+    """MegaMoE 会用到的 MoE EP group 有多少个 rank（取不到就 None）。"""
+    try:
+        from sglang.srt.distributed import get_moe_ep_group
+
+        return int(get_moe_ep_group().device_group.size())
+    except Exception:
+        try:
+            from sglang.srt.distributed import get_tp_group
+
+            return int(get_tp_group().device_group.size())
+        except Exception:
+            return None
+
+
+# Per-layer conversion detail is debug-only; one summary line is emitted when the
+# first symmetric buffer is built. That point is after every expert layer has been
+# loaded and it is reached on both the prefill and the decode server, so it does not
+# need a capture hook (the prefill server runs with --disable-cuda-graph).
+_CONVERTED: dict = {}
+_SKIPPED: dict = {}
+_SUMMARY_LOGGED = False
+_SKIP_WARNED = False
+
+
+def _note_convert(num_experts: int, local_experts: int, layer_world: int) -> None:
+    key = (num_experts, local_experts, layer_world)
+    _CONVERTED[key] = _CONVERTED.get(key, 0) + 1
+
+
+def _note_skip(reason: str, layer_id=None) -> None:
+    """Record a skip with its layer id: the summary has to say *which* layer was
+    skipped, otherwise acting on it means re-running with debug logging."""
+    _SKIPPED.setdefault(reason, []).append(layer_id)
+
+
+def _fmt_ids(ids) -> str:
+    """`[1, 2, 3, 7, None]` -> `"1-3,7,?"`."""
+    known = sorted(i for i in ids if isinstance(i, int))
+    unknown = len(ids) - len(known)
+    parts = []
+    for i in known:
+        if parts and parts[-1][1] == i - 1:
+            parts[-1][1] = i
+        else:
+            parts.append([i, i])
+    out = [str(a) if a == b else "%d-%d" % (a, b) for a, b in parts]
+    if unknown:
+        out.append("?" if unknown == 1 else "?x%d" % unknown)
+    return ",".join(out)
+
+
+def _log_conversion_summary() -> None:
+    """One line per rank describing what MegaMoE took over in this process.
+
+    Deliberately not rank-0-only: a rank that converted fewer layers than its
+    peers is the failure worth catching, and one line from rank 0 would hide it.
+    Eight lines still replace the 344 per-layer records.
+    """
+    global _SUMMARY_LOGGED
+    if _SUMMARY_LOGGED or not (_CONVERTED or _SKIPPED):
+        return
+    _SUMMARY_LOGGED = True
+    shapes = ", ".join(
+        "experts=%d local=%d ep=%d x%d" % (k[0], k[1], k[2], n)
+        for k, n in sorted(_CONVERTED.items())
+    )
+    skipped = ", ".join(
+        "%s x%d [layers %s]" % (reason, len(ids), _fmt_ids(ids))
+        for reason, ids in sorted(_SKIPPED.items())
+    )
+    logger.info(
+        "MegaMoE: converted %d layers (%s), interleave=%d, skipped %d%s",
+        sum(_CONVERTED.values()),
+        shapes or "none",
+        interleave_granularity(),
+        sum(len(v) for v in _SKIPPED.values()),
+        " (%s)" % skipped if skipped else "",
+    )
 
 
 def convert_layer_weights(layer) -> bool:
@@ -178,18 +329,39 @@ def convert_layer_weights(layer) -> bool:
     """
     ok, why = mega_moe_reachable()
     if not ok:
-        logger.warning(
-            "MegaMoE 不转换权重（保持 moe_fc_v3 布局）：%s", why
-        )
+        _note_skip("unreachable", getattr(layer, "layer_id", None))
+        logger.warning("MegaMoE keeps the moe_fc_v3 layout (not converting): %s", why)
         return False
 
     num_experts = int(getattr(layer, "num_experts", 0) or 0)
     if num_experts < min_experts_for_mega():
-        logger.info(
+        _note_skip("below min_experts", getattr(layer, "layer_id", None))
+        logger.debug(
             "MegaMoE skips a %d-expert layer (threshold %d); it keeps the DeepEP "
             "path and the moe_fc_v3 weight layout",
             num_experts, min_experts_for_mega(),
         )
+        return False
+
+    # 这一层的 EP 并行度（global experts / 本 rank 的 experts）必须和 MegaMoE 要用的
+    # MoE EP group 一样宽，否则算子切专家的方式和权重摆放对不上。prefill 服务里
+    # target 是 --ep 2，而 DSPARK draft 的 MoE 是 ep 8（日志 `Initialized DeepEP
+    # buffer: ep_size=8 ... num_experts=128`），这种层就别转，留在 DeepEP 上。
+    group_world = _moe_ep_world()
+    local_experts = int(getattr(layer, "w13_weight_packed").shape[0])
+    layer_world = max(1, num_experts // max(1, local_experts))
+    if group_world is not None and layer_world != group_world:
+        global _SKIP_WARNED
+        _note_skip("ep group mismatch", getattr(layer, "layer_id", None))
+        if not _SKIP_WARNED:
+            _SKIP_WARNED = True
+            logger.warning(
+                "MegaMoE skips this layer (%d experts, %d local => ep=%d): the MoE EP "
+                "group has %d ranks. A group mismatch computes silently wrong output, "
+                "so the layer keeps DeepEP and the moe_fc_v3 layout. Further skips are "
+                "counted in the MegaMoE summary line.",
+                num_experts, local_experts, layer_world, group_world,
+            )
         return False
 
     for name, scale_name in (
@@ -219,27 +391,59 @@ def convert_layer_weights(layer) -> bool:
         scale.data = sf.contiguous()
 
     layer._mega_moe_layout = True
+    _note_convert(num_experts, local_experts, layer_world)
+    logger.debug(
+        "MegaMoE converted a layer: experts=%d local=%d ep=%d moe_ep_group=%s",
+        num_experts, local_experts, layer_world, group_world,
+    )
     return True
 
 
-def symm_buffer(hidden: int, intermediate: int, num_experts: int, topk: int):
+def symm_buffer(
+    hidden: int,
+    intermediate: int,
+    num_experts: int,
+    topk: int,
+    expected_world: Optional[int] = None,
+):
     """Symmetric workspace for one MoE shape, built once and cached.
 
     A captured decode graph records reads of these buffers, so an entry must
     outlive capture and never be reallocated. Keyed by shape because DSPARK's
     draft model has its own expert count and top-k.
     """
-    key = (hidden, intermediate, num_experts, topk, max_tokens_per_rank())
+    key = (hidden, intermediate, num_experts, topk, max_tokens_per_rank(), expected_world)
     hit = _SYMM_BUFFERS.get(key)
     if hit is not None:
         return hit
 
     from hydrax.xaccelerator.mega_moe_fusion import get_symm_buffer
 
-    from sglang.srt.distributed import get_tp_group
+    from sglang.srt.distributed import get_moe_ep_group, get_tp_group
+
+    # The op does the MoE all-to-all itself, so it has to run on the group the
+    # experts are sharded over. On the decode server ep_size == tp_size and the
+    # two groups coincide, but a prefill server runs `--ep 2` inside `--tp 8`,
+    # where the TP group would be four times too wide.
+    try:
+        group = get_moe_ep_group().device_group
+    except Exception:  # pragma: no cover - EP group missing means no MoE EP
+        group = get_tp_group().device_group
+
+    # 算子按 num_experts / group.size() 切专家，所以 group 的大小必须正好等于这一层
+    # 的 EP 并行度。prefill 服务里 target 是 --ep 2、而 DSPARK draft 的 MoE 是 ep 8
+    # （日志 `Initialized DeepEP buffer: ep_size=8 ... num_experts=128`），拿错 group
+    # 不会报错、只会算错，所以这里宁可抛。
+    if expected_world is not None and group.size() != expected_world:
+        raise RuntimeError(
+            f"MegaMoE symmetric buffer: this layer's weights imply ep={expected_world} "
+            f"(num_experts={num_experts}), but the MoE EP group has {group.size()} "
+            "ranks. A mismatch computes wrong output, so refuse instead: either give "
+            "this layer the same ep_size as the target, or pass in a per-layer group."
+        )
 
     buf = get_symm_buffer(
-        get_tp_group().device_group,
+        group,
         num_experts=num_experts,
         num_max_tokens_per_rank=max_tokens_per_rank(),
         num_topk=topk,
@@ -249,8 +453,15 @@ def symm_buffer(hidden: int, intermediate: int, num_experts: int, topk: int):
         use_fp8_dispatch=False,
     )
     _SYMM_BUFFERS[key] = buf
+    # Every expert layer is loaded before the first MoE call, so this is where the
+    # conversion summary is complete. Both lines are off the per-step path: the
+    # cached-buffer lookup above returns first on every later call.
+    _log_conversion_summary()
+    # Every rank logs this one: existing runbooks grep it to tell whether MegaMoE
+    # is active, and they do not all read rank 0's log.
     logger.info(
-        "MegaMoE symmetric buffer #%d: experts=%d topk=%d hidden=%d ffn=%d max_tokens=%d",
+        "MegaMoE symmetric buffer #%d: experts=%d topk=%d hidden=%d ffn=%d "
+        "max_tokens=%d",
         len(_SYMM_BUFFERS), num_experts, topk, hidden, intermediate,
         max_tokens_per_rank(),
     )
@@ -292,11 +503,13 @@ def forward(layer, hidden_states: torch.Tensor, topk_output) -> torch.Tensor:
 
     topk_ids = topk_output.topk_ids
     topk_weights = topk_output.topk_weights
+    local_experts = int(layer.w13_weight_packed.shape[0])
     sb = symm_buffer(
         hidden=hidden,
         intermediate=layer.w2_weight_packed.shape[2] * 2,
         num_experts=layer.num_experts,
         topk=topk_ids.shape[1],
+        expected_world=max(1, int(layer.num_experts) // max(1, local_experts)),
     )
 
     y = torch.empty((num_tokens, hidden), dtype=torch.bfloat16, device=flat.device)

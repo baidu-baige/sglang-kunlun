@@ -33,9 +33,9 @@ from sglang_kunlun.kernels.kernel_ops import (
 try:  # soft dependency: when xdll_ops is missing the torch reference below is used
     import xdll_ops  # noqa: F401  registers the torch.ops.xdll_ops namespace
 
-    _XDLL_HC_MIX_STATS = hasattr(torch.ops.xdll_ops, "hc_mix_stats")
+    _XDLL_HC_MIX_STATS_FAST = hasattr(torch.ops.xdll_ops, "hc_mix_stats_fast")
 except Exception:  # noqa: BLE001 - any import failure means it is unavailable
-    _XDLL_HC_MIX_STATS = False
+    _XDLL_HC_MIX_STATS_FAST = False
 
 
 @register_jit_op("sglang.kernels.ops.layernorm.mhc", "hc_mix_stats")
@@ -44,7 +44,7 @@ def hc_mix_stats_kunlun(
 ) -> torch.Tensor:
     """``F.linear(x_flat.float(), hc_fn) * rsqrt(mean(x_flat**2) + eps)``, fp32.
 
-    The XDLL op (``xdll_ops::hc_mix_stats``) fuses the two upstream Triton
+    The XDLL op (``xdll_ops::hc_mix_stats_fast``) fuses the two upstream Triton
     stages (a split-K partial producing `[sumsq, dot...]` per k-block, then a
     per-token reduce applying the RMS scale), keeping the fp32 accumulation and
     the fp32 `[m, mix]` output. It reads `x_flat` in its own dtype, so the
@@ -58,11 +58,11 @@ def hc_mix_stats_kunlun(
     """
     x_flat = x_flat.contiguous()
     hc_fn = hc_fn.contiguous()
-    op = "hc_mix_stats"
-    reason = "xdll_ops.hc_mix_stats is unavailable"
-    if _XDLL_HC_MIX_STATS:
+    op = "hc_mix_stats_fast"
+    reason = "xdll_ops.hc_mix_stats_fast is unavailable"
+    if _XDLL_HC_MIX_STATS_FAST:
         try:
-            return torch.ops.xdll_ops.hc_mix_stats(x_flat, hc_fn, eps)
+            return torch.ops.xdll_ops.hc_mix_stats_fast(x_flat, hc_fn, eps)
         except RuntimeError as exc:
             reason = f"xdll: {exc}"
 
