@@ -15,14 +15,12 @@ Fix: clamp new_prefix_len = min(result.prefix_len, len(new_indices)).
 new_prefix_len is NOT used by any downstream write operation (writes use
 len(new_indices) and cache_protected_len directly), so this is safe.
 
-This patch applies via monkey-patching at import time so sglang source is
-unchanged. The upstream PR fix is identical:
-  - new_prefix_len = result.prefix_len
-  + new_prefix_len = min(result.prefix_len, len(new_indices))
+Register the replacement hook only for upstream versions with the strict check.
 """
 
 from __future__ import annotations
 
+import inspect
 from dataclasses import replace
 
 import torch
@@ -33,6 +31,21 @@ from sglang.srt.mem_cache.unified_cache.components import (
     ComponentType,
 )
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache, envs
+from sglang.srt.plugins.hook_registry import HookType, plugin_hook
+
+
+def _validate_checkpoint_prefix_lengths(
+    protected_len: int,
+    new_prefix_len: int,
+    num_indices: int,
+    page_size: int,
+    page_aligned_len: int,
+) -> None:
+    """Allow page-boundary slack only for the previously protected prefix."""
+    assert protected_len <= num_indices + page_size - 1, (
+        f"{protected_len=}, {num_indices=}, {page_aligned_len=}"
+    )
+    assert new_prefix_len <= num_indices, f"{new_prefix_len=}, {num_indices=}"
 
 
 def _checkpoint_into_tree_fixed(self, req, *, up_to: int, **kwargs) -> None:
@@ -147,11 +160,9 @@ def _checkpoint_into_tree_fixed(self, req, *, up_to: int, **kwargs) -> None:
     # Clamp to satisfy the strict assert; downstream writes use len(new_indices)
     # directly so behavior is unchanged.
     new_prefix_len = min(result.prefix_len, len(new_indices))
-    assert req.kv.cache_protected_len <= len(new_indices) + self.page_size - 1, (
-        f"{req.kv.cache_protected_len=}, {len(new_indices)=}, {page_aligned_len=}"
-    )
-    assert new_prefix_len <= len(new_indices), (
-        f"{new_prefix_len=}, {len(new_indices)=}"
+    _validate_checkpoint_prefix_lengths(
+        req.kv.cache_protected_len, new_prefix_len, len(new_indices),
+        self.page_size, page_aligned_len,
     )
     self.req_to_token_pool.write(
         (req.kv.req_pool_idx, slice(req.kv.cache_protected_len, len(new_indices))),
@@ -188,15 +199,6 @@ def _checkpoint_into_tree_fixed(self, req, *, up_to: int, **kwargs) -> None:
             )
 
 
-# Apply patch at import time, but only against a known-buggy upstream.
-# If upstream has already fixed the assertion (or renamed things), skip so a
-# version bump cannot silently clobber a newer implementation.
-import inspect as _inspect
-
-_original_fn = UnifiedRadixCache.checkpoint_into_tree
-_original_src = _inspect.getsource(_original_fn)
-
-
 def _needs_patch(src: str) -> bool:
     has_buggy_assign = "new_prefix_len = result.prefix_len" in src
     has_clamp = "min(result.prefix_len, len(new_indices))" in src
@@ -204,12 +206,16 @@ def _needs_patch(src: str) -> bool:
     return has_buggy_assign and has_strict_assert and not has_clamp
 
 
-if _needs_patch(_original_src):
-    UnifiedRadixCache.checkpoint_into_tree = _checkpoint_into_tree_fixed
-else:
-    import logging
+def _register_checkpoint_hook() -> None:
+    try:
+        src = inspect.getsource(UnifiedRadixCache.checkpoint_into_tree)
+    except (AttributeError, OSError, TypeError):
+        return
+    if _needs_patch(src):
+        plugin_hook(
+            "sglang.srt.mem_cache.unified_radix_cache.UnifiedRadixCache.checkpoint_into_tree",
+            type=HookType.REPLACE,
+        )(_checkpoint_into_tree_fixed)
 
-    logging.getLogger(__name__).info(
-        "checkpoint_into_tree SWA assertion fix skipped: upstream already "
-        "fixed or signature changed; OOT patch is inactive."
-    )
+
+_register_checkpoint_hook()
