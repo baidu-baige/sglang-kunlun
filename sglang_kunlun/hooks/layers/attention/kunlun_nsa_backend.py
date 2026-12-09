@@ -209,6 +209,7 @@ def _paged_topk_transform(
                 None,
                 1,      # page_size: this path's page table is already page-1 cache slots
                 fast_path,
+                enable_spf=True,
             )
         except Exception as exc:  # shape not accepted: fall back to torch for good
             _mark_fused_disabled("topk_transform raised: " + repr(exc)[:160])

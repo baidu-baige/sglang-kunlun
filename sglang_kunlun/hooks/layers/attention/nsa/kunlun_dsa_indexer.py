@@ -1217,6 +1217,7 @@ def _get_topk_ragged(
             dst_page_table=dst_page_table,
             topk=indexer.index_topk,
             cu_seqlens_q=cu_seqlens_q_topk.contiguous(),
+            enable_spf=True,
         )
         topk_result[:q_offset] = dst_page_table
 
@@ -1308,6 +1309,7 @@ def _get_topk_ragged(
             dst_page_table=dst_page_table,
             topk=indexer.index_topk,
             cu_seqlens_q=chunk_q_xpu.to(device=device, dtype=torch.int32).contiguous(),
+            enable_spf=True,
         )
         topk_result[start:end] = dst_page_table
         del logits_chunk
