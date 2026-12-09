@@ -337,8 +337,12 @@ def ernie55_forward_megamoe_experts_kunlun(original_fn, self, latent, topk_outpu
         # All-to-all scratch buffer: layer-shared (keyed by dims), lazily built on
         # the first forward when xshmem is ready.
         cap = self._mega_cap = _mega_moe_cap()
+        # Physical slots (logical experts + EPLB replicas): the kernel checks
+        # the weight's leading dim against buffer.num_experts / ep_size, and
+        # dispatches physical ids, so both must use the experts' count.
+        num_physical_experts = experts.num_experts
         key = (
-            self.num_experts,
+            num_physical_experts,
             cap,
             experts.top_k,
             latent.shape[-1],
@@ -348,7 +352,7 @@ def ernie55_forward_megamoe_experts_kunlun(original_fn, self, latent, topk_outpu
         if buf is None:
             buf = _MEGA_SYMM_BUFFERS[key] = get_symm_buffer(
                 group=get_moe_ep_group().device_group,
-                num_experts=self.num_experts,  # global routed experts (512)
+                num_experts=num_physical_experts,
                 num_max_tokens_per_rank=cap,
                 num_topk=experts.top_k,
                 hidden=key[3],
@@ -443,3 +447,143 @@ def ernie55_gate_weight_dtype_kunlun(result, self, *args, **kwargs):
     if weight is not None and weight.dtype is torch.bfloat16:
         weight.data = weight.data.to(torch.float16)
     return result
+
+
+# ---------------------------------------------------------------------------
+# --ep-dispatch-algorithm dynamic / fake with redundant experts.
+#
+# Upstream's ERNIE 5.5 router has no expert-location support: it sizes the
+# experts by the logical count, never tells the recorder which layer is
+# routing, and rejects any non-trivial --init-expert-location. The three hooks
+# below add what the EP machinery needs; the logical-to-physical id remap
+# itself is already done by ``_post_process_topk_ids`` in the TopK hook.
+# ---------------------------------------------------------------------------
+
+
+@plugin_hook(
+    "sglang.srt.models.ernie55.Ernie5_5Moe.__init__",
+    type=HookType.AROUND,
+)
+def ernie55_moe_redundant_experts_kunlun(original_fn, self, *args, **kwargs):
+    """Size the routed experts by physical slots: logical experts plus replicas.
+
+    ``__init__`` passes ``num_experts=self.num_experts`` to the MoE factory, and
+    the experts object must exist by the time it returns, so the only seam is
+    the factory lookup: for the duration of ``__init__`` the ernie55 module's
+    ``get_moe_impl_class`` binding returns a constructor that adds the
+    redundant-expert count. Routing stays logical (TopK keeps the logical
+    count); the Kunlun MegaMoE hook sizes its symmetric buffer by the experts'
+    physical count.
+
+    Draft layers get no dispatch info, so they take no replicas.
+    """
+    import sys
+
+    from sglang.srt.runtime_context import get_exec
+
+    num_redundant = get_exec().moe.ep_num_redundant_experts
+    if num_redundant <= 0:
+        return original_fn(self, *args, **kwargs)
+    module = sys.modules["sglang.srt.models.ernie55"]
+    original_factory = module.get_moe_impl_class
+
+    def factory_with_replicas(quant_config):
+        """Wrap one MoE class so its constructor takes the physical count."""
+        moe_cls = original_factory(quant_config)
+
+        def build(*build_args, **build_kwargs):
+            """Construct the experts, adding replicas for a non-draft layer."""
+            if not self.topk.is_draft:
+                if build_args:
+                    build_args = (build_args[0] + num_redundant, *build_args[1:])
+                else:
+                    build_kwargs["num_experts"] += num_redundant
+            return moe_cls(*build_args, **build_kwargs)
+
+        return build
+
+    module.get_moe_impl_class = factory_with_replicas
+    try:
+        return original_fn(self, *args, **kwargs)
+    finally:
+        module.get_moe_impl_class = original_factory
+
+
+@plugin_hook(
+    "sglang.srt.models.ernie55.Ernie5_5Moe._route",
+    type=HookType.AROUND,
+)
+def ernie55_route_fake_dispatch_kunlun(
+    original_fn, self, hidden_states, gating_output, topk, renormalize
+):
+    """Zero the router's own correction bias while fake dispatch is active.
+
+    Fake dispatch overwrites the logits with U(5, 10), whose summed sigmoids
+    span ~0.01, and zeroes only the TopK-level bias, which this router never
+    reads. Left in, ``e_score_correction_bias`` would pick the top-k. The bias
+    is an ``nn.Parameter``, so it is swapped for a zero Parameter rather than
+    reassigned as a tensor, and restored afterwards.
+    """
+    from sglang.srt.runtime_context import get_exec
+
+    if get_exec().moe.ep_dispatch_algorithm != "fake" or self.topk.is_draft:
+        return original_fn(self, hidden_states, gating_output, topk, renormalize)
+    original_bias = self.e_score_correction_bias
+    self.e_score_correction_bias = torch.nn.Parameter(
+        torch.zeros_like(original_bias), requires_grad=False
+    )
+    try:
+        return original_fn(self, hidden_states, gating_output, topk, renormalize)
+    finally:
+        self.e_score_correction_bias = original_bias
+
+
+@plugin_hook(
+    "sglang.srt.models.ernie55.Ernie5_5Moe.forward",
+    type=HookType.AROUND,
+)
+def ernie55_forward_record_layer_kunlun(original_fn, self, hidden_states):
+    """Name this layer for the expert-distribution recorder.
+
+    ``TopK`` reports the selected ids to the global recorder, which keys them
+    by the current layer; without a current layer the record is dropped.
+    """
+    from sglang.srt.eplb.expert_distribution import (
+        get_global_expert_distribution_recorder,
+    )
+
+    with get_global_expert_distribution_recorder().with_current_layer(self.layer_id):
+        return original_fn(self, hidden_states)
+
+
+@plugin_hook(
+    "sglang.srt.eplb.expert_location.ModelConfigForExpertLocation.from_model_config",
+    type=HookType.AROUND,
+)
+def ernie55_expert_location_model_config_kunlun(original_fn, model_config):
+    """Give ERNIE 5.5 Flash the expert-location layout its model does not define.
+
+    Upstream's model has no ``get_model_config_for_expert_location``, so
+    ``from_model_config`` returns None and no expert-location metadata is
+    built. Return the layout here instead; other models are unaffected.
+    """
+    model_config_for_expert_location = original_fn(model_config)
+    if model_config_for_expert_location is not None:
+        return model_config_for_expert_location
+
+    from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
+    from sglang.srt.model_loader import get_model_architecture
+    from sglang.srt.models.ernie55 import Ernie5_5_MoeForCausalLM
+
+    model_class, _ = get_model_architecture(model_config)
+    if not isinstance(model_class, type) or not issubclass(
+        model_class, Ernie5_5_MoeForCausalLM
+    ):
+        return model_config_for_expert_location
+    hf_config = model_config.hf_config
+    # The checkpoint pins n_group to 1: no group routing to balance within.
+    return ModelConfigForExpertLocation(
+        num_layers=hf_config.num_hidden_layers,
+        num_logical_experts=hf_config.n_routed_experts,
+        num_groups=None,
+    )

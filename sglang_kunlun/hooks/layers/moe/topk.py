@@ -573,7 +573,9 @@ def select_experts_kunlun(
                 scoring_func=scoring_func,
             )
     else:
-        assert expert_location_dispatch_info is None
+        # Dispatch info is fine here: fake dispatch already rewrote the inputs
+        # above, and ``_post_process_topk_ids`` below remaps logical to physical
+        # for any algorithm, as upstream's custom-routing branch does.
         assert not apply_routed_scaling_factor_on_output, "Not implemented"
         topk_weights, topk_ids = custom_routing_function(
             hidden_states=hidden_states,
