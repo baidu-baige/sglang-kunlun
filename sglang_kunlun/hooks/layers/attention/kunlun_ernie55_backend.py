@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.deepseek_v4_backend import DEFAULT_INDEX_TOPK
 from sglang.srt.layers.attention.dsa.dsa_backend_mtp_precompute import (
@@ -31,6 +32,8 @@ from sglang.srt.model_executor.forward_context import (
     forward_context,
     get_forward_context,
 )
+
+from sglang.srt.runtime_context import get_exec, get_schedule
 
 from .kunlun_deepseek_v4_backend import (
     KunlunDeepseekV4AttnBackend,
@@ -43,7 +46,11 @@ from .kunlun_nsa_backend import (
     _cp_rowwise_split,
     sparse_prefill_fwd_opt_kunlun,
 )
-from .nsa.kunlun_dsa_indexer import _align_rows_to_q, _live_row_index
+from .nsa.kunlun_dsa_indexer import (
+    _align_rows_to_q,
+    _live_row_index,
+    paged_topk_chunk_rows,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -82,6 +89,12 @@ class KunlunErnie55MlaAttnBackend(KunlunDSAAttnBackend):
         import kunlun_ops
 
         self.window = window
+        self._graph_scores_workspace = None
+        self._graph_scores_stream = None
+        self._has_target_verify_graph = model_runner.spec_algorithm.is_speculative() and (
+            not model_runner.is_draft_worker
+            or model_runner.spec_algorithm.supports_target_verify_for_draft()
+        )
         self._align_graph_page_table_for_topk = (
             os.environ.get("ERNIE55_ALIGN_GRAPH_TOPK_PAGE_TABLE", "1") == "1"
         )
@@ -116,10 +129,78 @@ class KunlunErnie55MlaAttnBackend(KunlunDSAAttnBackend):
             kv_lod = kv_lod_cpu.to(metadata.dsa_seqlens_expanded.device, non_blocking=True)
             self._cp_prefill_kv_lod = (kv_lod_cpu, kv_lod)
 
+    def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int) -> None:
+        """Reserve one Scores buffer for serial MLA layers before VERIFY capture."""
+        super().init_cuda_graph_state(max_bs, max_num_tokens)
+        table = self.decode_cuda_graph_metadata.get("page_table")
+        configured_rows = paged_topk_chunk_rows()
+        if not self._has_target_verify_graph:
+            return
+        if table is None or configured_rows <= 0 or not self._align_graph_page_table_for_topk:
+            logger.info(
+                "ERNIE55 VERIFY Scores sharing unavailable: aligned=%s page_table=%s "
+                "paged_chunk_rows=%d",
+                self._align_graph_page_table_for_topk, table is not None, configured_rows,
+            )
+            return
+        overlap_cfg = get_exec().overlap
+        shape = (min(configured_rows, max_num_tokens), 1, table.shape[1])
+        if (
+            not get_schedule().disable_overlap_schedule
+            or overlap_cfg.enable_two_batch_overlap
+            or overlap_cfg.enable_single_batch_overlap
+        ):
+            logger.info(
+                "ERNIE55 VERIFY Scores sharing disabled by overlap; "
+                "chunked capture can allocate local Scores with shape=%s", shape,
+            )
+            return
+        workspace = self._graph_scores_workspace
+        if workspace is not None:
+            if (
+                workspace.shape[0] < shape[0]
+                or workspace.shape[1:] != shape[1:]
+                or workspace.device != table.device
+            ):
+                raise RuntimeError(
+                    f"Existing VERIFY Scores workspace {tuple(workspace.shape)} "
+                    f"on {workspace.device} cannot serve {shape} on {table.device}"
+                )
+            return
+        with self._memory_saver_adapter.region(tag=GPU_MEMORY_TYPE_CUDA_GRAPH):
+            self._graph_scores_workspace = torch.empty(
+                shape, dtype=torch.float32, device=table.device
+            )
+        # Captured graphs hold this address. Keep the stream binding when
+        # reusing the allocation, as older graphs may still refer to it.
+        workspace = self._graph_scores_workspace
+        logger.info(
+            "ERNIE55 preallocated VERIFY Scores workspace shape=%s bytes=%d",
+            shape, workspace.numel() * workspace.element_size(),
+        )
+
     def get_indexer_metadata(self, layer_id, forward_batch):
         """Return DSA indexer metadata with the ERNIE sliding window reserved."""
         metadata = super().get_indexer_metadata(layer_id, forward_batch)
-        return dataclasses.replace(metadata, topk_window=self.window)
+        workspace = self._graph_scores_workspace
+        if (
+            workspace is not None
+            and forward_batch.forward_mode.is_target_verify()
+            and _capturing()
+        ):
+            stream = torch.cuda.current_stream(workspace.device)
+            if self._graph_scores_stream is None:
+                self._graph_scores_stream = stream
+            if stream != self._graph_scores_stream:
+                raise RuntimeError(
+                    f"VERIFY Scores workspace capture stream changed from "
+                    f"{self._graph_scores_stream} to {stream}"
+                )
+        else:
+            workspace = None
+        return dataclasses.replace(
+            metadata, topk_window=self.window, graph_scores_workspace=workspace
+        )
 
     def _use_packed_prefill(self, q, slots, forward_batch):
         metadata = self.forward_metadata

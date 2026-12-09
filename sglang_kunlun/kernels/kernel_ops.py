@@ -7829,6 +7829,25 @@ def fused_eh_norm(
 # --------------------------------------------------------------------------- #
 
 
+@functools.cache
+def _dsa_page_table_chunk_config() -> tuple[int, int, int]:
+    """Load the deployment's live-column threshold and two element budgets."""
+    threshold, short_budget, long_budget = (
+        int(os.environ.get(name, default))
+        for name, default in (
+            ("ERNIE55_PAGE_TABLE_SHORT_MAX_COLS", "131072"),
+            ("ERNIE55_PAGE_TABLE_SHORT_BUDGET_MIB_ELEMENTS", "24"),
+            ("ERNIE55_PAGE_TABLE_LONG_BUDGET_MIB_ELEMENTS", "4"),
+        )
+    )
+    if threshold <= 0 or short_budget <= 0 or long_budget <= 0:
+        raise ValueError(
+            "ERNIE55 page-table chunk settings must be positive: "
+            f"threshold={threshold}, short_budget={short_budget}, long_budget={long_budget}"
+        )
+    return threshold, short_budget * 1024**2, long_budget * 1024**2
+
+
 def _dsa_write_page_tables(
     req_to_token: torch.Tensor,
     req_pool_indices: torch.Tensor,
@@ -7878,16 +7897,12 @@ def _dsa_write_page_tables(
     cols = torch.arange(max_cols, device=device, dtype=torch.int32)
     source = req_to_token[:, :max_cols]
     chunk_rows = rows
-    if (
-        page_table_1 is not None
-        and os.environ.get("ERNIE55_ALIGN_GRAPH_TOPK_PAGE_TABLE", "1") == "1"
-    ):
-        # Bound the number of elements in each temporary. Short KV batches
-        # can update a whole graph bucket without a per-row-block launch.
-        short_budget = int(os.environ.get("ERNIE55_PAGE_TABLE_SHORT_BUDGET_MIB_ELEMENTS", "16"))
-        if short_budget not in (16, 24):
-            raise ValueError("ERNIE55_PAGE_TABLE_SHORT_BUDGET_MIB_ELEMENTS must be 16 or 24")
-        element_budget = (short_budget if max_cols <= 131072 else 4) * 1024 * 1024
+    if page_table_1 is not None:
+        # The temporary footprint depends on the live source rectangle, not on
+        # whether the destination has alignment padding. Retain the measured
+        # short/long policy until a DSA workspace budget is available.
+        threshold, short_budget, long_budget = _dsa_page_table_chunk_config()
+        element_budget = short_budget if max_cols <= threshold else long_budget
         chunk_rows = min(rows, max(1, element_budget // max_cols))
 
     for start in range(0, rows, chunk_rows):

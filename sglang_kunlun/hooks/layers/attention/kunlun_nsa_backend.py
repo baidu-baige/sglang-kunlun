@@ -226,34 +226,32 @@ def sparse_prefill_fwd_opt_kunlun(
 
 
 def _selfcheck_fused(dst, score, lengths, src_page_table, topk, cu_seqlens_q):
-    """Compare the fused result against the torch path once, row by row (sets, any order).
-
-    A mismatch disables the fused path permanently: this path decides which tokens
-    attention reads, so a wrong result is an accuracy bug. Runs once, cost is negligible.
-    """
+    """Replace a mismatching fused result with the Torch reference in place."""
     global _PAGED_TOPK_SELFCHECK_DONE
     _PAGED_TOPK_SELFCHECK_DONE = True
     try:
-        os.environ["ERNIE55_FUSED_PAGED_TOPK"] = "0"      # make the recursive call take the torch branch
-        ref = _paged_topk_transform(score, lengths, src_page_table, topk, cu_seqlens_q)
+        ref = _paged_topk_transform(
+            score, lengths, src_page_table, topk, cu_seqlens_q, _force_torch=True
+        )
         bad = 0
-        for r in range(dst.shape[0]):
-            if (set(dst[r].tolist()) - {-1}) != (set(ref[r].tolist()) - {-1}):
+        for actual_row, reference_row in zip(dst.tolist(), ref.tolist()):
+            valid_count = len(reference_row) - reference_row.count(-1)
+            if (
+                sorted(actual_row[:valid_count]) != sorted(reference_row[:valid_count])
+                or any(slot != -1 for slot in actual_row[valid_count:])
+            ):
                 bad += 1
         if bad:
             _mark_fused_disabled("selfcheck mismatch on %d/%d rows" % (bad, dst.shape[0]))
+            dst.copy_(ref)
         else:
             logger.warning(
-                "ERNIE55 paged topk selfcheck passed: fused and torch select the same set per row "
-                "(rows=%s topk=%s width=%s table_width=%s)",
+                "ERNIE55 paged topk selfcheck passed (rows=%s topk=%s width=%s table_width=%s)",
                 dst.shape[0], topk, score.shape[1], src_page_table.shape[1],
             )
     except Exception as exc:
         _mark_fused_disabled("selfcheck itself raised " + repr(exc)[:140])
-    finally:
-        os.environ["ERNIE55_FUSED_PAGED_TOPK"] = "1"
-
-
+        raise
 
 
 def _paged_topk_transform(
@@ -265,6 +263,7 @@ def _paged_topk_transform(
     *,
     fast_path: bool = True,
     out: Optional[torch.Tensor] = None,
+    _force_torch: bool = False,
 ) -> torch.Tensor:
     """Pick the top-k scored positions and map them to page-1 cache slots.
 
@@ -290,7 +289,8 @@ def _paged_topk_transform(
     # Disable with ERNIE55_FUSED_PAGED_TOPK=0.
     _score_fused = score[:, :table_width] if width > table_width else score
     _fused_ok = (
-        os.environ.get("ERNIE55_FUSED_PAGED_TOPK", "1") != "0"
+        not _force_torch
+        and os.environ.get("ERNIE55_FUSED_PAGED_TOPK", "1") != "0"
         and not _PAGED_TOPK_FUSED_DISABLED
         and src_page_table.shape[0] == rows
         and table_width >= _score_fused.shape[1]
@@ -310,10 +310,11 @@ def _paged_topk_transform(
             if out is None else out
         )
         _sf = _score_fused if _score_fused.is_contiguous() else _score_fused.contiguous()
+        fused_lengths = lengths.clamp(max=_sf.shape[1]).to(torch.int32)
         try:
             torch.ops.xspeedgate_ops.topk_transform(
                 _sf,
-                lengths.clamp(max=_sf.shape[1]).to(torch.int32),
+                fused_lengths,
                 src_page_table,
                 dst_page_table,
                 topk,
@@ -325,13 +326,16 @@ def _paged_topk_transform(
         except Exception as exc:  # shape not accepted: fall back to torch for good
             _mark_fused_disabled("topk_transform raised: " + repr(exc)[:160])
             return _paged_topk_transform(
-                score, lengths, src_page_table, topk, cu_seqlens_q, out=out
+                score, lengths, src_page_table, topk, cu_seqlens_q,
+                fast_path=fast_path, out=out, _force_torch=True,
             )
         # Never under capture: the reference path's kernels would be recorded into the
         # graph and replayed every step. The int64 probe caught exactly that -- a
         # [rows, context] masked_fill + topk + sort baked into one decode bucket.
         if not _PAGED_TOPK_SELFCHECK_DONE and not _capturing():
-            _selfcheck_fused(dst_page_table, score, lengths, src_page_table, topk, cu_seqlens_q)
+            _selfcheck_fused(
+                dst_page_table, _sf, fused_lengths, src_page_table, topk, cu_seqlens_q
+            )
         return dst_page_table
 
     # KUNLUN_PERF: the torch path used to build an int64 [rows, width] mask and gather
@@ -530,6 +534,7 @@ class KunlunDSAIndexerMetadata(DSAIndexerMetadata):
     """
 
     topk_window: int = 0
+    graph_scores_workspace: Optional[torch.Tensor] = None
 
     def topk_lengths(self, lengths: torch.Tensor) -> torch.Tensor:
         """Return the eligible prefix lengths after excluding the sliding window."""
@@ -560,6 +565,29 @@ class KunlunDSAIndexerMetadata(DSAIndexerMetadata):
     def get_seqlens_int32_cpu(self) -> torch.Tensor:
         """Host mirror of ``cache_seqlens_int32``."""
         return self.attn_metadata.cache_seqlens_int32_cpu
+
+    def is_aligned_paged_topk(self, width: int, page_table: torch.Tensor) -> bool:
+        """Check whether this call can consume scores without column slicing."""
+        return (
+            self.attn_metadata.aligned_graph_topk
+            and width == page_table.shape[1]
+        )
+
+    def paged_topk_lengths(self, lengths: torch.Tensor, aligned_layout: bool):
+        """Keep alignment padding outside the valid TopK range."""
+        if aligned_layout:
+            return lengths.clamp(max=self.attn_metadata.max_seq_len_k)
+        return lengths
+
+    def run_paged_topk(
+        self, score, lengths, page_table, topk, cu_seqlens_q, *,
+        aligned_layout: bool, out: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Dispatch the shared kernel with the layout's TopK mode."""
+        return _paged_topk_transform(
+            score, lengths, page_table, topk, cu_seqlens_q,
+            fast_path=not aligned_layout, out=out,
+        )
 
     def topk_transform(
         self,
@@ -606,21 +634,11 @@ class KunlunDSAIndexerMetadata(DSAIndexerMetadata):
                 logits, seq_lens_topk, topk, row_starts=ks
             )
         if self.topk_transform_method == TopkTransformMethod.PAGED:
-            # A widened graph page table has storage beyond the legal KV range.
-            logical_width = self.attn_metadata.max_seq_len_k
-            aligned_graph_table = (
-                self.attn_metadata.aligned_graph_topk
-                and logits.shape[1] == page_table_size_1.shape[1]
-            )
-            if aligned_graph_table:
-                seq_lens_topk = seq_lens_topk.clamp(max=logical_width)
-            return _paged_topk_transform(
-                score=logits,
-                lengths=seq_lens_topk,
-                src_page_table=page_table_size_1,
-                topk=topk,
-                cu_seqlens_q=cu_seqlens_q_topk,
-                fast_path=not aligned_graph_table,
+            aligned_layout = self.is_aligned_paged_topk(logits.shape[1], page_table_size_1)
+            return self.run_paged_topk(
+                logits, self.paged_topk_lengths(seq_lens_topk, aligned_layout),
+                page_table_size_1, topk, cu_seqlens_q_topk,
+                aligned_layout=aligned_layout,
             )
         if self.topk_transform_method == TopkTransformMethod.RAGGED:
             from sgl_kernel import fast_topk_transform_ragged_fused
@@ -710,6 +728,21 @@ class KunlunDSAAttnBackend(DeepseekSparseAttnBackend):
         kwargs["aligned_graph_topk"] = aligned_graph_topk
         return KunlunDSAMetadata(**kwargs)
 
+    def _init_kpool_metadata_fusion(self):
+        """Bind the platform-selected VERIFY implementation once per backend."""
+        super()._init_kpool_metadata_fusion()
+        self._page_table_write_max_cols = None
+        self._verify_metadata_impl = self._fused_verify_metadata
+        self._fused_verify_metadata = self._write_verify_metadata
+
+    def _write_verify_metadata(self, *args, **kwargs):
+        """Limit the current fused VERIFY update to its live columns."""
+        max_cols = self._page_table_write_max_cols
+        width = kwargs.get("max_seqlen_k")
+        if max_cols is not None and width is not None:
+            kwargs["max_seqlen_k"] = min(width, max_cols)
+        return self._verify_metadata_impl(*args, **kwargs)
+
     def _is_aligned_graph_topk(self, metadata: DSAMetadata) -> bool:
         """Return whether the graph metadata uses an aligned page-1 table."""
         return (
@@ -768,14 +801,8 @@ class KunlunDSAAttnBackend(DeepseekSparseAttnBackend):
     ):
         """Capture-time metadata: upstream build + Kunlun ``cum_q_lod``."""
         super()._build_forward_metadata_cuda_graph(bs, seq_lens, forward_mode)
-        if (
-            getattr(self, "_align_graph_page_table_for_topk", False)
-            and self.forward_metadata.page_table_1 is not None
-        ):
-            logical_k = min(
-                self.forward_metadata.page_table_1.shape[1],
-                self.req_to_token.shape[1],
-            )
+        if self._is_aligned_graph_topk(self.forward_metadata):
+            logical_k = self._graph_page_table_width(self.forward_metadata)
             if self.forward_metadata.max_seq_len_k != logical_k:
                 self.forward_metadata = dataclasses.replace(
                     self.forward_metadata, max_seq_len_k=logical_k
@@ -795,7 +822,7 @@ class KunlunDSAAttnBackend(DeepseekSparseAttnBackend):
         actual_forward_mode: Optional[ForwardMode] = None,
     ):
         """Shared capture+replay body: upstream apply + Kunlun ``cum_q_lod``."""
-        live_max_cols = None
+        page_table_write_max_cols = None
         if (
             getattr(self, "_align_graph_page_table_for_topk", False)
             and forward_mode.is_target_verify()
@@ -804,17 +831,11 @@ class KunlunDSAAttnBackend(DeepseekSparseAttnBackend):
             and seq_lens_cpu.device.type == "cpu"
             and seq_lens_cpu.numel() >= bs > 0
         ):
-            live_max_cols = (
+            page_table_write_max_cols = (
                 int(seq_lens_cpu[:bs].max()) + self.speculative_num_draft_tokens
             )
-        orig_fused_verify = getattr(self, "_fused_verify_metadata", None)
-        if live_max_cols is not None and orig_fused_verify is not None:
-            def _bounded_fused_verify_metadata(*args, **kwargs):
-                """Limit fused VERIFY metadata updates to this batch's live columns."""
-                if "max_seqlen_k" in kwargs and kwargs["max_seqlen_k"] is not None:
-                    kwargs["max_seqlen_k"] = min(kwargs["max_seqlen_k"], live_max_cols)
-                return orig_fused_verify(*args, **kwargs)
-            self._fused_verify_metadata = _bounded_fused_verify_metadata
+        previous_max_cols = self._page_table_write_max_cols
+        self._page_table_write_max_cols = page_table_write_max_cols
         try:
             super()._apply_cuda_graph_metadata(
                 bs,
@@ -827,8 +848,7 @@ class KunlunDSAAttnBackend(DeepseekSparseAttnBackend):
                 actual_forward_mode=actual_forward_mode,
             )
         finally:
-            if live_max_cols is not None and orig_fused_verify is not None:
-                self._fused_verify_metadata = orig_fused_verify
+            self._page_table_write_max_cols = previous_max_cols
         self._rewrap_graph_metadata(bs, forward_mode)
 
     def init_forward_metadata_replay_cuda_graph_from_precomputed(

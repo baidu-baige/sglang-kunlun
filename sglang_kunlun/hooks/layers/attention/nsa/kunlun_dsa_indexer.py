@@ -35,6 +35,22 @@ from einops import rearrange
 from sglang.srt.environ import envs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
 
+_TOPK_CHUNK_ROWS = int(os.environ.get("ERNIE55_INDEXER_TOPK_CHUNK_ROWS") or "0")
+_SCALE_CHUNK_ROWS = int(os.environ.get("ERNIE55_GATHER_SCALE_CHUNK") or "8")
+_DIRECT_TOPK = os.environ.get("ERNIE55_INDEXER_DIRECT_TOPK", "1") == "1"
+
+
+def paged_topk_chunk_rows() -> int:
+    """Return the configured row limit when fused paged TopK is enabled."""
+    if _TOPK_CHUNK_ROWS < 0:
+        raise ValueError("ERNIE55_INDEXER_TOPK_CHUNK_ROWS must be non-negative")
+    if not envs.SGLANG_DSA_FUSE_TOPK.get():
+        return 0
+    if os.environ.get("ERNIE55_FUSED_PAGED_TOPK", "1") == "0":
+        return 0
+    return _TOPK_CHUNK_ROWS
+
+
 # Experimental DSA prefix attention-sink: number of leading positions to pin
 # into the selected top-k, and the additive logit boost that guarantees it.
 # ``DSV4_HISPARSE_PREFIX_SINK`` tokens, 0 = disabled (default). See the sink
@@ -795,33 +811,30 @@ def _get_topk_paged(
         )
     index_k = k_fp8 if direct_key else k_fp8.contiguous()
     page_table_1 = metadata.get_page_table_1()
-    logical_width = metadata.attn_metadata.max_seq_len_k
+    configured_rows = paged_topk_chunk_rows()
     if (
-        metadata.attn_metadata.aligned_graph_topk
+        configured_rows > 0
+        and metadata.attn_metadata.aligned_graph_topk
         and page_table_1 is not None
         and page_table_1.shape == (q_offset, max_seq_len)
         and q_offset > 0
         and q_fp8.shape[1] == 1
         and metadata.topk_transform_method.name == "PAGED"
         and not metadata.force_unfused_topk
-        and envs.SGLANG_DSA_FUSE_TOPK.get()
-        and os.environ.get("ERNIE55_FUSED_PAGED_TOPK", "1") != "0"
     ):
         return _get_topk_paged_chunked(
             indexer.index_topk, q_fp8, weights, seqlens_32_cpu, seqlens_32,
-            block_tables, page_table_1, logical_width, metadata, index_k,
-            kv_cache_fp8, page_size, head_dim,
+            block_tables, page_table_1, metadata, index_k,
+            kv_cache_fp8, page_size, head_dim, configured_rows,
         )
 
     # KUNLUN_PERF: gather_paged_scale takes a slow path when a single call carries
     # more than 8 rows (101.7 us -> 22543.9 us per call under graph replay); that is
     # the concurrency cliff at 8 -> 9 requests per rank. The op is per-row, so issuing
     # it in 8-row chunks is bit-exact. Disable with ERNIE55_GATHER_SCALE_CHUNK=0.
-    _gs_chunk = int(os.environ.get("ERNIE55_GATHER_SCALE_CHUNK", "8"))
+    _gs_chunk = _SCALE_CHUNK_ROWS
     _gs_rows = block_tables.shape[0]
     if _gs_chunk > 0 and _gs_rows > _gs_chunk:
-        stream_scale_chunks = os.environ.get("ERNIE55_ALIGN_GRAPH_TOPK_PAGE_TABLE", "1") == "1"
-        scale_parts = []
         k_scale = None
         for start in range(0, _gs_rows, _gs_chunk):
             end = min(start + _gs_chunk, _gs_rows)
@@ -834,17 +847,12 @@ def _get_topk_paged(
                 scale_offset=page_size * head_dim,
                 context_lens=seqlens_32[start:end],
             )
-            if stream_scale_chunks:
-                # Release each chunk after copying it on the same stream.
-                # Retaining every chunk until cat duplicates the full scale buffer.
-                if k_scale is None:
-                    k_scale = part.new_empty((_gs_rows, *part.shape[1:]))
-                k_scale[start:end].copy_(part)
-                del part
-            else:
-                scale_parts.append(part)
-        if not stream_scale_chunks:
-            k_scale = torch.cat(scale_parts, dim=0)
+            # Release each chunk after copying it on the same stream.
+            # Retaining every chunk until cat duplicates the full scale buffer.
+            if k_scale is None:
+                k_scale = part.new_empty((_gs_rows, *part.shape[1:]))
+            k_scale[start:end].copy_(part)
+            del part
     else:
         k_scale = torch.ops.xspeedgate_ops.gather_paged_scale(
             kv_cache=kv_cache_fp8,
@@ -953,84 +961,78 @@ def _get_topk_paged(
 
 def _get_topk_paged_chunked(
     topk, q, weights, lengths_cpu, lengths, block_tables, page_table,
-    logical_width, metadata, index_k, kv_cache, page_size, head_dim,
+    metadata, index_k, kv_cache, page_size, head_dim, configured_rows,
 ):
     """Process aligned paged indexer rows without full-batch scale or logits."""
-    from sglang_kunlun.hooks.layers.attention.kunlun_nsa_backend import (
-        _paged_topk_transform,
-    )
-
     rows, width = page_table.shape
-    configured_rows = int(os.environ.get("ERNIE55_INDEXER_TOPK_CHUNK_ROWS", "160"))
-    if configured_rows not in (32, 64, 128, 160):
-        raise ValueError("ERNIE55_INDEXER_TOPK_CHUNK_ROWS must be one of 32, 64, 128, 160")
     chunk_rows = min(rows, configured_rows)
-    scores = torch.empty((chunk_rows, 1, width), dtype=torch.float32, device=q.device)
+    workspace = metadata.graph_scores_workspace
+    score_shape = (chunk_rows, q.shape[1], width)
+    if workspace is None:
+        scores = torch.empty(score_shape, dtype=torch.float32, device=q.device)
+    else:
+        if (
+            workspace.device != q.device
+            or workspace.dtype != torch.float32
+            or workspace.shape[0] < chunk_rows
+            or workspace.shape[1:] != score_shape[1:]
+        ):
+            raise RuntimeError(
+                f"VERIFY Scores workspace {tuple(workspace.shape)} "
+                f"({workspace.dtype}, {workspace.device}) cannot serve "
+                f"{score_shape} (float32, {q.device})"
+            )
+        scores = workspace[:chunk_rows]
     selected = torch.full((q.shape[0], topk), -1, dtype=torch.int32, device=q.device)
     if q.dtype == torch.int8 and _FOLD_Q127:
         weights = weights / 127
-    eligible_lengths = metadata.topk_lengths(lengths).clamp(max=logical_width)
-    eligible_lengths = eligible_lengths.to(torch.int32)
-    direct_scale = os.environ.get("ERNIE55_INDEXER_DIRECT_SCALE") == "1"
-    direct_topk = os.environ.get("ERNIE55_INDEXER_DIRECT_TOPK") == "1"
-    scale_chunk = 64 if direct_scale else 8
-    scale_buffer = None
+    # The chunked entry point already checks the aligned table and score shape.
+    aligned_layout = True
+    eligible_lengths = metadata.paged_topk_lengths(
+        metadata.topk_lengths(lengths), aligned_layout
+    ).to(torch.int32)
+    scale_chunk = _SCALE_CHUNK_ROWS if _SCALE_CHUNK_ROWS > 0 else chunk_rows
     for start in range(0, rows, chunk_rows):
         end = min(start + chunk_rows, rows)
         row_slice = slice(start, end)
         chunk_scores = scores[:end - start]
-        if end - start <= scale_chunk:
+        # Consume each scale tile immediately and keep the scores for one TopK.
+        for scale_start in range(start, end, scale_chunk):
+            scale_end = min(scale_start + scale_chunk, end)
+            scale_rows = slice(scale_start, scale_end)
             scale = torch.ops.xspeedgate_ops.gather_paged_scale(
                 kv_cache=kv_cache,
-                block_tables=block_tables[row_slice],
+                block_tables=block_tables[scale_rows],
                 page_size=page_size,
                 head_dim=head_dim,
                 max_seq_len=width,
                 scale_offset=page_size * head_dim,
-                context_lens=lengths[row_slice],
+                context_lens=lengths[scale_rows],
             )
-        else:
-            # Keep gather on its <=64-row fast path while amortizing logits and TopK launches.
-            for scale_start in range(start, end, scale_chunk):
-                scale_end = min(scale_start + scale_chunk, end)
-                scale_rows = slice(scale_start, scale_end)
-                part = torch.ops.xspeedgate_ops.gather_paged_scale(
-                    kv_cache=kv_cache,
-                    block_tables=block_tables[scale_rows],
-                    page_size=page_size,
-                    head_dim=head_dim,
-                    max_seq_len=width,
-                    scale_offset=page_size * head_dim,
-                    context_lens=lengths[scale_rows],
-                )
-                if scale_buffer is None:
-                    scale_buffer = part.new_empty((chunk_rows, *part.shape[1:]))
-                scale_buffer[scale_start - start:scale_end - start].copy_(part)
-                del part
-            scale = scale_buffer[:end - start]
-        if q.dtype == torch.int8 and not _FOLD_Q127:
-            scale /= 127
-        kunlun_ops.I8_paged_mqa_logits(
-            q=q[row_slice],
-            fused_kv_cache=[index_k, scale.contiguous()],
-            weights=weights[row_slice],
-            context_lens=[lengths_cpu[row_slice], lengths[row_slice]],
-            block_table=block_tables[row_slice],
-            max_context_len=width,
-            clean_logits=False,
-            out=chunk_scores,
-            use_xfa_boost=False,
-        )
-        del scale
+            if q.dtype == torch.int8 and not _FOLD_Q127:
+                scale /= 127
+            kunlun_ops.I8_paged_mqa_logits(
+                q=q[scale_rows],
+                fused_kv_cache=[index_k, scale.contiguous()],
+                weights=weights[scale_rows],
+                context_lens=[lengths_cpu[scale_rows], lengths[scale_rows]],
+                block_table=block_tables[scale_rows],
+                max_context_len=width,
+                clean_logits=False,
+                out=chunk_scores[scale_start - start:scale_end - start],
+                use_xfa_boost=False,
+            )
+            del scale
         flat_scores = chunk_scores.view(end - start, width)
         if _PREFIX_SINK > 0:
             flat_scores[:, :min(_PREFIX_SINK, width)] += _PREFIX_SINK_BOOST
         destination = selected[row_slice]
-        result = _paged_topk_transform(
+        result = metadata.run_paged_topk(
             flat_scores, eligible_lengths[row_slice], page_table[row_slice],
-            topk, None, fast_path=False, out=destination if direct_topk else None,
+            topk, None, aligned_layout=aligned_layout,
+            out=destination if _DIRECT_TOPK else None,
         )
-        if not direct_topk:
+        if not _DIRECT_TOPK:
             destination.copy_(result)
     return selected
 
