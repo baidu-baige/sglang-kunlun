@@ -38,8 +38,7 @@ importlib.import_module("sglang.kernels.ops.speculative.sampling")
 from . import dflash_info_v2  # noqa: E402,F401
 from . import draft_utils  # noqa: E402,F401
 from . import dspark_draft_backend  # noqa: E402,F401
-from . import dspark_greedy_graph  # noqa: E402,F401
-from . import dspark_num_token_h2d  # noqa: E402,F401
+from . import dspark_post_markov  # noqa: E402,F401
 from . import dspark_precision  # noqa: E402,F401
 from . import dspark_torch_dispatch  # noqa: E402,F401
 from . import dspark_xpu_ops  # noqa: E402,F401  must come after dspark_torch_dispatch
