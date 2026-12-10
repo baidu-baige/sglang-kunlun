@@ -112,9 +112,16 @@ def linear_apply_kunlun(
         x_q,
         layer.weight.data,
         out,
+        x_trans=False,
+        w_trans=True,
+        alpha=1.0,
+        beta=0.0,
         bias=bias,
         x_pc_max=x_scale,
         w_pc_max=layer.weight_scale.data,
+        # Batch-invariant kernel only where N is unaligned; same reasoning as
+        # int8_dense_online.py.
+        stable=bool(w_shape[0] % 128),
     )
     # dump_linear_stage(layer, "matmul.output", out)
     # if dsv4_layer_id is not None:

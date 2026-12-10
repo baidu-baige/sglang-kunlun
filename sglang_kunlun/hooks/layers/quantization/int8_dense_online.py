@@ -85,18 +85,29 @@ def method_for(layer: torch.nn.Module, prefix: str):
         return None
     in_size = getattr(layer, "input_size", None)
     out_size = getattr(layer, "output_size", None)
-    if in_size is None or out_size is None or in_size % _ALIGN or out_size % _ALIGN:
-        # The INT8 GEMM wants 128-aligned dims; a mis-aligned layer is not
+    if in_size is None or out_size is None or in_size % _ALIGN:
+        # The INT8 GEMM still wants a 128-aligned K; a mis-aligned layer is not
         # worth its own kernel path.
         logger.info(
-            "EB5_INT8_DENSE: keeping %s in BF16 (in=%s out=%s not both "
-            "divisible by %d)",
+            "EB5_INT8_DENSE: keeping %s in BF16 (in=%s not divisible by %d)",
             prefix,
             in_size,
-            out_size,
             _ALIGN,
         )
         return None
+    if out_size % _ALIGN:
+        # N no longer has to be 128-aligned: kunlun_ops 0.1.286 runs these
+        # shapes on the batch-invariant kernel (``stable=True`` below), which is
+        # what fixed the large-M per-token/per-channel deviation. Log it so a run
+        # shows which layers left the BF16 fallback (e.g. DSv4's
+        # fused_qkv_a_proj_with_mqa, out=1600).
+        logger.info(
+            "EB5_INT8_DENSE: online INT8 for unaligned-N %s (out=%s not "
+            "divisible by %d)",
+            prefix,
+            out_size,
+            _ALIGN,
+        )
     if not _LOGGED:
         _LOGGED = True
         logger.info(
@@ -178,12 +189,26 @@ class OnlineInt8LinearMethod:
             kunlun_ops.quant2d(x, x_q, x_scale, force_sdnn=True)
         if bias is None:
             bias = getattr(layer, "bias", None)
+        # The batch-invariant kernel is only needed when N is not 128-aligned:
+        # on an aligned N the plain kernel is already batch invariant (measured
+        # bit-identical to stable=True for N=1664), so paying its 8-44% overhead
+        # there buys nothing. On an unaligned N (e.g. out=1600) it is what keeps
+        # the result both batch invariant and identical to the padded shape.
+        stable = bool(w_shape[0] % _ALIGN)
         kunlun_ops.matmul(
             x_q,
             layer.weight.data,
             out,
+            x_trans=False,
+            w_trans=True,
+            alpha=1.0,
+            beta=0.0,
             bias=bias,
             x_pc_max=x_scale,
             w_pc_max=layer.weight_scale.data,
+            # The op silently falls back to False on its own when x_trans=True /
+            # w_trans=False / bf16 output / per-tensor scale, so keep those
+            # preconditions true here.
+            stable=stable,
         )
         return out

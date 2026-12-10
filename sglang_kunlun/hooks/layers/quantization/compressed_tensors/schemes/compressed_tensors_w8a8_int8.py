@@ -96,8 +96,15 @@ class KunlunCompressedTensorsW8A8Int8(CompressedTensorsW8A8Int8):
             x_q,
             layer.weight.data,
             out,
+            x_trans=False,
+            w_trans=True,
+            alpha=1.0,
+            beta=0.0,
             bias=bias.to(torch.float32) if bias is not None else None,
             x_pc_max=x_scale,
             w_pc_max=layer.weight_scale.data,
+            # Batch-invariant kernel only where N is unaligned; same reasoning
+            # as int8_dense_online.py.
+            stable=bool(output_size % 128),
         )
         return out
