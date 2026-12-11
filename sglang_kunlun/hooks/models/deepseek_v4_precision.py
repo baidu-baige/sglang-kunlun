@@ -12,7 +12,10 @@ from torch import nn
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.plugins.hook_registry import HookType, plugin_hook
 from sglang.srt.utils import get_bool_env_var
-from sglang_kunlun.kernels.kernel_ops import dsv4_mqa_wo_a_einsum_kunlun
+from sglang_kunlun.kernels.kernel_ops import (
+    dsv4_mqa_wo_a_einsum_kunlun,
+    dsv4_mqa_wo_a_int8_kunlun,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -581,7 +584,13 @@ def mqa_forward_global_head_layout_kunlun(
         )
 
     o = o.view(o.shape[0], self.n_local_groups, -1)
-    if upstream._FP8_WO_A_GEMM:
+    wo_a = self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1)
+    if wo_a.dtype == torch.int8:
+        wo_a_absmax = self.wo_a.weight_scale.data.view(
+            self.n_local_groups, self.o_lora_rank, 1
+        )
+        o = dsv4_mqa_wo_a_int8_kunlun(o, wo_a, wo_a_absmax)
+    elif upstream._FP8_WO_A_GEMM:
         import deep_gemm
 
         token_count, group_count, group_dim = o.shape

@@ -185,6 +185,52 @@ def dsv4_mqa_wo_a_einsum_kunlun(
     # return torch.einsum("tgd,grd->tgr", o, weight)
 
 
+def dsv4_mqa_wo_a_int8_kunlun(
+    o: torch.Tensor, weight: torch.Tensor, weight_absmax: torch.Tensor
+) -> torch.Tensor:
+    """W8A8 version of the DSV4 wo_a reduction: dynamic-quantize o, int8 GEMM.
+
+    Computes the same contraction as ``dsv4_mqa_wo_a_einsum_kunlun`` but keeps
+    the weight in its checkpoint int8 form instead of dequantizing it to bf16:
+
+        x_absmax[t,g] = max_d |o[t,g,d]|
+        out[t,g,r]    = sum_d rn(o[t,g,d] * 127 / x_absmax[t,g]) * weight[g,r,d]
+                        * (x_absmax[t,g] / 127) * (weight_absmax[g,r] / 127)
+
+    ``kunlun_ops.I8_mla_bmm`` is quant2d_with_scale_transpose + xblas::fc_batch,
+    i.e. the activation quantization is per ``(t, g)`` row -- the same
+    granularity as quantizing ``o.reshape(T * G, D)``. Measured on the TP4
+    deployment shape it is 1.5x-3.3x faster than quant2d + the fp16 einsum
+    (bf16 input more, since the fp16 einsum round-trips bf16 through fp16).
+
+    Args:
+        o: [T, G, D] activation, fp16/bf16.
+        weight: [G, R, D] int8 weight (``wo_a.weight`` viewed per group).
+        weight_absmax: [G, R, 1] fp32 per-output-channel **absmax**, i.e. the
+            checkpoint's per-channel dequant step scaled by 127 -- the same
+            ``w_pc_max`` convention the W8A8 linear method uses.
+
+    Returns:
+        [T, G, R] with the dtype of ``o``.
+    """
+    import kunlun_ops
+
+    out = torch.empty(
+        (o.shape[0], o.shape[1], weight.shape[1]),
+        dtype=o.dtype,
+        device=o.device,
+    )
+    if o.shape[0] == 0:
+        return out
+    kunlun_ops.I8_mla_bmm(
+        o.contiguous(),
+        weight.contiguous(),
+        weight_absmax.contiguous(),
+        out,
+    )
+    return out
+
+
 def dsv4_mqa_forward_with_full_sink_kunlun(original_fn, self, *args, **kwargs):
     """Expose the full attention sink while MQALayer.forward runs."""
 

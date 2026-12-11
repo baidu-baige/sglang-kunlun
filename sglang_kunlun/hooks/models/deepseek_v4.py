@@ -467,6 +467,42 @@ def _dequant_int8_per_channel(weight: torch.Tensor, scale: torch.Tensor) -> torc
     return (weight.to(torch.float32) * scale.to(torch.float32)).to(torch.bfloat16)
 
 
+def wo_a_bf16() -> bool:
+    """``SGLANG_KUNLUN_DSV41_WO_A_BF16=1``: dequantize wo_a and run the bf16 einsum.
+    """
+    import os
+
+    return os.environ.get("SGLANG_KUNLUN_DSV41_WO_A_BF16", "0") == "1"
+
+
+@plugin_hook(
+    "sglang.srt.models.deepseek_v4.MqaAttentionBase.__init__",
+    type=HookType.BEFORE,
+)
+def keep_wo_a_quant_config_kunlun(self, *args, **kwargs):
+    """Let the quantization scheme own ``wo_a`` so it keeps int8 weight + scale.
+    """
+    if wo_a_bf16():
+        return None
+    if "wo_a_keeps_quant_config" in kwargs:
+        if not _dspark_attention_keeps_wo_a_quant(self):
+            return None
+    kwargs["wo_a_keeps_quant_config"] = True
+    return (self, *args), kwargs
+
+
+def _dspark_attention_keeps_wo_a_quant(owner) -> bool:
+    """Whether this is the DSpark draft, which may now keep wo_a int8 too.
+    """
+    if type(owner).__name__ != "DSparkAttention":
+        return False
+    try:
+        from sglang_kunlun.hooks.models import dsv41_dspark_weights  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
 @plugin_hook(
     "sglang.srt.models.deepseek_v4._prepare_deepseek_v4_weights",
     type=HookType.REPLACE,
@@ -477,10 +513,15 @@ def _prepare_deepseek_v4_weights_kunlun(weights, quant_config):
     The 4.1 tree's transform only matches the FP8 wo_a layout
     (``.wo_a.weight`` fp8 + ``.wo_a.scale`` block scales). The W8A8-INT8 release
     stores ``.wo_a.weight`` I8 [O, I] with a per-output-channel
-    ``.wo_a.weight_scale`` BF16 [O, 1]. The model builds ``wo_a`` as bf16
-    (``wo_a_quant_config`` is None when the quant config is not FP8), so without
-    this branch the scale is an unknown parameter -- dropped with a
-    "not found in params_dict" warning -- and wo_a would be used unscaled.
+    ``.wo_a.weight_scale`` BF16 [O, 1].
+
+    ``wo_a`` keeps its quant config (see ``keep_wo_a_quant_config_kunlun``), so
+    the int8 weight and its scale both have parameters to land in and the pair
+    passes through untouched. ``wo_a.weight.dtype`` then decides the forward:
+    int8 runs the W8A8 absorb GEMM, anything else the fp16 einsum.
+
+    With ``SGLANG_KUNLUN_DSV41_WO_A_BF16=1`` the model builds ``wo_a`` as bf16
+    and the int8 pair is folded here, restoring the upstream behaviour.
 
     Everything that is not wo_a passes through untouched; the FP8 branch keeps
     the upstream ``_dequant_fp8`` so this hook is format-agnostic.
@@ -488,6 +529,7 @@ def _prepare_deepseek_v4_weights_kunlun(weights, quant_config):
     from sglang.srt.models.deepseek_v4 import _dequant_fp8
 
     pending: dict[str, dict[str, torch.Tensor]] = {}
+    keep_int8 = not wo_a_bf16()
 
     def _emit(prefix: str, bucket: dict) -> Optional[tuple]:
         """Emit only when the companion scale has arrived; otherwise keep waiting.
@@ -508,6 +550,18 @@ def _prepare_deepseek_v4_weights_kunlun(weights, quant_config):
         return None
 
     for name, tensor in weights:
+        # In the default int8 mode the scheme owns the weight and its scale, so
+        # neither needs buffering.
+        if (
+            keep_int8
+            and name.endswith(".wo_a.weight")
+            and tensor.dtype == torch.int8
+        ):
+            yield name, tensor
+            continue
+        if keep_int8 and name.endswith(".wo_a.weight_scale"):
+            yield name, tensor
+            continue
         if name.endswith(".wo_a.weight"):
             prefix = name[: -len(".weight")]
             bucket = pending.setdefault(prefix, {})

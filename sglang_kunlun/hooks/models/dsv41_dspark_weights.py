@@ -1,11 +1,12 @@
-"""W8A8-INT8 weight handling for the DSpark draft (MTP) loader.
+"""W8A8-INT8 weight handling and wo_a absorb GEMM for the DSpark draft (MTP).
 
 `DeepseekV4ForCausalLMDSpark.load_weights` runs the same FP8-only
 `_dequant_fp8_wo_a_streaming` transform as the main model, but the draft builds
-`wq_a` / `wkv` / `wo_a` unquantized (`DSparkAttention` passes
-`wo_a_fp8=False, wo_a_keeps_quant_config=False`, and `wq_a`/`wkv` end up without a
-`weight_scale` parameter). The W8A8-INT8 checkpoint therefore leaves their
-`weight_scale` tensors unmatched --
+`wq_a`/`wkv` unquantized on checkpoints that do not target them, and upstream
+also builds `wo_a` unquantized (`DSparkAttention` passes `wo_a_fp8=False,
+wo_a_keeps_quant_config=False`; `keep_wo_a_quant_config_kunlun` now flips the
+latter so `wo_a` keeps the int8 scheme). A W8A8-INT8 checkpoint leaves the
+unquantized projections' `weight_scale` tensors unmatched --
 
     DSpark V4 draft: unexpected weight 'mtp.0.attn.wq_a.weight_scale'
                       -> 'stages.0.self_attn.wq_a.weight_scale'
@@ -20,10 +21,19 @@ scale is then flushed as an orphan -- which is exactly the 72-warning symptom.
 
 The draft loader is fed the whole checkpoint stream, so only `mtp.*` names are
 considered here; the main model's own loader handles its tensors.
+
+``wo_a`` keeps its quant config (see ``keep_wo_a_quant_config_kunlun``), so the
+checkpoint scheme creates the int8 ``wo_a.weight`` **and** its ``weight_scale``
+parameter. ``_needs_dequant`` then sees the scale parameter and passes the pair
+through untouched. The forward is chosen purely by ``wo_a.weight.dtype``: int8
+runs ``kunlun_ops.I8_mla_bmm``, bf16/fp16 takes the einsum. With
+``SGLANG_KUNLUN_DSV41_WO_A_BF16=1`` the model builds wo_a as bf16, so the
+dequant-at-load path below applies instead.
 """
 
 from __future__ import annotations
 
+import contextvars
 import re
 from typing import Callable, Iterable, Optional, Tuple
 
@@ -129,3 +139,67 @@ def load_weights_around_kunlun(original_fn, self, weights):
             flush=True,
         )
     return result
+
+
+# ---------------------------------------------------------------------------
+# W8A8 wo_a forward for the DSpark draft
+#
+# ``DSparkAttention.forward`` reduces ``o @ wo_a`` through the module-level
+# ``_apply_wo_a_bf16_matmul`` helper (the plain einsum is the NPU branch). An
+# int8 weight must take neither -- the helper only receives the weight while the
+# absmax lives on ``self.wo_a.weight_scale`` -- so publish the absmax in a
+# ContextVar around the forward and intercept the helper with an AROUND hook.
+# ---------------------------------------------------------------------------
+_DSPARK_WO_A_ABSMAX = contextvars.ContextVar(
+    "kunlun_dspark_wo_a_absmax", default=None
+)
+
+
+@plugin_hook(
+    "sglang.srt.models.deepseek_v4_dspark.DSparkAttention.forward",
+    type=HookType.AROUND,
+)
+def dspark_wo_a_int8_forward_kunlun(original_fn, self, *args, **kwargs):
+    """Publish wo_a's per-channel absmax around the draft forward.
+
+    ``wo_a.weight.dtype`` alone decides the branch: bf16/fp16 takes the
+    untouched original path, int8 runs the absorb GEMM through the AROUND'd
+    helper below. On 1.0 the forward always routes non-NPU through
+    ``_apply_wo_a_bf16_matmul`` (``fast_path`` comes from ``self.is_dsv41``),
+    so there is no fast-kernel switch to force here.
+    """
+    if self.wo_a.weight.dtype != torch.int8:
+        return original_fn(self, *args, **kwargs)
+    absmax = self.wo_a.weight_scale.data.view(
+        self.n_local_groups, self.o_lora_rank, 1
+    )
+    token = _DSPARK_WO_A_ABSMAX.set(absmax)
+    try:
+        return original_fn(self, *args, **kwargs)
+    finally:
+        _DSPARK_WO_A_ABSMAX.reset(token)
+
+
+@plugin_hook(
+    "sglang.srt.models.deepseek_v4_dspark._apply_wo_a_bf16_matmul",
+    type=HookType.AROUND,
+)
+def dspark_wo_a_matmul_int8_kunlun(
+    original_fn, o: torch.Tensor, wo_a: torch.Tensor, *args, **kwargs
+) -> torch.Tensor:
+    """Run the draft's absorb GEMM in int8 when the weight stayed int8."""
+    if wo_a.dtype != torch.int8:
+        # AROUND, not REPLACE: the registry's REPLACE rewrites *every* module
+        # that bound this function, including the defining module, so
+        # re-importing it here called back into this hook and recursed.
+        # ``original_fn`` is the pre-patch implementation.
+        return original_fn(o, wo_a, *args, **kwargs)
+    absmax = _DSPARK_WO_A_ABSMAX.get()
+    if absmax is None:
+        raise RuntimeError(
+            "int8 DSpark wo_a reached the absorb GEMM without a stashed "
+            "weight_scale; the DSparkAttention.forward AROUND hook did not run."
+        )
+    from sglang_kunlun.kernels.kernel_ops import dsv4_mqa_wo_a_int8_kunlun
+
+    return dsv4_mqa_wo_a_int8_kunlun(o, wo_a, absmax)

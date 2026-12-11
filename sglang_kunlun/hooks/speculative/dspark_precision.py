@@ -34,6 +34,7 @@ logger = logging.getLogger(__name__)
 _DSPARK_EXTRA_QUANT_IGNORE = (
     r"re:.*mtp\.\d+\.self_attn\.wq_a$",
     r"re:.*mtp\.\d+\.self_attn\.wkv$",
+    r"re:.*mtp\.\d+\.self_attn\.wo_a$",
 )
 
 
