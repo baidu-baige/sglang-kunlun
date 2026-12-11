@@ -8652,6 +8652,27 @@ def combine_topk_swa_indices_kunlun(
     Preserve holes and scanned-prefix lengths, including explicit request-window
     indices introduced in 0.5.22. Output buffers may be reused across layers.
 
+    XSpeedGate exports ``combine_topk_swa_indices`` (same ABI, in-place), so the
+    common case is one launch instead of the ~70 torch kernels the fallback
+    below fires (29 distinct aten ops, measured at 32k tokens / topk 512).
+
+    The op and the torch body differ on MLP-sync padding rows: rows past
+    ``query_start_loc[-1] - query_start_loc[0]`` belong to no request, torch
+    gates every column on ``owned`` and emits ``-1`` / length 0, while the op
+    derives ``topk_len``/``swa_len`` from ``pos`` alone and a padding row
+    (``query_pos`` padded with 0) gets ``indices[0] = swa_base[last_req]`` and
+    ``lens = 1``. Measured on P800: 300 random cases (ratio 1/2/4/128, topk
+    0/8/64, window 128/256, qsl offsets, holes) diverge in 82/82 padded cases
+    and in 0 cases without padding; seq up to 1M and n=32k are clean. The tail
+    mask below restores torch semantics; it is computed on device (no host sync)
+    so this path differs from the torch one only by the kernel itself.
+
+    ``SGLANG_KUNLUN_FUSED_COMBINE_TOPK=0`` restores the torch body for A/B; the
+    vendor kernel is the default now that the padding fix passed an end-to-end
+    accuracy run (2026-12-09, DP8/EP8/CP1 + DSPARK). The fallback additionally
+    covers explicit request-window indices (``swa_indices``), non-contiguous or
+    non-int32 inputs, and builds that predate the op.
+
     Args:
         topk_indices: Per-query compressed-token selections; negative entries are holes.
         query_start_loc: Cumulative query offsets delimiting requests.
@@ -8684,6 +8705,61 @@ def combine_topk_swa_indices_kunlun(
     if n == 0 or seq_lens.numel() == 0:
         out_indices.fill_(-1)
         out_lens.zero_()
+        return out_indices, out_lens
+    if (
+        os.environ.get("SGLANG_KUNLUN_FUSED_COMBINE_TOPK", "1") != "0"
+        and swa_indices is None
+        # The op derives num_reqs from seq_lens and rebases query_start_loc
+        # internally; a mismatched prefix table would index out of bounds.
+        and query_start_loc.numel() == seq_lens.numel() + 1
+        and getattr(
+            getattr(torch.ops, "xspeedgate_ops", None),
+            "combine_topk_swa_indices",
+            None,
+        )
+        is not None
+        and all(
+            t.dtype == torch.int32 and t.is_contiguous()
+            for t in (
+                out_indices,
+                out_lens,
+                topk_indices,
+                query_start_loc,
+                query_pos,
+                seq_lens,
+                gather_lens,
+                compressed_base,
+                swa_base,
+            )
+        )
+    ):
+        torch.ops.xspeedgate_ops.combine_topk_swa_indices(
+            out_indices,
+            out_lens,
+            topk_indices,
+            query_start_loc,
+            query_pos,
+            seq_lens,
+            gather_lens,
+            compressed_base,
+            swa_base,
+            window_size,
+            compress_ratio,
+            int(topk),
+        )
+        # The op derives ``topk_len``/``swa_len`` from ``pos`` alone, so a row
+        # past the last request (``query_pos`` padded with 0) gets one real
+        # slot -- ``indices[0] = swa_base[last_req]``, ``lens = 1`` -- where the
+        # torch body gates every column on ``owned`` and emits ``-1`` / 0. Mask
+        # the tail back so the two paths agree. Computed on device on purpose:
+        # a host-side ``.item()`` would be the only thing besides the kernel
+        # itself that separates this path from the torch one (it blocks the CPU
+        # mid-forward), and that must not be a variable in an A/B.
+        tail = torch.arange(n, device=device, dtype=torch.int32) >= (
+            query_start_loc[-1] - query_start_loc[0]
+        )
+        out_lens.masked_fill_(tail, 0)
+        out_indices.masked_fill_(tail[:, None], -1)
         return out_indices, out_lens
     offsets = query_start_loc - query_start_loc[0]
     rows = torch.arange(n, device=device, dtype=offsets.dtype)
