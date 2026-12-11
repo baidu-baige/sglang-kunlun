@@ -1496,21 +1496,42 @@ def fused_store_cache_kunlun(
         flat[(rbase[:, None] + rope_lane[None, :]).reshape(-1)] = rope.reshape(-1)
 
 
-def _low_ratio_layout_int(layout, cache: torch.Tensor) -> int:
-    """Map upstream KVLayout enum/str to the XSpeedGate op layout integer."""
+_LAYOUT_INT = {"v4": 0, "v41": 1, "v41_fp4": 2}
+_LAYOUT_PLAIN = 3
+# `--kv-cache-dtype int8` uses the Kunlun 604 B/token mixed cache
+# (`dsv4_mixed_kv`), which upstream labels `v4`. That marker is wrong for this
+# pool (584 B/token) and the kernels would silently write 20 B off per token.
+# xspeedgate >= 1.7.0+21d7e64 adds layout 4 (MIXED_INT8) for exactly this pool,
+# so detect it from the cache itself instead of trusting the marker.
+_LAYOUT_MIXED_INT8 = 4
+
+
+def _low_ratio_layout_int(layout, cache: torch.Tensor, page_size: int) -> int:
+    """Map upstream KVLayout enum/str to the XSpeedGate op layout integer.
+
+    A bf16/fp16 cache is the Kunlun half cache, which is `PLAIN` regardless of
+    the marker upstream attached (that marker prices the N-card packing).
+    An int8/uint8 cache is the 604 B/token MIXED_INT8 pool; upstream still
+    reports `v4` for it, so the dtype/width check -- not the marker -- decides.
+    """
     if cache.dtype in (torch.bfloat16, torch.float16):
-        return 3
-    if cache.dtype == torch.int8:
-        raise NotImplementedError(
-            "fused low-ratio compress does not support Kunlun 604 B mixed int8 cache"
-        )
-    mapping = {"v4": 0, "v41": 1, "v41_fp4": 2}
+        return _LAYOUT_PLAIN
+    if cache.dtype in (torch.int8, torch.uint8):
+        expected = int(page_size) * dsv4_mixed_kv.STRIDE
+        if int(cache.shape[1]) != expected:
+            raise RuntimeError(
+                "fused low-ratio compress: int8 cache row width "
+                f"{int(cache.shape[1])} != page_size*{dsv4_mixed_kv.STRIDE} "
+                f"= {expected}; refusing MIXED_INT8 to avoid the silent "
+                "per-token misalignment seen without layout 4"
+            )
+        return _LAYOUT_MIXED_INT8
     name = str(getattr(layout, "value", layout)).lower()
-    if name not in mapping:
+    if name not in _LAYOUT_INT:
         raise NotImplementedError(
             f"fused low-ratio compress: unsupported KV layout {name!r}"
         )
-    return mapping[name]
+    return _LAYOUT_INT[name]
 
 
 def _xsg_low_ratio_op(name: str):
@@ -1555,7 +1576,7 @@ def c1_decode_norm_rope_store_kunlun(
 ) -> torch.Tensor:
     """RMSNorm + tail RoPE + fake-quant + cache store in one XSpeedGate launch."""
     op = _xsg_low_ratio_op("c1_decode_norm_rope_store")
-    layout_int = _low_ratio_layout_int(layout, k_cache)
+    layout_int = _low_ratio_layout_int(layout, k_cache, page_size)
     note_op_path("c1_decode_norm_rope_store", "xspeedgate")
     kv_contig = kv_input if kv_input.is_contiguous() else kv_input.contiguous()
     return op(
@@ -1595,7 +1616,7 @@ def c2_decode_norm_rope_store_kunlun(
 ) -> torch.Tensor:
     """Pair-pool + RMSNorm + tail RoPE + fake-quant + cache store in one launch."""
     op = _xsg_low_ratio_op("c2_decode_norm_rope_store")
-    layout_int = _low_ratio_layout_int(layout, k_cache)
+    layout_int = _low_ratio_layout_int(layout, k_cache, page_size)
     note_op_path("c2_decode_norm_rope_store", "xspeedgate")
     return op(
         kv_input,
