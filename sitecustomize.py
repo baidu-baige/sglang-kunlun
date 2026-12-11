@@ -49,6 +49,59 @@ def _enable_kunlun_attention_choice(module) -> None:
         pass
 
 
+def _disable_penalty_cuda_kernels(module) -> None:
+    # penalties.py picks between CUDA kernels and equivalent pure-torch code
+    # with these two flags, both derived from ``is_cuda()``. Kunlun answers
+    # ``torch.cuda.is_available()`` and carries a ``torch.version.cuda``, so
+    # both come out true and the first request carrying frequency_penalty /
+    # presence_penalty / repetition_penalty / min_new_tokens nvcc-compiles
+    # ``sampling_penalty_counts`` -- plus ``sampling_verify_penalties`` once a
+    # speculative algorithm is on. This image ships no nvcc, and an sm_86 cubin
+    # would not run on XPU anyway, so ``load_jit`` raises. Nothing between the
+    # sampler and ``Scheduler.run_event_loop`` catches it, so every rank
+    # SIGQUITs and a single request takes the whole server down.
+    #
+    # Clearing the flags selects the torch branches sitting next to the CUDA
+    # ones (``PenaltyPool.accumulate`` and ``_apply_verify_torch``), which is
+    # the path every non-CUDA platform already runs.
+    module._is_cuda = False
+    module._has_verify_kernel = False
+
+
+class _PenaltiesLoader(importlib.abc.Loader):
+    def __init__(self, wrapped):
+        self._wrapped = wrapped
+
+    def create_module(self, spec):
+        if hasattr(self._wrapped, "create_module"):
+            return self._wrapped.create_module(spec)
+        return None
+
+    def exec_module(self, module) -> None:
+        """exec_module"""
+        self._wrapped.exec_module(module)
+        _disable_penalty_cuda_kernels(module)
+
+
+class _PenaltiesFinder(importlib.abc.MetaPathFinder):
+    _target = "sglang.srt.sampling.penalties"
+
+    def find_spec(self, fullname, path=None, target=None):
+        """find_spec"""
+        if fullname != self._target:
+            return None
+        for finder in sys.meta_path:
+            if finder is self:
+                continue
+            if not hasattr(finder, "find_spec"):
+                continue
+            spec = finder.find_spec(fullname, path, target)
+            if spec is not None and spec.loader is not None:
+                spec.loader = _PenaltiesLoader(spec.loader)
+                return spec
+        return None
+
+
 def _enable_transformers_compatibility() -> None:
     import transformers
     from huggingface_hub import dataclasses as hub_dataclasses
@@ -233,8 +286,13 @@ if (
             _enable_kunlun_attention_choice(sys.modules["sglang.srt.server_args"])
         elif not any(isinstance(finder, _ServerArgsFinder) for finder in sys.meta_path):
             sys.meta_path.insert(0, _ServerArgsFinder())
-        _quiet_plugin_loader()
-        _load_sglang_plugins_early()
+            
+        if "sglang.srt.sampling.penalties" in sys.modules:
+            _disable_penalty_cuda_kernels(
+                sys.modules["sglang.srt.sampling.penalties"]
+            )
+        elif not any(isinstance(finder, _PenaltiesFinder) for finder in sys.meta_path):
+            sys.meta_path.insert(0, _PenaltiesFinder())
     except Exception as exc:
         if os.environ.get("SGLANG_KUNLUN_SHIM_DEBUG"):
             print(f"[kunlun-shim] sitecustomize failed: {exc}", file=sys.stderr)
