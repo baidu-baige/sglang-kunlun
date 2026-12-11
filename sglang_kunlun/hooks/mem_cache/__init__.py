@@ -1,3 +1,4 @@
+from . import checkpoint_swa_fix  # noqa: F401
 from . import common  # noqa: F401
 from . import kunlun_hicache  # noqa: F401
 from . import kunlun_hicache_dsa  # noqa: F401
