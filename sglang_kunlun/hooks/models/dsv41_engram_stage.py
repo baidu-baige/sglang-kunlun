@@ -59,6 +59,14 @@ class EngramHostStager:
         self._pin_scales: List[torch.Tensor] = []
         self._dev_rows: List[torch.Tensor] = []
         self._dev_scales: List[torch.Tensor] = []
+        # Ping-pong generations of the int8-row staging above.  The H2D in
+        # `_stage_on_device` is non-blocking, so the next call for the same
+        # layer must not gather into a buffer the DMA is still reading.
+        self._pin_rows_alt: List[torch.Tensor] = []
+        self._pin_scales_alt: List[torch.Tensor] = []
+        self._dev_rows_alt: List[torch.Tensor] = []
+        self._dev_scales_alt: List[torch.Tensor] = []
+        self._row_gen: List[int] = []
         self._device_dequant = os.environ.get(
             "SGLANG_KUNLUN_ENGRAM_STAGE_DEVICE_DEQUANT", "1"
         ).strip().lower() not in ("0", "false", "no")
@@ -125,8 +133,15 @@ class EngramHostStager:
             return False
         rows = max(1, int(max_tokens)) * self._cols
         device = next(iter(self._layers))[1].weight.device
-        if device.type != "cuda":
+        if device.type != "cuda":  # host table: take the device from the ids later
             device = torch.device("cuda", torch.cuda.current_device())
+        # Second generation of the int8-row staging.  The per-step H2D is
+        # non-blocking, so a layer's next gather can still find the previous
+        # copy on the wire; alternating buffers stops the gather from writing
+        # the memory the DMA is reading (the WAR the single buffer had).
+        pingpong = os.environ.get(
+            "SGLANG_KUNLUN_ENGRAM_STAGE_PINGPONG", "1"
+        ).strip().lower() not in ("0", "false", "no")
         for _ in self._layers:
             self._stage.append(
                 torch.zeros(rows, self._dim, dtype=torch.bfloat16, device=device)
@@ -146,6 +161,25 @@ class EngramHostStager:
             self._dev_scales.append(
                 torch.zeros(rows, 1, dtype=torch.bfloat16, device=device)
             )
+            if pingpong:
+                self._pin_rows_alt.append(
+                    torch.zeros(rows, self._dim, dtype=torch.int8).pin_memory()
+                )
+                self._pin_scales_alt.append(
+                    torch.zeros(rows, 1, dtype=torch.bfloat16).pin_memory()
+                )
+                self._dev_rows_alt.append(
+                    torch.zeros(rows, self._dim, dtype=torch.int8, device=device)
+                )
+                self._dev_scales_alt.append(
+                    torch.zeros(rows, 1, dtype=torch.bfloat16, device=device)
+                )
+            else:
+                self._pin_rows_alt.append(self._pin_rows[-1])
+                self._pin_scales_alt.append(self._pin_scales[-1])
+                self._dev_rows_alt.append(self._dev_rows[-1])
+                self._dev_scales_alt.append(self._dev_scales[-1])
+            self._row_gen.append(0)
         self._max_rows = rows
         self._ready = True
         log_info_on_rank0(
@@ -230,8 +264,14 @@ class EngramHostStager:
         if n > self._pin_rows[slot].shape[0]:
             return False
         idx = flat_rows.clamp_(0, weight.shape[0] - 1)
-        pin_rows = self._pin_rows[slot][:n]
-        pin_scales = self._pin_scales[slot][:n]
+        # Alternate generations per layer: this call's gather must not write a
+        # buffer the previous call's DMA may still be reading.
+        gen = self._row_gen[slot]
+        self._row_gen[slot] = gen ^ 1
+        pin_rows = (self._pin_rows if gen == 0 else self._pin_rows_alt)[slot][:n]
+        pin_scales = (
+            self._pin_scales if gen == 0 else self._pin_scales_alt
+        )[slot][:n]
         threads = self._gather_threads if n >= 256 * self._gather_threads else 1
         if threads > 1:
             from sglang_kunlun.hooks.models.dsv41_engram_int8 import _gather_pool
@@ -249,8 +289,10 @@ class EngramHostStager:
         else:
             torch.index_select(weight, 0, idx, out=pin_rows)
             torch.index_select(scale, 0, idx, out=pin_scales)
-        dev_rows = self._dev_rows[slot][:n]
-        dev_scales = self._dev_scales[slot][:n]
+        dev_rows = (self._dev_rows if gen == 0 else self._dev_rows_alt)[slot][:n]
+        dev_scales = (
+            self._dev_scales if gen == 0 else self._dev_scales_alt
+        )[slot][:n]
         dev_rows.copy_(pin_rows, non_blocking=True)
         dev_scales.copy_(pin_scales, non_blocking=True)
         torch.mul(

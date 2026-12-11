@@ -28,6 +28,7 @@ from typing import Any, Optional
 import torch
 
 from sglang.srt.plugins.hook_registry import HookType, plugin_hook
+from sglang_kunlun.hooks.utils.async_h2d import async_to_device
 
 logger = logging.getLogger(__name__)
 
@@ -45,7 +46,7 @@ def _stacked_hidden_states(batch) -> Optional[torch.Tensor]:
     tensors = [getattr(r, "hidden_states_tensor", None) for r in reqs]
     if any(t is None for t in tensors):
         return None
-    return torch.stack(tensors, dim=0).to(batch.device)
+    return async_to_device(torch.stack(tensors, dim=0), batch.device)
 
 
 @plugin_hook(

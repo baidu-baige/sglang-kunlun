@@ -17,6 +17,9 @@ for _name in ("dspark_worker_v2", "dspark_draft_sampler"):
         _name,
         importlib.import_module(f"sglang.srt.speculative.dspark_components.{_name}"),
     )
+# dspark_num_token_h2d 钩的是 dspark_draft 的模块级函数
+# `_make_num_token_non_padded`，同样先 import 一下让 resolve_name 能取到。
+importlib.import_module("sglang.srt.speculative.dspark_components.dspark_draft")
 # 同理：kernels/kernel_ops.py 的 MarkovSampleStep.execute 钩子挂在 dspark 包下的
 # markov_sample 子模块上，而 dspark/__init__.py 不会把它导出。
 importlib.import_module("sglang.kernels.ops.speculative.dspark.markov_sample")
@@ -36,6 +39,7 @@ from . import dflash_info_v2  # noqa: E402,F401
 from . import draft_utils  # noqa: E402,F401
 from . import dspark_draft_backend  # noqa: E402,F401
 from . import dspark_greedy_graph  # noqa: E402,F401
+from . import dspark_num_token_h2d  # noqa: E402,F401
 from . import dspark_precision  # noqa: E402,F401
 from . import dspark_torch_dispatch  # noqa: E402,F401
 from . import eagle_worker_v2  # noqa: E402,F401

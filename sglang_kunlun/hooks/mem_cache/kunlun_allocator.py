@@ -13,6 +13,15 @@ from sglang.srt.mem_cache.allocator import PagedTokenToKVPoolAllocator
 from sglang.srt.mem_cache.utils import get_num_new_pages
 from sglang.srt.utils import get_bool_env_var, next_power_of_2
 
+# Correctness A/B switch.  When enabled, every alloc_extend reads the kernel's
+# packed page count back (device->host sync) and compares it against the CPU
+# count that we advance free_pages with.  The first mismatch raises, so an
+# inconsistent run fails loudly instead of silently double-allocating pages.
+# This costs one sync per allocation: use it for a correctness bench only, not
+# for performance runs.
+_ALLOC_PAGE_CHECK = get_bool_env_var("SGLANG_KUNLUN_ALLOC_PAGE_CHECK", "false")
+_page_check_count = 0
+
 
 def _alloc_extend_kunlun_xdnn(
     page_size,
@@ -95,11 +104,10 @@ def _alloc_extend_kunlun_torch(
     )
     pages_after = -(-seq_lens.to(torch.int64) // page_size)
     pages_before = -(-prefix_lens.to(torch.int64) // page_size)
-    num_new_pages = int((pages_after - pages_before).clamp_min(0).sum().item())
+    num_new_pages = (pages_after - pages_before).clamp_min(0).sum().to(torch.int64)
     # alloc_extend packs the page count into the high half of the returned scalar.
-    return out_indices, torch.tensor(
-        [num_new_pages << 32], dtype=torch.int64, device=free_pages.device
-    )
+    # Keep it on device: the caller no longer reads it back on the hot path.
+    return out_indices, (num_new_pages << 32).reshape(1)
 
 
 def _select_alloc_extend_func():
@@ -131,9 +139,12 @@ class KunlunPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
         every extend batch dies with "unexpected keyword argument". It is used
         the way upstream uses it: as the pre-launch depth check, because both the
         Triton and the native allocator read past ``free_pages`` when the pool is
-        too shallow. The kernel's own packed count stays the authority for how
-        many pages are actually consumed below.
+        too shallow. The CPU-side count is also the authority for how many pages
+        are actually consumed below: it uses the same formula as the kernel, and
+        reading the kernel's packed count back would force a device->host sync
+        (~14ms on XPU) that waits for the in-flight forward.
         """
+        global _page_check_count
         if self.debug_mode:
             assert torch.all(
                 (last_loc + 1) % self.page_size == prefix_lens % self.page_size
@@ -148,7 +159,40 @@ class KunlunPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
         ):
             self.merge_and_sort_free()
 
-        if num_new_pages is not None and num_new_pages > len(self.free_pages):
+        if num_new_pages is None:
+            # Upstream keeps this optional; several leaf allocators call
+            # alloc_extend without it, so compute it here from the CPU lens.
+            num_new_pages = get_num_new_pages(
+                seq_lens=seq_lens_cpu,
+                page_size=self.page_size,
+                prefix_lens=prefix_lens_cpu,
+            )
+        elif self.debug_mode:
+            # SGLANG_DEBUG_MEMORY_POOL: the caller's page size must match ours,
+            # otherwise it would advance free_pages by the wrong amount.
+            leaf_num_new_pages = get_num_new_pages(
+                seq_lens=seq_lens_cpu,
+                page_size=self.page_size,
+                prefix_lens=prefix_lens_cpu,
+            )
+            assert num_new_pages == leaf_num_new_pages, (
+                f"alloc_extend page count mismatch vs CPU lens: "
+                f"caller={num_new_pages} leaf={leaf_num_new_pages} "
+                f"page_size={self.page_size}"
+            )
+        if self.debug_mode:
+            # The CPU formula below counts ceil(seq)-ceil(prefix) per request
+            # without clamping; the kernels clamp at 0.  These two invariants
+            # (seq >= prefix and extend_num_tokens == sum(seq-prefix)) are what
+            # make the CPU count equal the kernel's packed count.
+            assert bool((seq_lens_cpu >= prefix_lens_cpu).all()), (
+                "alloc_extend requires seq_lens >= prefix_lens"
+            )
+            assert extend_num_tokens == int((seq_lens_cpu - prefix_lens_cpu).sum()), (
+                f"alloc_extend extend_num_tokens={extend_num_tokens} != "
+                f"sum(seq-prefix)={int((seq_lens_cpu - prefix_lens_cpu).sum())}"
+            )
+        if num_new_pages > len(self.free_pages):
             return None
 
         alloc_fn = _select_alloc_extend_func()
@@ -164,10 +208,29 @@ class KunlunPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
         if self.debug_mode:
             assert len(torch.unique(out_indices)) == len(out_indices)
 
-        merged_value = origin_num_new_pages.item()
-        num_new_pages = merged_value >> 32
-        if num_new_pages > len(self.free_pages):
-            return None
+        if self.debug_mode or _ALLOC_PAGE_CHECK:
+            # Cross-check the kernel's packed count against the CPU-side count
+            # that free_pages is advanced with.  SGLANG_KUNLUN_ALLOC_PAGE_CHECK=1
+            # runs this outside debug mode (one device->host sync per call).
+            kernel_pages = int(origin_num_new_pages.item()) >> 32
+            if kernel_pages != num_new_pages:
+                raise RuntimeError(
+                    "[SGLANG_KUNLUN_ALLOC_PAGE_CHECK] page count mismatch: "
+                    f"kernel={kernel_pages} cpu={num_new_pages} "
+                    f"page_size={self.page_size} "
+                    f"extend_num_tokens={extend_num_tokens} "
+                    f"prefix_lens_cpu={prefix_lens_cpu.tolist()[:16]} "
+                    f"seq_lens_cpu={seq_lens_cpu.tolist()[:16]}"
+                )
+            _page_check_count += 1
+            if _page_check_count in (1, 100, 1000, 10000) or _page_check_count % 50000 == 0:
+                # print (not logging) so it always lands in the scheduler log
+                # even when the sglang_kunlun logger has no handler configured.
+                print(
+                    f"[ALLOC_PAGE_CHECK] {_page_check_count} comparisons passed "
+                    f"(cpu={num_new_pages} kernel={kernel_pages})",
+                    flush=True,
+                )
 
         self.free_pages = self.free_pages[num_new_pages:]
         return out_indices

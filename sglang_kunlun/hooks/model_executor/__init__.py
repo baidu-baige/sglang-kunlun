@@ -36,3 +36,6 @@ def compute_logical_to_all_physical_map_kunlun(
     if isinstance(out, torch.Tensor) and out.device != device:
         out = out.to(device)
     return out
+
+
+from sglang_kunlun.hooks.model_executor import ngram_history  # noqa: E402,F401
