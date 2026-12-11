@@ -489,12 +489,17 @@ def _xpu_malloc_l3(nbytes: int) -> int:
 
 
 def _mixed_cache_l3_buffer(device, stream):
-    """Return persistent (ptr, nbytes) L3 scratch for device + stream."""
+    """Return persistent (ptr, nbytes) L3 scratch, shared per device."""
     buffers = getattr(_mixed_cache_l3_buffer, "_buffers", None)
     if buffers is None:
         buffers = {}
         _mixed_cache_l3_buffer._buffers = buffers
-    key = (device, stream.cuda_stream)
+    # One buffer per device, not per (device, stream): the scratch is only ever
+    # live inside a single fenced side-stream launch, so keying on the stream
+    # just multiplied the 90 MB reservations by the number of streams.
+    key = torch.device(device)
+    if key.index is None:
+        key = torch.device(key.type, torch.cuda.current_device())
     entry = buffers.get(key)
     if entry is not None:
         return entry[0], entry[1]
