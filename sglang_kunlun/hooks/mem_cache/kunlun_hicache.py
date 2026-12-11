@@ -165,12 +165,27 @@ def _pool_item_bytes(pool) -> int:
     return pool.item_bytes if hasattr(pool, "item_bytes") else pool.state_page_bytes
 
 
-def _require_supported_layout(pool, io_backend: str) -> None:
-    if io_backend != "kernel" or pool.layout != "layer_first":
+_SUPPORTED_LAYOUT_IO = (
+    ("kernel", "layer_first"),
+    ("direct", "layer_first"),
+    ("direct", "page_first_direct"),
+)
+
+
+def require_supported_config(layout: str, io_backend: str, label: str = "DSV4") -> None:
+    """Raise when the layout/backend pair has no Kunlun transfer operator."""
+    if (io_backend, layout) not in _SUPPORTED_LAYOUT_IO:
         raise ValueError(
-            "Kunlun DeepSeek V4 HiCache only supports "
-            f"layer_first/kernel, got {pool.layout}/{io_backend}"
+            f"{label}: Kunlun DeepSeek V4 HiCache supports layer_first/kernel "
+            f"and page_first_direct/direct, got {layout}/{io_backend}. "
+            "Note that upstream rewrites layer_first to page_first* when "
+            "--hicache-storage-backend is set; pass --hicache-mem-layout "
+            "page_first_direct --hicache-io-backend direct explicitly."
         )
+
+
+def _require_supported_layout(pool, io_backend: str) -> None:
+    require_supported_config(pool.layout, io_backend, pool.pool_name)
 
 
 def _transfer_all_layer(pool, host_indices, device_indices, io_backend: str) -> None:
