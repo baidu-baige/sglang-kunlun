@@ -488,6 +488,56 @@ def _xpu_malloc_l3(nbytes: int) -> int:
     raise RuntimeError(f"xpu_malloc not resolvable (last={last_err})")
 
 
+def _mixed_cache_l3_bytes() -> int:
+    """L3 scratch budget for the dsv4 mixed-cache attention, overridable for sweeps.
+
+    XFA carves the gather/dequant tile slots and ``signal_count_buf`` out of this
+    buffer, so the budget sets how deep the cluster->sdnn pipeline can run ahead.
+    Sweeping ``DSV4_MIXED_L3_MB`` (default 90, the operator's own default and the
+    most that fits the 96 MB L3) separates two hypotheses for the prefill gap:
+    if per-layer-call wall and the ~30 us pipeline fill degrade as the budget
+    shrinks, slot count is binding; if they stay flat well below 90 MB, the
+    budget is already saturated and sdnn's own throughput is the limit.
+    """
+    raw = os.environ.get("DSV4_MIXED_L3_MB")
+    if not raw:
+        return 90 * 1024 * 1024
+    try:
+        mb = int(raw)
+    except ValueError:
+        logger.warning("DSV4_MIXED_L3_MB=%r is not an int; using 90 MB", raw)
+        return 90 * 1024 * 1024
+    if mb <= 0:
+        logger.warning("DSV4_MIXED_L3_MB=%d must be > 0; using 90 MB", mb)
+        return 90 * 1024 * 1024
+    logger.warning(
+        "[L3_SWEEP] DSV4_MIXED_L3_MB=%d -> mixed-cache L3 scratch %d MB", mb, mb
+    )
+    return mb * 1024 * 1024
+
+
+_MIXED_CACHE_L3_BYTES = _mixed_cache_l3_bytes()
+
+# Hand l3_buf=0 to the operator so it runs its own
+# ``xpu_malloc(..., XPU_MEM_L3)`` (hybrid_attention_with_mixed_cache_block.cc:92)
+# instead of using our pre-allocated tensor. Probing showed the framework path -
+# ``use_l3()`` + ``torch.empty`` - does NOT land in L3: a plain ``torch.empty``
+# of the same size allocates 64 MB after it in the same arena, and that arena
+# holds >192 MB, well past the ~96 MB L3. With the staging buffer in GM the
+# cluster->sdnn round trip costs HBM traffic (604 B read + ~1 KB write + ~1 KB
+# read per token vs fp16's single ~1 KB read); self-alloc should cut that to the
+# 604 B read. Only safe while CUDA graph capture is off (``--disable-cuda-graph``)
+# - xpu_malloc during capture breaks it, which is why the framework pre-allocates
+# in the first place.
+_MIXED_CACHE_SELF_ALLOC = os.environ.get("DSV4_MIXED_L3_SELF_ALLOC", "") == "1"
+if _MIXED_CACHE_SELF_ALLOC:
+    logger.warning(
+        "[L3_SELF_ALLOC] DSV4_MIXED_L3_SELF_ALLOC=1 -> passing l3_buf=0; the operator "
+        "will xpu_malloc(XPU_MEM_L3) itself. Requires CUDA graph capture to be "
+        "disabled; DSV4_MIXED_L3_MB is ignored in this mode."
+    )
+
+
 def _mixed_cache_l3_buffer(device, stream):
     """Return persistent (ptr, nbytes) L3 scratch, shared per device."""
     buffers = getattr(_mixed_cache_l3_buffer, "_buffers", None)
@@ -504,7 +554,7 @@ def _mixed_cache_l3_buffer(device, stream):
     if entry is not None:
         return entry[0], entry[1]
 
-    nbytes = 90 * 1024 * 1024
+    nbytes = _MIXED_CACHE_L3_BYTES
     keepalive = None
     try:
         with torch.cuda.device(device):
@@ -827,7 +877,10 @@ def _try_flash_mla_hybrid(
     )
     if mixed_int8:
         current = torch.cuda.current_stream(device=q.device)
-        l3_buf_ptr, l3_buf_nbytes = _mixed_cache_l3_buffer(q.device, current)
+        if _MIXED_CACHE_SELF_ALLOC:
+            l3_buf_ptr, l3_buf_nbytes = 0, 0
+        else:
+            l3_buf_ptr, l3_buf_nbytes = _mixed_cache_l3_buffer(q.device, current)
         op_arguments["l3_buf"] = l3_buf_ptr
         op_arguments["l3_buf_size"] = l3_buf_nbytes
         side = _mixed_cache_side_stream(q.device)
@@ -3698,9 +3751,12 @@ class KunlunDeepseekV4AttnBackend(DeepseekV4AttnBackend):
                     (q_op.shape[0], 0), dtype=torch.int32, device=q_op.device
                 )
             current_stream = torch.cuda.current_stream(device=q_op.device)
-            l3_buf_ptr, l3_buf_nbytes = _mixed_cache_l3_buffer(
-                q_op.device, current_stream
-            )
+            if _MIXED_CACHE_SELF_ALLOC:
+                l3_buf_ptr, l3_buf_nbytes = 0, 0
+            else:
+                l3_buf_ptr, l3_buf_nbytes = _mixed_cache_l3_buffer(
+                    q_op.device, current_stream
+                )
             _rc = _mixed_cache_launch(
                 kunlun_ops.hybrid_attention_with_mixed_cache,
                 (
