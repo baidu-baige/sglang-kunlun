@@ -7,7 +7,7 @@ those same modules: ``_window_gather_kernel``, ``_swa_page_indices_kernel``,
 ``_block_seq_lens_casual_kernel``, ``_softmax_temp_kernel``, ``_mixed_accept_select_kernel``,
 ``_finalize_accept_lens_kernel`` (plus the two bonus-gather kernels) were dead code, and
 the whole speculative step ran the torch reference kept for CPU unit tests. The decode
-trace shows the cost: draft segment 31.86 ms/step (9.48x B300), 19.76 ms of it elementwise
+trace shows the cost: draft segment 31.86 ms/step , 19.76 ms of it elementwise
 across 2306 kernels/step.
 
 This hook re-enables exactly the op classes whose ``triton`` wrapper launches *only*
