@@ -3099,6 +3099,7 @@ class KunlunDeepseekV4AttnBackend(DeepseekV4AttnBackend):
         req_pool_indices_repeated: torch.Tensor,
         seq_lens_casual: torch.Tensor,
         max_seq_len: int,
+        widen: bool = True,
     ) -> torch.Tensor:
         """Build the per-row page table through the Kunlun ``page_table_positions`` op.
 
@@ -3115,9 +3116,9 @@ class KunlunDeepseekV4AttnBackend(DeepseekV4AttnBackend):
         """
         page_size = self.page_size
         span = (
-            _dsv4_page_table_span_static(max_seq_len)
-            if self._static_page_table_span
-            else _dsv4_page_table_span(max_seq_len, seq_lens_casual)
+            _dsv4_page_table_span(max_seq_len, seq_lens_casual)
+            if widen
+            else max_seq_len
         )
         if (
             span > 0
@@ -3411,8 +3412,17 @@ class KunlunDeepseekV4AttnBackend(DeepseekV4AttnBackend):
                 out_loc=out_loc,
                 block_size=dspark_block_size,
             )
+        # The draft block is SWA-only and never reads this table; upstream passes
+        # max_seq_len=page_size for a fixed 1-page placeholder. Widening it to the
+        # live lens makes replay ([T, 2]) disagree with the captured width
+        # ([T, 1]) once a context passes page_size, and the decode graph's
+        # metadata copy_ then fails.
         page_table = self._build_page_table(
-            req_to_token, req_pool_indices_repeated, seq_lens_casual, max_seq_len
+            req_to_token,
+            req_pool_indices_repeated,
+            seq_lens_casual,
+            max_seq_len,
+            widen=False,
         )
         metadata = self.core_attn_metadata_cls(
             page_size=self.page_size,
@@ -4046,6 +4056,32 @@ class KunlunDeepseekV4AttnBackend(DeepseekV4AttnBackend):
                 min=0, max=extra_cache.shape[0] - 1
             ).contiguous()
             effective_ratio = compress_ratio
+
+        # Re-express the window/c128 KV in logical (request, position) order so
+        # the vendor compressed_attention kernel sees the same slot layout
+        # regardless of how pages were allocated. Extend prefill only; graph
+        # capture, the SWA-only draft block and CP use their own paths.
+        if (
+            effective_ratio in (1, 128)
+            and forward_batch.forward_mode.is_extend()
+            and not _is_graph_extend_mode(forward_batch.forward_mode)
+            and not self.is_dspark_draft
+            and not cp_prefill
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            win_cache, win_indices, extra_cache, extra_indices = (
+                _logical_compressed_attention_layout(
+                    self.__dict__.setdefault("_ca_logical_state", {}),
+                    forward_batch,
+                    layer.layer_id,
+                    self._match_queries(core.positions_casual, q_3d.shape[0], 0),
+                    q_lod_cpu,
+                    win_cache,
+                    win_indices,
+                    extra_cache,
+                    extra_indices,
+                )
+            )
 
         # Explicit shape (not ``zeros_like``): ``zeros_like`` keeps the input's
         # strides, so a strided ``q_3d`` would hand the vendor op a strided
@@ -4991,41 +5027,94 @@ class KunlunDeepseekV4MultiStepBackend(DeepseekV4MultiStepBackend):
 # `_dense_fp4_indexer_usable()` 读的是已删除的 env，且全树没有调用者，一并删掉。
 #
 # ⚠ 开机时要断言 `_use_deep_gemm_prefill()` 为 False（见 S2_DRIFT.md 的 I4）。
-# part2 (`0157787`) 重新引入了 `_dense_fp4_indexer_usable()`，这里**不**接受：
-# 它读的 `envs.SGLANG_DSV41_TORCH_PREFILL_INDEXER` 在 0.5.23 的 environ.py 里已
-# 不存在（0 处命中），而且带上 part2 之后全树依然没有调用者。int8/FP4 布局保护在
-# 0.5.23 上的活代码是 `dsv41_torch_indexer.dense_fp4_indexer_layout_guard`——
-# AROUND `v41_indexer.has_dense_fp4_indexer`，由 `DSV4_LOW_RATIO_INDEX_KCACHE`
-# 决定，不经过这个已删除的 env。
 
 
-def _propose_stash_hook(_self, *args, **kwargs):
-    """BEFORE hook on DSPARK ``propose``: snapshot the scheduler mirror when
-    the non-DSPARK ``needs_cpu_seq_lens=True`` path populated it."""
-    batch = kwargs.get("batch")
-    bs = kwargs.get("bs")
-    if batch is not None and bs is not None:
-        _stash_host_seq_lens(batch, int(bs))
-    return None
+def _logical_compressed_attention_layout(
+    state,
+    forward_batch,
+    layer_id,
+    positions,
+    q_lod_cpu,
+    win_cache,
+    win_indices,
+    extra_cache,
+    extra_indices,
+):
+    """Re-express the compressed_attention inputs in logical KV order.
 
+    The vendor kernel's result depends on the physical slot values it is given,
+    not only on the rows they point to: two runs whose window/c128 rows are
+    bit-identical but sit on different pages differ in the last ulp. Gathering
+    the rows a forward can reach into a compact buffer ordered by (request,
+    position) makes the kernel see the same layout regardless of allocation.
+    Row 0 of each buffer stays the original slot 0, which the kernel treats as
+    the invalid lane; window lane j of a row is position ``pos - j``.
 
-plugin_hook(
-    "sglang.srt.speculative.dspark_components.dspark_draft."
-    "DraftBlockProposer.propose",
-    type=HookType.BEFORE,
-)(_propose_stash_hook)
-
-
-def _resolve_prefetch_hook(self, *args, **kwargs):
-    """BEFORE hook on ``FutureMap.resolve_seq_lens_cpu(batch)``: prefetch the
-    just-published accept lengths to pinned host memory."""
-    batch = args[0] if args else kwargs.get("batch")
-    if batch is not None:
-        _resolve_lens_prefetch(self, batch)
-    return None
-
-
-plugin_hook(
-    "sglang.srt.managers.overlap_utils.FutureMap.resolve_seq_lens_cpu",
-    type=HookType.BEFORE,
-)(_resolve_prefetch_hook)
+    The plan is built from the first layer of a forward and reused by the
+    rest, so every layer must share the same window/c128 slot mapping, and all
+    rows of a request must share one c128 index list (ratio 128, not the
+    per-row top-k of ratio 4).
+    """
+    rows, width = win_indices.shape
+    plan = state.get("plan")
+    if (
+        plan is None
+        or state.get("forward_batch") is not forward_batch
+        or layer_id <= state.get("last_layer", -1)
+        or plan["shape"] != (rows, width, tuple(extra_indices.shape))
+    ):
+        dev = win_indices.device
+        lod = q_lod_cpu.to(torch.int64)
+        lens = (lod[1:] - lod[:-1]).to(dev)
+        nreq = lens.numel()
+        starts = lod[:-1].to(dev)
+        row_req = torch.repeat_interleave(torch.arange(nreq, device=dev), lens)
+        pos = positions[:rows].to(torch.int64)
+        win = win_indices.to(torch.int64)
+        p_first = pos[starts]
+        hist = torch.clamp(p_first, max=width - 1)
+        seg = hist + lens
+        base = torch.cumsum(seg, 0) - seg + 1
+        total = int(seg.sum().item()) + 1
+        lo = p_first - hist
+        b_r = base[row_req]
+        lo_r = lo[row_req]
+        src = torch.zeros(total, dtype=torch.int64, device=dev)
+        src[b_r + pos - lo_r] = win[:, 0]
+        lane = torch.arange(1, width, device=dev).unsqueeze(0)
+        hmask = lane <= hist.unsqueeze(1)
+        hidx = base.unsqueeze(1) + hist.unsqueeze(1) - lane
+        src[hidx[hmask]] = win[starts][:, 1:][hmask]
+        j = torch.arange(width, device=dev).unsqueeze(0)
+        rel = pos.unsqueeze(1) - j - lo_r.unsqueeze(1)
+        logical = torch.where(rel >= 0, b_r.unsqueeze(1) + rel, torch.zeros_like(rel))
+        logical = torch.where(win == 0, torch.zeros_like(logical), logical)
+        plan = {
+            "shape": (rows, width, tuple(extra_indices.shape)),
+            "win_src": src,
+            "win_idx": logical.to(win_indices.dtype).contiguous(),
+        }
+        topk = extra_indices.shape[1]
+        if extra_cache.shape[0] > 0 and topk > 0:
+            ext = extra_indices.to(torch.int64)
+            last = lod[1:].to(dev) - 1
+            esrc = torch.cat(
+                (torch.zeros(1, dtype=torch.int64, device=dev), ext[last].reshape(-1))
+            )
+            elog = (
+                1
+                + row_req.unsqueeze(1) * topk
+                + torch.arange(topk, device=dev).unsqueeze(0)
+            )
+            elog = torch.where(ext == 0, torch.zeros_like(elog), elog)
+            plan["extra_src"] = esrc
+            plan["extra_idx"] = elog.to(extra_indices.dtype).contiguous()
+        state["plan"] = plan
+        state["forward_batch"] = forward_batch
+    state["last_layer"] = layer_id
+    win_cache = win_cache.index_select(0, plan["win_src"])
+    win_indices = plan["win_idx"]
+    if "extra_src" in plan:
+        extra_cache = extra_cache.index_select(0, plan["extra_src"])
+        extra_indices = plan["extra_idx"]
+    return win_cache, win_indices, extra_cache, extra_indices
