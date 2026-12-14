@@ -353,7 +353,7 @@ RUN set -eux; \
     echo "sglang_kunlun=$(git -C /workspace/sglang-kunlun rev-parse --short HEAD 2>/dev/null || echo unknown)" >> /versions; \
     rm -rf /root/.cache/pip
 
-# Only LD_LIBRARY_PATH is baked in.
+# Runtime library paths must also be set in the final scratch stage.
 #
 # site-packages/torch_xmlir must stay AHEAD of /usr/local/xccl/so, the way the
 # previous image build ordered it (dockerfile_old/Dockerfile:14). Two libraries
@@ -372,13 +372,12 @@ RUN set -eux; \
 #     under its own SONAME before cocopod / xdll_ops are imported. So it needs
 #     neither an alias in torch_xmlir nor an entry on this list.
 #
-# Do NOT reorder this ahead of ${VENV}/xcudart: torch_xmlir carries no
-# libcudart, so it cannot shadow the Kunlun shim described below.
+# Keep XRE first for libcuda, then the Kunlun shim before system cudart.
 #
 # Do NOT add site-packages/nvidia/cuda_runtime/lib here. torch_xmlir's
 # _XMLIRC.so needs libcudart.so.12, and the symbol it wants
 # (cudaHostPointerGetAttributes) only exists in the Kunlun shim
-# ${VENV}/xcudart/lib/libcudart.so.12.*.kunlun, which xpytorch_import_hook.py
+# /usr/local/xcudart/lib/libcudart.so.12.*.kunlun, which xpytorch_import_hook.py
 # preloads. Neither the real CUDA toolkit nor the nvidia-cuda-runtime wheel
 # exports it, so putting a same-soname NVIDIA library on the search path
 # shadows the shim and breaks the import.
@@ -388,7 +387,10 @@ RUN set -eux; \
 # root and either variable is set, runs the transformers compatibility patch and
 # _kunlun_pre_shim() on every interpreter start -- including pip and the
 # --doctor helpers. The deployment SOP exports them right before launch_server.
-ENV LD_LIBRARY_PATH=/opt/sglang_kunlun/lib/python3.12/site-packages/torch_xmlir:/usr/local/xre/so:/usr/local/xccl/so:/usr/local/lib:/usr/lib/x86_64-linux-gnu:/usr/lib64
+# Transformer Engine needs both roots to select the correct CUDA library layout.
+ENV NVRTC_HOME=${VENV}/lib/python3.12/site-packages/nvidia/cuda_nvrtc \
+    CURAND_HOME=${VENV}/lib/python3.12/site-packages/nvidia/curand
+ENV LD_LIBRARY_PATH=${VENV}/lib/python3.12/site-packages/torch_xmlir:/usr/local/xre/so:/usr/local/xcudart/lib:${NVRTC_HOME}/lib:${CURAND_HOME}/lib:/usr/local/xccl/so:/usr/local/lib:/usr/lib/x86_64-linux-gnu:/usr/lib64
 
 # tvm_ffi's EnvTensorAllocator needs the torch-c-dlpack addon. Install the
 # prebuilt wheel instead of letting tvm_ffi JIT-compile it on first import, the
@@ -407,6 +409,19 @@ RUN set -eux; \
     python -c "import torch, torch_c_dlpack_ext; print(torch_c_dlpack_ext.__file__)"; \
     rm -rf /root/.cache/pip; \
     echo "torch_c_dlpack_ext=${TORCH_C_DLPACK_EXT}" >> /versions
+
+# Verify the actual libraries as well as the doctor's exit status and output.
+RUN set -eu; \
+    test -f "$NVRTC_HOME/lib/libnvrtc.so.12"; \
+    test -f "$CURAND_HOME/lib/libcurand.so.10"; \
+    rc=0; python -m torch_xmlir --doctor > /tmp/doctor.log 2>&1 || rc=$?; \
+    if [ "$rc" -ne 0 ] || grep -q 'shared object not found' /tmp/doctor.log; then \
+        echo "---- torch_xmlir --doctor failed (rc=$rc) ----" >&2; \
+        tail -40 /tmp/doctor.log >&2; \
+        exit 1; \
+    fi; \
+    tail -6 /tmp/doctor.log; \
+    rm -f /tmp/doctor.log
 
 WORKDIR /workspace
 
@@ -455,10 +470,12 @@ FROM scratch
 
 COPY --from=build / /
 
-ENV VENV=/opt/sglang_kunlun \
-    PATH=/opt/sglang_kunlun/bin:/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-    LD_LIBRARY_PATH=/opt/sglang_kunlun/lib/python3.12/site-packages/torch_xmlir:/usr/local/xre/so:/usr/local/xccl/so:/usr/local/lib:/usr/lib/x86_64-linux-gnu:/usr/lib64 \
-    VIRTUAL_ENV=/opt/sglang_kunlun \
+ENV VENV=/opt/sglang_kunlun
+ENV NVRTC_HOME=${VENV}/lib/python3.12/site-packages/nvidia/cuda_nvrtc \
+    CURAND_HOME=${VENV}/lib/python3.12/site-packages/nvidia/curand
+ENV PATH=${VENV}/bin:/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    LD_LIBRARY_PATH=${VENV}/lib/python3.12/site-packages/torch_xmlir:/usr/local/xre/so:/usr/local/xcudart/lib:${NVRTC_HOME}/lib:${CURAND_HOME}/lib:/usr/local/xccl/so:/usr/local/lib:/usr/lib/x86_64-linux-gnu:/usr/lib64 \
+    VIRTUAL_ENV=${VENV} \
     TZ=Asia/Shanghai \
     LANG=C.UTF-8 \
     LC_ALL=C.UTF-8 \
