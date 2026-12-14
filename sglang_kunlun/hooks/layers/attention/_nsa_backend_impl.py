@@ -1612,7 +1612,6 @@ class NativeSparseAttnBackend(
             if nsa_max_kv_len == 0:
                 nsa_max_kv_len = self.nsa_index_topk
 
-            # Requirements: H200/B200, short sequences, supported dtype, fits in chunk
             self.use_mha = (
                 (
                     device_sm == 90 or (device_sm >= 100 and device_sm < 110)
