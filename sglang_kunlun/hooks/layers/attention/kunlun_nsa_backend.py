@@ -195,12 +195,6 @@ def sparse_prefill_fwd_opt_kunlun(
     if not _gather_multistream_enabled():
         return native_op(**call_kwargs)
 
-    if _capturing():
-        raise RuntimeError(
-            f"{_DSA_GATHER_MULTISTREAM_ENV}=1 is incompatible with CUDA/XPU Graph "
-            "capture (libxops_blocks performs xpu_malloc/xpu_wait/xpu_free per call)."
-        )
-
     topk = int(indices.shape[-1])
     if topk % 2 != 0:
         raise RuntimeError(
