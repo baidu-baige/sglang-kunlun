@@ -16,6 +16,8 @@ _ACTIVE_BACKEND = ContextVar("kunlun_prefill_indexer_backend", default=None)
 _CACHE_ATTR = "_kunlun_lri_prep"
 logger = logging.getLogger(__name__)
 _LOGGED_FUSED_PREFILL = False
+# DSV4_INDEXER_FUSED_CONSUME=0 restores the upstream per-request consume fallback.
+_FUSED_CONSUME = os.environ.get("DSV4_INDEXER_FUSED_CONSUME", "1") == "1"
 
 
 @plugin_hook(
@@ -140,23 +142,77 @@ def publish_prefill_fused_kunlun(original_fn, self, inputs):
 
 @plugin_hook(_DENSE + "consume_prefill", type=HookType.AROUND)
 def consume_prefill_fused_kunlun(original_fn, self, inputs, published):
-    """Use whole-forward fused top-k when candidate blocks are unconstrained."""
+    """Candidate consumer: one whole-forward geometry/score pass, then either
+    the fused full top-k (when candidates cover every block) or the upstream
+    block-restricted top-k per request over the same flat fp32 logits.
+    """
     if not _fused_candidates_usable() or published is None:
         return original_fn(self, inputs, published)
-    if not _candidates_unconstrained(self, inputs):
+    unconstrained = _candidates_unconstrained(self, inputs)
+    if not unconstrained and not _FUSED_CONSUME:
         return original_fn(self, inputs, published)
     geo = _build_prefill_geometry(self, inputs)
     if geo is None:
         return original_fn(self, inputs, published)
+    if not unconstrained and (
+        published.blocks is None or published.blocks.shape[0] < geo["rows"]
+    ):
+        return original_fn(self, inputs, published)
     inputs.reset_outputs()
     if geo["empty"]:
         return None
-    page, raw = _geometry_topk(geo)
-    rows, topk = geo["rows"], geo["topk"]
-    inputs.out_raw_indices[:rows, :topk] = raw
-    if inputs.out_page_indices is not None:
-        inputs.out_page_indices[:rows, :topk] = page
+    if unconstrained:
+        page, raw = _geometry_topk(geo)
+        rows, topk = geo["rows"], geo["topk"]
+        inputs.out_raw_indices[:rows, :topk] = raw
+        if inputs.out_page_indices is not None:
+            inputs.out_page_indices[:rows, :topk] = page
+        return None
+    _consume_prefill_with_blocks(self, inputs, published, geo)
     return None
+
+
+def _consume_prefill_with_blocks(backend, inputs, published, geo):
+    """Block-restricted top-k on the whole-forward flat logits.
+
+    Same selection and write-back as upstream ``_torch_consume_prefill``
+    (``topk_among_blocks`` + ``write_prefill``), but scoring/dequant/q/weights
+    run once for the whole batch instead of per request and per layer.
+    """
+    from sglang.kernels.ops.attention.dsv4.candidate_blocks import topk_among_blocks
+
+    block_size = backend.block_size
+    blocks = published.blocks
+    visible = geo["visible"]
+    slots = geo["slots"]
+    row_start = logit_start = slot_start = 0
+    for cnt, length in zip(geo["row_counts"], geo["lengths"]):
+        if length and cnt:
+            k = min(geo["topk"], length)
+            lens_i = visible[row_start : row_start + cnt].to(torch.int64)
+            view = geo["logits"][logit_start : logit_start + cnt * length].view(
+                cnt, length
+            )
+            idx = topk_among_blocks(
+                view,
+                lens_i,
+                blocks[row_start : row_start + cnt],
+                k,
+                block_size=block_size,
+            )
+            idx = idx.masked_fill(idx < 0, length).sort(dim=-1).values
+            reach = idx < lens_i[:, None]
+            if inputs.out_page_indices is not None:
+                slots_i = slots[slot_start : slot_start + length]
+                inputs.out_page_indices[row_start : row_start + cnt, :k] = torch.where(
+                    reach, slots_i[idx.clamp_max(length - 1)], -1
+                ).to(torch.int32)
+            inputs.out_raw_indices[row_start : row_start + cnt, :k] = torch.where(
+                reach, idx, -1
+            ).to(torch.int32)
+        row_start += cnt
+        logit_start += cnt * length
+        slot_start += length
 
 
 @plugin_hook(_BACKEND + "_low_ratio_index_topk", type=HookType.AROUND)
@@ -172,6 +228,14 @@ def index_topk_context(original_fn, self, *args, **kwargs):
 def _reset(original_fn, self, *args, **kwargs):
     result = original_fn(self, *args, **kwargs)
     self._kunlun_lri_prep = {}
+    # One generation per forward: enters/exits of the late-layer tail swap
+    # forward_metadata between two metadata objects of the same forward, so the
+    # index-K geometry/K cache is keyed on this counter, not on metadata identity.
+    self._kunlun_lri_forward_gen = getattr(self, "_kunlun_lri_forward_gen", 0) + 1
+    self._kunlun_lri_slots_cache = {}
+    self._kunlun_lri_slots_cache_gen = self._kunlun_lri_forward_gen
+    self._kunlun_lri_k_dequant_cache = {}
+    self._kunlun_lri_k_dequant_cache_gen = self._kunlun_lri_forward_gen
     return result
 
 
@@ -251,6 +315,8 @@ def prefill_requests_kunlun(
     candidate_block_size=None,
 ):
     """Reuse eligible prefill request geometry while computing fresh layer scores."""
+    from sglang_kunlun.kernels.dsv41_low_ratio import indexer_prefill_bf16_native
+
     fwd_kwargs = _scoring_fwd_kwargs(
         original_fn, req_to_token, candidate_blocks, candidate_block_size
     )
@@ -272,11 +338,12 @@ def prefill_requests_kunlun(
             ),
             output_size=inputs.positions.numel(),
         )
-        yield from original_fn(
-            inputs=replace(inputs, req_rows=req_rows),
-            token_to_kv_pool=token_to_kv_pool,
-            **fwd_kwargs,
-        )
+        with indexer_prefill_bf16_native():
+            yield from original_fn(
+                inputs=replace(inputs, req_rows=req_rows),
+                token_to_kv_pool=token_to_kv_pool,
+                **fwd_kwargs,
+            )
         return
     backend = _ACTIVE_BACKEND.get()
     if req_to_token is None and backend is not None:
@@ -291,11 +358,12 @@ def prefill_requests_kunlun(
         or torch.is_inference(inputs.positions)
         or torch.is_inference(req_to_token)
     ):
-        yield from original_fn(
-            inputs=inputs,
-            token_to_kv_pool=token_to_kv_pool,
-            **fwd_kwargs,
-        )
+        with indexer_prefill_bf16_native():
+            yield from original_fn(
+                inputs=inputs,
+                token_to_kv_pool=token_to_kv_pool,
+                **fwd_kwargs,
+            )
         return
     from sglang.srt.layers.attention.dsv4.v41_indexer.scoring import (
         RequestScores,
@@ -304,8 +372,9 @@ def prefill_requests_kunlun(
 
     inputs.reset_outputs()
     indexer = inputs.indexer
-    q = indexer.queries(inputs.q_lora, inputs.freqs_cis[inputs.positions])
-    weights = indexer.head_weights(inputs.x)
+    with indexer_prefill_bf16_native():
+        q = indexer.queries(inputs.q_lora, inputs.freqs_cis[inputs.positions])
+        weights = indexer.head_weights(inputs.x)
     for lc, columns, tok, lens, slots in _prep(backend, inputs, req_to_token):
         request = RequestScores(
             lc=lc, k=min(indexer.index_topk, lc), columns=columns,
@@ -315,6 +384,47 @@ def prefill_requests_kunlun(
         yield request, _score_chunks(
             indexer=indexer, q=q, weights=weights, index_k=keys, request=request
         )
+
+
+def _prefill_geometry_slots(backend, req_ids, lengths, ratio, pos):
+    """Index-K slots for the request lengths, shared across layers of a forward.
+
+    Layers 24/28/32/36 consume the same K rows as layer 20, so reusing the exact
+    same slots tensor lets the pool's dequant hook cache the dequantized K.
+    The per-forward metadata lives on ``_ACTIVE_BACKEND`` (the attention
+    backend whose ``_low_ratio_index_topk`` is running), not on the
+    FullTopKIndexer / DenseBlocksBackend passed as ``backend``.
+    """
+    owner = _ACTIVE_BACKEND.get() or backend
+    gen = getattr(owner, "_kunlun_lri_forward_gen", None)
+    cache = getattr(owner, "_kunlun_lri_slots_cache", None)
+    if (
+        cache is None
+        or gen is None
+        or getattr(owner, "_kunlun_lri_slots_cache_gen", None) != gen
+    ):
+        cache = {}
+        setattr(owner, "_kunlun_lri_slots_cache", cache)
+        setattr(owner, "_kunlun_lri_slots_cache_gen", gen)
+    req_to_token = backend.req_to_token
+    key = (ratio, tuple(req_ids), tuple(lengths))
+    hit = cache.get(key)
+    if (
+        hit is not None
+        and hit[0] is req_to_token
+        and hit[1] == req_to_token._version
+    ):
+        return hit[2]
+    slots_list = []
+    for request, length in zip(req_ids, lengths):
+        if length:
+            columns = torch.arange(length, device=pos.device)
+            slots_list.append(
+                req_to_token[request, columns * ratio].to(torch.int64) // ratio
+            )
+    slots = torch.cat(slots_list)
+    cache[key] = (req_to_token, req_to_token._version, slots)
+    return slots
 
 
 def _build_prefill_geometry(backend, inputs):
@@ -355,31 +465,29 @@ def _build_prefill_geometry(backend, inputs):
     ratio = inputs.compress_ratio
     pos = inputs.positions
     visible = ((pos + 1) // ratio).to(torch.int32)
-    lengths, slots, start = [], [], 0
+    lengths, start = [], 0
     for request, count in zip(req_ids, row_counts):
         length = int(visible[start : start + count].max().item())
         if length < 0 or length * ratio > backend.req_to_token.shape[1]:
             return None
         lengths.append(length)
-        if length:
-            columns = torch.arange(length, device=pos.device)
-            slots.append(
-                backend.req_to_token[request, columns * ratio].to(torch.int64) // ratio
-            )
         start += count
-    if not slots:
+    if not any(lengths):
         return {"empty": True}
 
     sizes = [n * length for n, length in zip(row_counts, lengths)]
     if sum(sizes) * 4 > (2 * 2**30) or sum(sizes) > 2**31 - 1:
         return None
 
-    slots = torch.cat(slots)
+    slots = _prefill_geometry_slots(backend, req_ids, lengths, ratio, pos)
     keys = backend.token_to_kv_pool.get_low_ratio_index_k_dequant(
         inputs.layer_id, slots
     )
-    q = indexer.queries(inputs.q_lora, inputs.freqs_cis[pos])
-    weights = indexer.head_weights(inputs.x)
+    from sglang_kunlun.kernels.dsv41_low_ratio import indexer_prefill_bf16_native
+
+    with indexer_prefill_bf16_native():
+        q = indexer.queries(inputs.q_lora, inputs.freqs_cis[pos])
+        weights = indexer.head_weights(inputs.x)
     from sglang_kunlun.hooks.layers.attention.dsv41_sparse import _fused_logits_usable
 
     if not _fused_logits_usable(q, keys, weights):

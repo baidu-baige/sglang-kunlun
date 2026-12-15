@@ -357,7 +357,17 @@ def dsv4_indexer_pool_init_kunlun(original_fn, self, *args, **kwargs):
     type=HookType.AROUND,
 )
 def dsv4_indexer_pool_index_k_dequant_kunlun(original_fn, self, layer_id, slots=None):
-    """Read int8 payloads and fp32 scales without FP4 reinterpretation."""
+    """Read int8 payloads and fp32 scales without FP4 reinterpretation.
+
+    The ratio-1 index-source layers 20 and 24/28/32/36 all read the same pool
+    buffer and slots within one forward (layer 20 is the only writer and its
+    write precedes its indexer). Cache the dequantized bf16 K per
+    (per-forward generation, buffer, slots tensor) so those consumers share
+    one dequant instead of five. The outer
+    ``DeepSeekV4TokenToKVPool.get_low_ratio_index_k_dequant`` still performs
+    ``wait_layer_transfer`` before calling in, so a hit cannot observe an
+    unfinished layer transfer.
+    """
     if not getattr(self, "index_k_int8", False):
         return original_fn(self, layer_id, slots)
     from sglang_kunlun.kernels.dsv41_low_ratio import load_index_k_cache_int8
@@ -365,9 +375,76 @@ def dsv4_indexer_pool_index_k_dequant_kunlun(original_fn, self, layer_id, slots=
     buf = self.index_k_with_scale_buffer[layer_id - self.start_layer]
     if slots is None:
         slots = torch.arange(self.size, device=buf.device)
-    return load_index_k_cache_int8(
+    if os.environ.get("DSV4_INDEXER_K_DEQUANT_CACHE", "1") != "1":
+        return load_index_k_cache_int8(
+            buf, slots, page_size=self.page_size, dim=self.index_head_dim
+        )
+
+    try:
+        from sglang_kunlun.hooks.layers.attention.dsv41_torch_indexer import (
+            _ACTIVE_BACKEND,
+        )
+
+        backend = _ACTIVE_BACKEND.get()
+    except Exception:  # noqa: BLE001 - cache is optional
+        backend = None
+    gen = (
+        getattr(backend, "_kunlun_lri_forward_gen", None)
+        if backend is not None
+        else None
+    )
+    if backend is None or gen is None:
+        return load_index_k_cache_int8(
+            buf, slots, page_size=self.page_size, dim=self.index_head_dim
+        )
+
+    cache = getattr(backend, "_kunlun_lri_k_dequant_cache", None)
+    if (
+        cache is None
+        or getattr(backend, "_kunlun_lri_k_dequant_cache_gen", None) != gen
+    ):
+        cache = {}
+        setattr(backend, "_kunlun_lri_k_dequant_cache", cache)
+        setattr(backend, "_kunlun_lri_k_dequant_cache_gen", gen)
+
+    key = (id(buf), slots.device.index, slots.numel())
+    entry = cache.get(key)
+    if entry is not None:
+        (
+            slots_ref,
+            slots_ver,
+            slots_shape,
+            slots_stride,
+            slots_ptr,
+            k_bf16,
+            k_ver,
+        ) = entry
+        if k_bf16._version == k_ver and (
+            slots is slots_ref
+            or (
+                slots.data_ptr() == slots_ptr
+                and slots._version == slots_ver
+                and tuple(slots.shape) == slots_shape
+                and tuple(slots.stride()) == slots_stride
+            )
+        ):
+            # Callers only read the shared bf16 K (logits/einsum); any in-place
+            # mutation bumps _version and forces a fresh dequant on the next call.
+            return k_bf16
+
+    k = load_index_k_cache_int8(
         buf, slots, page_size=self.page_size, dim=self.index_head_dim
     )
+    cache[key] = (
+        slots,
+        slots._version,
+        tuple(slots.shape),
+        tuple(slots.stride()),
+        slots.data_ptr(),
+        k,
+        k._version,
+    )
+    return k
 
 
 @plugin_hook(

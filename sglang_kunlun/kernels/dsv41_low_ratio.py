@@ -24,6 +24,8 @@ Registered symbols:
 from __future__ import annotations
 
 import ctypes
+import threading
+from contextlib import contextmanager
 from typing import Optional, Tuple
 
 import numpy as np
@@ -36,16 +38,55 @@ from sglang_kunlun.kernels.kernel_ops import (
 )
 
 
+@contextmanager
+def indexer_prefill_bf16_native():
+    """Keep the prefill indexer q/weights chain bf16-native.
+
+    The operator chain only ships bf16 specializations (RoPE+FP4 and the xblas
+    bf16 GEMM), so under an fp16 server the prefill path otherwise upcasts to
+    bf16, casts back to fp16 and immediately upcasts again before the logits
+    op. While this context is active the RoPE op returns its bf16 output and
+    the bf16-compute linear wrapper skips its fp16 downcast. Decode never enters
+    this context and keeps the fp16 dtype contract of the fused decode op.
+    """
+    prev = getattr(_PREFILL_BF16_NATIVE, "enabled", False)
+    _PREFILL_BF16_NATIVE.enabled = True
+    try:
+        yield
+    finally:
+        _PREFILL_BF16_NATIVE.enabled = prev
+
+
+_PREFILL_BF16_NATIVE = threading.local()
+
+
+def _indexer_prefill_bf16_native_enabled() -> bool:
+    return bool(getattr(_PREFILL_BF16_NATIVE, "enabled", False))
+
+
 @register_jit_op("sglang.kernels.ops.layernorm.rmsnorm_fp32", "rmsnorm_fp32")
 def rmsnorm_fp32_kunlun(
     x: torch.Tensor, weight: torch.Tensor, eps: float
 ) -> torch.Tensor:
     """``weight * (x.float() * rsqrt(mean(x.float()**2) + eps))`` in x's dtype.
 
-    fp32 statistics and fp32 weight multiply, cast back at the end, exactly the
-    arithmetic `DeepseekV41Compressor`/`DeepseekV41Indexer` use on their torch
-    fallback (`srt/layers/attention/dsv4/dsv41_sparse.py:RMSNorm.forward`).
+    Route to the fused XPU RMSNorm operator (bf16 statistics and weight multiply
+    in fp32, output in x's dtype), which is bitwise identical to the torch
+    fallback for bf16 rows on P800. Non-XPU/non-2D calls keep the torch form.
     """
+    if (
+        x.is_cuda
+        and x.dim() == 2
+        and x.is_contiguous()
+        and weight.is_contiguous()
+        and x.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        and weight.dtype in (x.dtype, torch.float32)
+    ):
+        from sglang_kunlun.kernels.sgl_kernel_kunlun.layernorm import (
+            rmsnorm as _kunlun_rmsnorm,
+        )
+
+        return _kunlun_rmsnorm(x, weight, eps)
     dtype = x.dtype
     xf = x.float()
     inv_rms = torch.rsqrt(xf.square().mean(dim=-1, keepdim=True) + eps)
@@ -136,8 +177,9 @@ def _rope_fq4_fused(
 
     packed = x.to(torch.bfloat16).contiguous()
     out = torch.empty_like(packed)
+    bf16_native = _indexer_prefill_bf16_native_enabled()
     if packed.numel() == 0:
-        return out.to(x.dtype)
+        return out if bf16_native else out.to(x.dtype)
     x_rows = packed.reshape(-1, packed.shape[-1])
     out_rows = out.reshape_as(x_rows)
     f = torch.view_as_real(freqs).contiguous()
@@ -157,7 +199,7 @@ def _rope_fq4_fused(
         compressed_kv,
         x_rows.shape[0],
     )
-    return out.to(x.dtype)
+    return out if bf16_native else out.to(x.dtype)
 
 
 @register_jit_op(
@@ -1082,6 +1124,25 @@ def _paged_quant_takes_store_scale() -> bool:
     return _PAGED_QUANT_STORE_SCALE
 
 
+_NEG1_LOC_CACHE: dict = {}
+
+
+def _neg1_like(loc: torch.Tensor) -> torch.Tensor:
+    """Cached same-shape ``-1`` tensor so ``torch.where`` stays a single kernel.
+
+    A Python scalar makes XPU's where allocate/convert a scalar tensor and
+    broadcast it (two extra kernels); ``full_like`` alone re-fills every call.
+    """
+    key = (loc.device, loc.dtype, loc.numel())
+    buf = _NEG1_LOC_CACHE.get(key)
+    if buf is None:
+        if len(_NEG1_LOC_CACHE) > 64:
+            _NEG1_LOC_CACHE.clear()
+        buf = torch.full_like(loc, -1)
+        _NEG1_LOC_CACHE[key] = buf
+    return buf
+
+
 def store_index_k_cache_int8(input, cache, loc, *, page_size: int) -> None:
     """Write signed int8 payloads followed by one fp32 scale per token."""
     assert page_size == 64
@@ -1089,9 +1150,11 @@ def store_index_k_cache_int8(input, cache, loc, *, page_size: int) -> None:
     assert cache.dtype == torch.uint8 and cache.shape[1] == page_size * 132
     if input.numel() == 0:
         return
-    num_slots = cache.shape[0] * page_size
     loc = loc.reshape(-1)
-    loc = torch.where((loc > 0) & (loc < num_slots), loc, torch.full_like(loc, -1))
+    # out_loc comes from the pool allocator (0 for padding, negative for an
+    # incomplete ratio group), so no upper-bound mask is needed; masking only
+    # non-positive slots drops lt/bitwise_and and keeps gt + where per layer.
+    loc = torch.where(loc > 0, loc, _neg1_like(loc))
     args = (
         cache, loc.contiguous(), input.reshape(-1, 128).contiguous(), page_size,
     )
@@ -1107,12 +1170,44 @@ def load_index_k_cache_int8(
 ):
     """Decode the paged int8 layout used by set_k_and_s_paged_quant.
 
+    Each page is ``page_size * (dim + 4)`` bytes = ``rows_per_page`` rows of
+    ``dim`` bytes, so both the payload and the scale are single flat
+    ``index_select`` gathers; the old 2D advanced indexing expanded each gather
+    into gathernd/concat/host2device kernels on XPU. Falls back to the old
+    indexing for layouts this row view cannot express.
+
     The stored fp32 is the per-token absmax on the four-argument build of the
     op (measured: ``_upgrade/probe_paged_quant_scale.py`` -- q saturates at 127
     and ``q * scale / 127`` reproduces the input to 0.4% while ``q * scale`` is
     127x too large), so the divisor follows the writer this build dispatches to.
     """
     slots = slots.reshape(-1).to(torch.int64)
+    row_bytes = dim + 4
+    page_bytes = page_size * row_bytes
+    if (
+        cache.ndim == 2
+        and cache.is_contiguous()
+        and cache.shape[1] == page_bytes
+        and page_bytes % dim == 0
+        and page_bytes % 4 == 0
+    ):
+        page, off = slots // page_size, slots % page_size
+        rows_per_page = page_bytes // dim
+        # XPU's index_select does not implement a uint8 output type; the
+        # payload is signed int8 anyway, so gather it through that view.
+        payload = cache.view(torch.int8).view(-1, dim).index_select(
+            0, page * rows_per_page + off
+        )
+        cache_f32 = cache.view(torch.float32).view(-1)
+        floats_per_page = page_bytes // 4
+        scale = cache_f32.index_select(
+            0,
+            page * floats_per_page + off + page_size * (dim // 4),
+        )
+        if not _paged_quant_takes_store_scale():
+            scale = scale / 127.0
+        return (payload.float() * scale.unsqueeze(-1)).to(out_dtype)
+
     page, off = slots // page_size, slots % page_size
     cols = (off * dim).unsqueeze(-1) + torch.arange(dim, device=cache.device)
     q = cache[page.unsqueeze(-1), cols].view(torch.int8).float()

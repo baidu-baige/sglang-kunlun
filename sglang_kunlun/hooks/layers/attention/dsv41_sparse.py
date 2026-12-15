@@ -335,11 +335,17 @@ def _install_bf16_compute(linear, out_dtype) -> bool:
 
     w_dtype = weight.dtype
     inner = linear.forward
+    from sglang_kunlun.kernels.dsv41_low_ratio import (
+        _indexer_prefill_bf16_native_enabled,
+    )
 
     def forward(x, *args, **kwargs):
         if isinstance(x, torch.Tensor) and x.dtype != w_dtype:
             x = x.to(w_dtype)
-        return _cast_result(inner(x, *args, **kwargs), out_dtype)
+        result = inner(x, *args, **kwargs)
+        if _indexer_prefill_bf16_native_enabled():
+            return result
+        return _cast_result(result, out_dtype)
 
     linear.forward = forward
     linear._kunlun_bf16_compute = True
@@ -411,6 +417,59 @@ def align_dsv41_sparse_weight_dtype_kunlun(result, self, *args, **kwargs):
             ", ".join(sorted(names)),
             dtype,
         )
+
+
+def _rmsnorm_weight_fp32(module, x):
+    """Return a weight Kunlun RMSNorm accepts for ``x``, caching fp32 copies.
+
+    The fp16 deployment loads ``RMSNorm.weight`` as fp16, so upstream's guard
+    (``weight.dtype in (bf16, fp32)``) rejects the fused branch and falls back
+    to the torch expression. ``kunlun_ops.rmsnorm`` accepts bf16 x with fp32
+    weight; widening the fp16 weight to fp32 is exact and lets it take the
+    bf16-input path (the hot case for index-K and compressed KV).
+    """
+    weight = module.weight
+    if weight.dtype == x.dtype and x.dtype in (
+        torch.bfloat16,
+        torch.float16,
+        torch.float32,
+    ):
+        return weight
+    if x.dtype == torch.bfloat16 and weight.dtype in (
+        torch.float16,
+        torch.float32,
+    ):
+        key = (weight.data_ptr(), weight._version, weight.dtype, weight.device)
+        cached = getattr(module, "_kunlun_rmsnorm_weight_fp32", None)
+        if cached is None or getattr(module, "_kunlun_rmsnorm_weight_key", None) != key:
+            cached = weight.detach().to(torch.float32).contiguous()
+            module._kunlun_rmsnorm_weight_fp32 = cached
+            module._kunlun_rmsnorm_weight_key = key
+        return cached
+    return None
+
+
+@plugin_hook(
+    "sglang.srt.layers.attention.dsv4.dsv41_sparse.RMSNorm.forward",
+    type=HookType.AROUND,
+)
+def rmsnorm_forward_kunlun(original_fn, self, x):
+    """Route dsv41 RMSNorm to the fused XPU kernel also when weight is fp16."""
+    if (
+        isinstance(x, torch.Tensor)
+        and x.is_cuda
+        and x.dim() == 2
+        and x.is_contiguous()
+        and self.weight.is_contiguous()
+        and x.shape[-1] == self.weight.shape[0]
+        and x.dtype in (torch.bfloat16, torch.float16, torch.float32)
+    ):
+        weight = _rmsnorm_weight_fp32(self, x)
+        if weight is not None:
+            from sglang_kunlun.kernels.sgl_kernel_kunlun.layernorm import rmsnorm
+
+            return rmsnorm(x, weight, self.eps)
+    return original_fn(self, x)
 
 
 @plugin_hook(
