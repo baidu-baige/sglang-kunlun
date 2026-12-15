@@ -1889,10 +1889,26 @@ def forward_cuda(
 
     # Determine if should skip topk based on sequence length
     # We can only skip the logits computation if cuda graph is not involved
+    # Length the top-k actually searches over: the per-row causal length. Under
+    # a breakable prefill graph ``forward_batch.seq_lens_cpu`` is the replay
+    # bucket's per-chunk length (<= the capture bucket, e.g. 2048), not the
+    # request's cumulative length, so testing it here made every chunk of a long
+    # request look "short" and take the k-only shortcut below. That shortcut
+    # returns each token's own cache slots -- i.e. only the tokens inside this
+    # chunk -- and silently cut the MLA layers off from all earlier context
+    # (measured: 14675-token prompt PPL 3.66 eager vs 4.63 BCG; top-k positions
+    # capped at chunk_len-1). Prefer the expanded causal lengths, which carry the
+    # real cumulative length in both modes.
     skip_logits_computation = False
     if forward_batch.forward_mode.is_extend_without_speculative():
-        if forward_batch.seq_lens_cpu is not None:
+        max_kv_len = None
+        if metadata is not None:
+            expanded_cpu = metadata.get_seqlens_expanded_cpu()
+            if expanded_cpu is not None and expanded_cpu.numel():
+                max_kv_len = int(expanded_cpu.max().item())
+        if max_kv_len is None and forward_batch.seq_lens_cpu is not None:
             max_kv_len = forward_batch.seq_lens_cpu.max().item()
+        if max_kv_len is not None:
             skip_logits_computation = max_kv_len <= indexer.index_topk
 
     # Optimization: fast path when skipping topk computation

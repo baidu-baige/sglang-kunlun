@@ -1113,6 +1113,19 @@ class KunlunDSAAttnBackend(DeepseekSparseAttnBackend):
         if windowed_out is not None:
             return windowed_out
 
+        # The windowed path above is bypassed under a breakable prefill graph
+        # (its packed layout requires ``not _capturing()``, which stays True for
+        # capture *and* replay), so the plain kernel is what runs. That kernel
+        # has no window of its own and the indexer deliberately excludes the
+        # last ``window`` positions from top-k, so the window has to be appended
+        # here as well -- otherwise every MLA layer loses the most recent 128
+        # tokens: invisible on short prompts, ~10 points of LongBench at long
+        # context (14675-token PPL 4.63 without vs 3.66 with, eager is 3.66).
+        if forward_batch.forward_mode.is_extend() and getattr(self, "window", 0):
+            page_table_1 = self._append_window(
+                page_table_1, forward_batch, compact=True
+            )
+
         # sparse_prefill_fwd_opt takes explicit q/kv lods and needs preallocated
         # output buffers.
         # out must match q's dtype (the kernel requires out.dtype == q.dtype;
