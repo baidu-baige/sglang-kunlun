@@ -61,6 +61,32 @@ class KunlunPreShimTest(unittest.TestCase):
 
         pre_shim.assert_called_once()
 
+    def test_engine_flag_is_not_appended_to_the_router(self):
+        """``sglang_router`` must not inherit engine-only flags."""
+        try:
+            from sglang_kunlun.bootstrap.pre_shim import (
+                _disable_xpu_unsupported_argv,
+            )
+        except ImportError as exc:  # pragma: no cover - partial install
+            raise unittest.SkipTest(f"requires sglang_kunlun: {exc}") from exc
+
+        router_argv = [
+            "/usr/lib/python3/site-packages/sglang_router/launch_router.py",
+            "--pd-disaggregation",
+            "--port",
+            "8101",
+        ]
+        with mock.patch.object(sys, "argv", list(router_argv)):
+            _disable_xpu_unsupported_argv()
+            self.assertEqual(sys.argv, router_argv)
+
+        engine_argv = ["python -m sglang.launch_server", "--model-path", "/m"]
+        with mock.patch.object(sys, "argv", list(engine_argv)):
+            _disable_xpu_unsupported_argv()
+            self.assertEqual(
+                sys.argv, engine_argv + ["--no-enable-tp-lm-head-all-to-all"]
+            )
+
     # def test_float16_kv_patch_is_available_to_general_plugin(self):
     #     """The general plugin installs the float16 KV compatibility patch."""
     #     import argparse
