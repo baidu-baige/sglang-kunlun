@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import logging
 import os
 
@@ -713,3 +714,65 @@ def _skip_windowed_sparse_mla_in_bcg_kunlun(
     if is_in_breakable_cuda_graph() and forward_batch.forward_mode.is_extend():
         return None
     return original_fn(self, q, kv_cache, slots, layer, forward_batch, attn_sink)
+
+
+def _install_radix_attention_mla_context():
+    """Keep RadixAttention's BCG eager break inside ``mla_layer_context``.
+
+    Non-CP prefill graphs make the whole ``Ernie5_5MlaAttention.forward`` an
+    eager break, so its attention already runs inside the model layer's
+    ``mla_layer_context()``. Under CP the layer stays in the captured body and
+    ``RadixAttention._eager_attention`` itself is the break; BCG replays that
+    break from the runner's forward context, outside the model layer. The
+    active backend is then the top-level HCA backend, so an MLA layer writes
+    through the HCA SWA pool and asks ``Ernie5_5TokenToKVPool`` for a layer
+    without an SWA buffer (``KeyError: 7`` on the first MLA layer). Rebuild the
+    decorator around a body that re-enters ``mla_layer_context`` when the
+    active backend publishes a sub-backend for this layer. Backends without
+    that context, and HCA layers, keep the original call.
+    """
+    try:
+        from sglang.srt.layers.radix_attention import RadixAttention
+        from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+            eager_on_graph,
+        )
+    except (AttributeError, ImportError):
+        logger.warning(
+            "[bcg] RadixAttention MLA context patch skipped: imports unavailable",
+            exc_info=True,
+        )
+        return
+
+    decorated = RadixAttention.__dict__.get("_eager_attention")
+    inner = getattr(decorated, "_eager_call", None)
+    if inner is None or getattr(inner, "_kl_mla_layer_context", False):
+        return
+
+    @functools.wraps(inner)
+    def _eager_attention_with_mla_context(self, *args, **kwargs):
+        from contextlib import nullcontext
+
+        from sglang.srt.model_executor.forward_context import get_forward_context
+
+        backend = get_forward_context().attn_backend
+        mla_context = getattr(backend, "mla_layer_context", None)
+        pool = getattr(backend, "token_to_kv_pool", None)
+        mla_layer_ids = getattr(pool, "_mla_layer_ids", None)
+        if (
+            callable(mla_context)
+            and getattr(backend, "mla_attn_backend", None) is not None
+            and getattr(self, "layer_id", None) in (mla_layer_ids or ())
+        ):
+            context = mla_context()
+        else:
+            context = nullcontext()
+        with context:
+            return inner(self, *args, **kwargs)
+
+    _eager_attention_with_mla_context._kl_mla_layer_context = True
+    RadixAttention._eager_attention = eager_on_graph(True)(
+        _eager_attention_with_mla_context
+    )
+
+
+_install_radix_attention_mla_context()
