@@ -567,6 +567,147 @@ class KernelOpsTest(unittest.TestCase):
         self.assertTrue(kwargs["positions"].is_contiguous())
         self.assertFalse(kwargs["inverse"])
 
+    def test_dsv4_fused_k_norm_rope_mixed_routes_to_vendor_op(self):
+        from sglang_kunlun.kernels import kernel_ops
+
+        page_size = 4
+        kvcache = torch.zeros(
+            (2, page_size * kernel_ops.dsv4_mixed_kv.STRIDE), dtype=torch.int8
+        )
+        kv_base = torch.randn(3, 520, dtype=torch.float16)
+        kv = kv_base[:, 8:]
+        self.assertFalse(kv.is_contiguous())
+        kv_weight = torch.randn(512, dtype=torch.float16)
+        angles = torch.outer(
+            torch.arange(8, dtype=torch.float32),
+            torch.tensor([0.1, 0.2], dtype=torch.float32),
+        )
+        freqs_cis = torch.polar(torch.ones_like(angles), angles)
+        positions = torch.tensor([1, 2, 3], dtype=torch.int64)
+        out_loc = torch.tensor([2, -1, 5], dtype=torch.int64)
+        vendor_op = mock.Mock()
+
+        with mock.patch.object(
+            kernel_ops, "_dsv4_fused_k_norm_rope_mixed_op", return_value=vendor_op
+        ):
+            result = kernel_ops.dsv4_fused_k_norm_rope_flashmla_kunlun(
+                kv=kv,
+                kv_weight=kv_weight,
+                eps=1e-6,
+                freqs_cis=freqs_cis,
+                positions=positions,
+                out_loc=out_loc,
+                kvcache=kvcache,
+                page_size=page_size,
+            )
+
+        self.assertIsNone(result)
+        vendor_op.assert_called_once()
+        (
+            vendor_kv,
+            vendor_weight,
+            vendor_freqs,
+            vendor_pos,
+            vendor_loc,
+            vendor_cache,
+            vendor_eps,
+            vendor_page,
+        ) = vendor_op.call_args.args
+        self.assertTrue(vendor_kv.is_contiguous())
+        torch.testing.assert_close(vendor_kv, kv_base[:, 8:], rtol=0, atol=0)
+        self.assertTrue(vendor_weight.is_contiguous())
+        torch.testing.assert_close(vendor_weight, kv_weight, rtol=0, atol=0)
+        # The mixed op reads interleaved (real, imag), unlike the split-halves
+        # cache flashinfer_rotary_embedding consumes.
+        self.assertTrue(vendor_freqs.is_contiguous())
+        self.assertEqual(vendor_freqs.dtype, torch.float32)
+        torch.testing.assert_close(
+            vendor_freqs,
+            torch.view_as_real(freqs_cis).flatten(-2),
+            rtol=0,
+            atol=0,
+        )
+        torch.testing.assert_close(vendor_pos, positions, rtol=0, atol=0)
+        self.assertTrue(vendor_pos.is_contiguous())
+        # Negative loc rows are the op's own no-op contract; do not clamp/mask.
+        torch.testing.assert_close(vendor_loc, out_loc, rtol=0, atol=0)
+        self.assertTrue(vendor_loc.is_contiguous())
+        self.assertIs(vendor_cache, kvcache)
+        self.assertAlmostEqual(vendor_eps, 1e-6)
+        self.assertEqual(vendor_page, page_size)
+
+    def test_dsv4_fused_k_norm_rope_mixed_falls_back_and_env_gate(self):
+        import os
+
+        from sglang_kunlun.kernels import kernel_ops
+
+        page_size = 4
+        kvcache = torch.zeros(
+            (2, page_size * kernel_ops.dsv4_mixed_kv.STRIDE), dtype=torch.int8
+        )
+        kv = torch.randn(3, 512, dtype=torch.float16)
+        kv_weight = torch.randn(512, dtype=torch.float16)
+        freqs_cis = torch.polar(torch.ones(8, 32), torch.zeros(8, 32))
+        positions = torch.tensor([1, 2, 3], dtype=torch.int64)
+        out_loc = torch.tensor([2, -1, 5], dtype=torch.int64)
+        rmsnorm = mock.Mock()
+        quantize = mock.Mock()
+
+        def call():
+            kernel_ops.dsv4_fused_k_norm_rope_flashmla_kunlun(
+                kv=kv,
+                kv_weight=kv_weight,
+                eps=1e-6,
+                freqs_cis=freqs_cis,
+                positions=positions,
+                out_loc=out_loc,
+                kvcache=kvcache,
+                page_size=page_size,
+            )
+
+        with mock.patch.object(
+            kernel_ops, "_dsv4_fused_k_norm_rope_mixed_op", return_value=None
+        ), mock.patch("kunlun_ops.rmsnorm", rmsnorm), mock.patch(
+            "kunlun_ops.quantize_mla_kv_cache_split_v2", quantize
+        ), mock.patch.object(
+            kernel_ops,
+            "_dsv4_rotate_gptj_tail",
+            side_effect=lambda value, *_: value,
+        ):
+            call()
+
+        rmsnorm.assert_called_once()
+        quantize.assert_called_once()
+        _, loc_arg, flat_arg, nope_dim, rope_dim, group = quantize.call_args.args
+        self.assertTrue(
+            torch.equal(loc_arg, torch.tensor([2, 0, 5], dtype=torch.int32))
+        )
+        self.assertEqual((nope_dim, rope_dim, group), (448, 64, 64))
+        self.assertEqual(
+            tuple(flat_arg.shape), (2 * page_size, kernel_ops.dsv4_mixed_kv.STRIDE)
+        )
+
+        vendor_op = mock.Mock()
+        rmsnorm.reset_mock()
+        quantize.reset_mock()
+        with mock.patch.dict(os.environ, {"SGLANG_KUNLUN_FUSED_K_NORM_ROPE_MIXED": "0"}), mock.patch.object(
+            kernel_ops, "_dsv4_fused_k_norm_rope_mixed_op", return_value=vendor_op
+        ), mock.patch("kunlun_ops.rmsnorm", rmsnorm), mock.patch(
+            "kunlun_ops.quantize_mla_kv_cache_split_v2", quantize
+        ), mock.patch.object(
+            kernel_ops,
+            "_dsv4_rotate_gptj_tail",
+            side_effect=lambda value, *_: value,
+        ):
+            self.assertFalse(
+                kernel_ops._dsv4_fused_k_norm_rope_mixed_kunlun(
+                    kv, kv_weight, freqs_cis, positions, out_loc, kvcache, 1e-6, page_size
+                )
+            )
+
+        vendor_op.assert_not_called()
+        rmsnorm.assert_not_called()
+
     def test_dsv4_q_norm_rope_is_pure_torch(self):
         from sglang_kunlun.kernels import kernel_ops
 
