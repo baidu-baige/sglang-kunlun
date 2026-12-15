@@ -132,6 +132,11 @@ DeepseekV4ForCausalLM.hf_to_sglang_mapper = WeightsMapper(
         r"\.w1$": r"\.gate_proj$",
         r"\.w2$": r"\.down_proj$",
         r"\.w3$": r"\.up_proj$",
+        # A checkpoint may also group the three projections into one target
+        # regex, e.g. ``re:.*\.ffn\.experts\.\d+\.(w1|w2|w3)$``. Without this
+        # entry the group survives the remap and the loader fails with
+        # "Unable to find matching target for ...experts.0.gate_proj".
+        r"\.(w1|w2|w3)$": r"\.(gate_proj|down_proj|up_proj)$",
     },
 )
 
