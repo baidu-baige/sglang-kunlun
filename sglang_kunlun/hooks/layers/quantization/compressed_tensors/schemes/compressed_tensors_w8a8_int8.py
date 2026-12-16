@@ -70,7 +70,19 @@ class KunlunCompressedTensorsW8A8Int8(CompressedTensorsW8A8Int8):
             output_dtype = torch.bfloat16
         else:
             output_dtype = x.dtype
-            x_q, x_scale = dynamic_quantize_int8(x, keepdim=False)
+            pre = None
+            try:
+                from sglang_kunlun.hooks.layers.moe.klx_megamoe import (
+                    active_prequant_for,
+                )
+
+                pre = active_prequant_for(x)
+            except Exception:  # noqa: BLE001 - optional MoE quant sharing
+                pre = None
+            if pre is not None:
+                x_q, x_scale = pre.x_q, pre.x_scale
+            else:
+                x_q, x_scale = dynamic_quantize_int8(x, keepdim=False)
 
         output_size = layer.weight.shape[0]
         out = torch.empty(
