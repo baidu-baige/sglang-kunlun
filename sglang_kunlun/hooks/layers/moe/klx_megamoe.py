@@ -10,6 +10,8 @@ import torch
 
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 
+from sglang_kunlun.kernels.batch_mm_state import batch_has_mm
+
 logger = logging.getLogger(__name__)
 
 MEGAMOE_TOKEN_ALIGNMENT = 384
@@ -34,7 +36,6 @@ class _MegaMoEState:
     """Process-local workspace caches and logging guards."""
 
     symm_buffers: dict = {}
-    filler_topk_ids: dict = {}
     max_tokens_seen: int = 0
     alt_stream = None
     alt_stream_logged: bool = False
@@ -364,7 +365,7 @@ def build_megamoe_shared_expert_weights(moe) -> bool:
 
 
 def megamoe_init_symm_buffer(experts, num_shared_experts: int = 0) -> None:
-    """Allocate symmetric workspace and routing filler ids outside graph capture."""
+    """Allocate symmetric workspace outside graph capture."""
     if not getattr(experts, "_megamoe_weights_built", False):
         return
     config = experts.moe_runner_config
@@ -377,12 +378,6 @@ def megamoe_init_symm_buffer(experts, num_shared_experts: int = 0) -> None:
         hidden=config.hidden_size,
         intermediate_hidden=config.intermediate_size_per_partition,
         num_shared_experts=num_shared_experts,
-    )
-    _filler_topk_ids(
-        capacity,
-        config.top_k,
-        experts.num_experts,
-        experts.w13_weight_packed.device,
     )
 
 
@@ -414,38 +409,15 @@ def should_use_megamoe(moe) -> bool:
     )
 
 
-def _filler_topk_ids(num_rows: int, num_topk: int, num_experts: int, device):
-    """Return load-spread valid expert ids to replace masked (-1) slots."""
-    key = (num_topk, num_experts, str(device))
-    filler = _MegaMoEState.filler_topk_ids.get(key)
-    if filler is None or filler.shape[0] < num_rows:
-        filler = (
-            torch.arange(num_rows * num_topk, device=device, dtype=torch.int64)
-            % num_experts
-        ).view(num_rows, num_topk)
-        _MegaMoEState.filler_topk_ids[key] = filler
-    return filler[:num_rows]
-
-
-def _prepare_inputs(hidden_states, topk_ids, topk_weights, num_experts):
-    """Quantize activations to per-token int8 + raw absmax and sanitize routing."""
+def _prepare_inputs(hidden_states, topk_ids, topk_weights):
+    """Quantize activations to per-token int8 and hand the routing through as-is."""
     import kunlun_ops
 
     x = hidden_states.contiguous()
     q = torch.empty(x.shape, dtype=torch.int8, device=x.device)
     absmax = torch.empty((x.shape[0], 1), dtype=torch.float32, device=x.device)
     kunlun_ops.quant2d(x, q, absmax, force_sdnn=True)
-    absmax = absmax.clamp_min(1e-6)
-
-    valid = topk_ids >= 0
-    filler = _filler_topk_ids(
-        topk_ids.shape[0], topk_ids.shape[1], num_experts, topk_ids.device
-    )
-    safe_ids = torch.where(valid, topk_ids.to(torch.int64), filler)
-    safe_weights = torch.where(
-        valid, topk_weights.float(), torch.zeros_like(topk_weights, dtype=torch.float32)
-    )
-    return q, absmax.view(-1), safe_ids, safe_weights
+    return q, absmax.view(-1), topk_ids.to(torch.int64), topk_weights.to(torch.float32)
 
 
 def _idle_routing(hidden_states, hidden_size, num_topk):
@@ -484,7 +456,7 @@ def _routed_scale_of(moe) -> float:
 def _clamp_moe_output(output: torch.Tensor, target_dtype: torch.dtype) -> torch.Tensor:
     if target_dtype == torch.float16:
         limit = float(os.environ.get("SGLANG_FP16_LIMIT_IN_MOE", "10"))
-        return output.clamp(min=-limit, max=limit).to(torch.float16)
+        return output.to(target_dtype).clamp(min=-limit, max=limit)
     return output.to(target_dtype)
 
 
@@ -530,12 +502,13 @@ def _run_fused(
         num_shared_experts=1 if fused_shared else 0,
     )
     _log_max_tokens(num_tokens, capacity)
-    x, x_sf, safe_ids, safe_weights = _prepare_inputs(
-        hidden_states, topk_ids, topk_weights, experts.num_experts
-    )
-    scale = _routed_scale_of(moe)
-    if scale != 1.0:
-        safe_weights = safe_weights * scale
+    x, x_sf, ids, weights = _prepare_inputs(hidden_states, topk_ids, topk_weights)
+    if fused_shared:
+        # Routed and shared are summed inside the op, so the factor has to ride on
+        # the routing weights -- scaling ``y`` afterwards would hit shared too.
+        scale = _routed_scale_of(moe)
+        if scale != 1.0:
+            weights = weights * scale
 
     y = torch.empty(
         rows, hidden_size, dtype=torch.bfloat16, device=hidden_states.device
@@ -550,8 +523,8 @@ def _run_fused(
         y,
         x=x,
         x_sf=x_sf,
-        topk_idx=safe_ids,
-        topk_weights=safe_weights,
+        topk_idx=ids,
+        topk_weights=weights,
         l1_weights=experts.megamoe_l1_weights,
         l2_weights=experts.megamoe_l2_weights,
         sym_buffer=buf,
@@ -625,8 +598,10 @@ def forward_megamoe_deepseek(
             gemm_output_zero_allocator=gemm_output_zero_allocator,
             forward_batch=forward_batch,
         )
-        if not getattr(moe, "is_hash", False) and (
-            getattr(moe.gate, "e_score_correction_bias_vl", None) is not None
+        if (
+            not getattr(moe, "is_hash", False)
+            and getattr(moe.gate, "e_score_correction_bias_vl", None) is not None
+            and batch_has_mm()
         ):
             from sglang.srt.multimodal.dsv41.vl_routing import vision_topk
 
@@ -655,8 +630,16 @@ def forward_megamoe_deepseek(
     out = _run_fused(
         moe, routed_input, topk_ids, topk_weights, num_tokens, fused_shared
     )
-    if shared_output is not None:
-        out = out + shared_output
     if fused_shared:
+        # The factor already rode on the routing weights (see ``_run_fused``).
         out = _clamp_moe_output(out, hidden_states.dtype)
+    else:
+        # 0.5.22 applied routed_scaling_factor as this add's alpha
+        # (``x.add_(final_hidden_states, alpha=...)``), so the scalar cost no
+        # extra kernel; only the fused-shared case above cannot do that.
+        scale = _routed_scale_of(moe)
+        if shared_output is not None:
+            out = shared_output.add_(out, alpha=scale)
+        elif scale != 1.0:
+            out = out * scale
     return out.view(-1, hidden_dim)

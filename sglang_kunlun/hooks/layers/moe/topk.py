@@ -163,8 +163,27 @@ def _simulate_balanced_routing_kunlun(
     layer_id: Optional[int],
     token_shard_rank: int,
     num_token_shards: int,
+    num_token_non_padded: Optional[torch.Tensor] = None,
+    weight_scale: float = 1.0,
+    to_physical_map: Optional[torch.Tensor] = None,
+    logical_count: Optional[torch.Tensor] = None,
+    ep_rank: int = 0,
 ) -> None:
-    """Overwrite topk_ids/topk_weights with balanced benchmark routing."""
+    """Overwrite topk_ids/topk_weights with balanced benchmark routing.
+
+    Torch port of upstream's Triton ``_simulate_balanced_routing`` (this XPU has
+    no working Triton backend). Besides the arguments ``select_experts_kunlun``
+    passes, it also covers the trailing ones upstream's
+    ``apply_routing_simulation`` hands over on the MegaGate / vision top-k
+    paths, which have no ``_post_process_topk_ids`` after them to finish the
+    job:
+
+      * ``to_physical_map`` / ``logical_count`` / ``ep_rank`` -- remap the
+        logical ids to physical slots with MegaGate's replica pick
+        ``(ep_rank + t * 23333) % logical_count``;
+      * ``num_token_non_padded`` -- rows past it are padding: id -1, weight 0;
+      * ``weight_scale`` -- a routed weight is ``weight_scale / k``.
+    """
     num_tokens, k = topk_ids.shape
     if num_tokens == 0 or k == 0:
         return
@@ -174,8 +193,17 @@ def _simulate_balanced_routing_kunlun(
     slot = torch.arange(
         num_tokens * k, device=topk_ids.device, dtype=torch.int64
     ).view(num_tokens, k)
+    # ``slot // k`` is a real int64 kernel on XPU, so compute it only for the
+    # paths that consume it. Round-robin from this plugin's own call site (which
+    # passes neither ``to_physical_map`` nor ``num_token_non_padded``) never does
+    # -- 0.5.22 kept it inside the ``random`` branch for the same reason.
+    token_index = (
+        slot // k
+        if (random or to_physical_map is not None or num_token_non_padded is not None)
+        else None
+    )
     if random:
-        global_t = (slot // k) * num_token_shards + token_shard_rank
+        global_t = token_index * num_token_shards + token_shard_rank
         base = (global_t * 2654435761 + (layer_id or 0) * 40503) % num_experts
         gid = (base + (slot % k) * max(num_experts // k, 1)) % num_experts
     else:
@@ -192,8 +220,117 @@ def _simulate_balanced_routing_kunlun(
         gid = (deal % num_ranks) * experts_per_rank + (
             deal // num_ranks
         ) % experts_per_rank
-    topk_ids.copy_(gid.to(topk_ids.dtype))
-    topk_weights.fill_(1.0 / k)
+    if to_physical_map is not None:
+        duplicate = (ep_rank + token_index * 23333) % logical_count[gid]
+        gid = to_physical_map[gid, duplicate]
+    if num_token_non_padded is None:
+        topk_ids.copy_(gid.to(topk_ids.dtype))
+        topk_weights.fill_(weight_scale / k)
+    else:
+        is_padding = token_index >= num_token_non_padded
+        topk_ids.copy_(torch.where(is_padding, -1, gid).to(topk_ids.dtype))
+        weights = torch.full(
+            (num_tokens, k),
+            weight_scale / k,
+            device=topk_weights.device,
+            dtype=topk_weights.dtype,
+        )
+        weights.masked_fill_(is_padding, 0.0)
+        topk_weights.copy_(weights)
+
+
+@plugin_hook(
+    "sglang.srt.layers.moe.topk._simulate_balanced_routing",
+    type=HookType.REPLACE,
+)
+def _simulate_balanced_routing_kunlun_hook(
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    num_experts: int,
+    *,
+    random: bool,
+    num_ranks: int = 1,
+    layer_id: Optional[int] = None,
+    token_shard_rank: int = 0,
+    num_token_shards: int = 1,
+    seed: Optional[int] = None,
+    num_token_non_padded: Optional[torch.Tensor] = None,
+    weight_scale: float = 1.0,
+    to_physical_map: Optional[torch.Tensor] = None,
+    logical_count: Optional[torch.Tensor] = None,
+    ep_rank: int = 0,
+) -> None:
+    """Keep upstream's Triton routing override off the XPU.
+
+    ``apply_routing_simulation`` resolves this name out of ``topk``'s globals at
+    call time, so replacing it here covers every caller: the generic
+    ``select_experts`` path (already served by ``select_experts_kunlun``) and
+    the ``mega_gate`` / ``vl_routing`` calls 1.0 added, which have no Kunlun
+    replacement of their own and would otherwise launch the Triton kernel.
+
+    ``seed`` is accepted for signature compatibility and unused -- the Torch
+    port derives the uniform base from the token index, so it is already
+    deterministic per launch.
+    """
+    _simulate_balanced_routing_kunlun(
+        topk_ids,
+        topk_weights,
+        num_experts,
+        random=random,
+        num_ranks=num_ranks,
+        layer_id=layer_id,
+        token_shard_rank=token_shard_rank,
+        num_token_shards=num_token_shards,
+        num_token_non_padded=num_token_non_padded,
+        weight_scale=weight_scale,
+        to_physical_map=to_physical_map,
+        logical_count=logical_count,
+        ep_rank=ep_rank,
+    )
+
+
+@plugin_hook(
+    "sglang.kernels.ops.moe.fill_padded_rows._fill_padded_rows",
+    type=HookType.REPLACE,
+)
+def _fill_padded_rows_kunlun(
+    x: torch.Tensor,
+    num_token_non_padded: torch.Tensor,
+    fill_value,
+) -> None:
+    """Torch port of the fused padded-row fill (no Triton on this XPU).
+
+    Reached from ``_mask_topk_ids_padded_region`` / ``_zero_topk_weights_padded_region``
+    whenever the fused path is taken, e.g. on the vision top-k route the routing
+    simulation hands over with ``padded_rows_masked=False``.
+
+    The mask is built and compared on device, so nothing syncs to the host and
+    the fill stays capturable inside a CUDA graph -- reading the count with
+    ``.item()`` instead would bake the capture-time pad count into every replay.
+    """
+    if not isinstance(num_token_non_padded, torch.Tensor):
+        raise TypeError("num_token_non_padded must be a torch.Tensor")
+    if num_token_non_padded.numel() != 1:
+        raise ValueError(
+            "num_token_non_padded must be a single-element tensor, got shape "
+            f"{tuple(num_token_non_padded.shape)}"
+        )
+    if num_token_non_padded.dtype.is_floating_point:
+        raise TypeError(
+            "num_token_non_padded must be an integer tensor, got "
+            f"{num_token_non_padded.dtype}"
+        )
+    if num_token_non_padded.device != x.device:
+        raise ValueError("num_token_non_padded and x must be on the same device")
+    n_rows = x.shape[0]
+    if x.numel() == 0:
+        return
+    rows = torch.arange(
+        n_rows,
+        dtype=num_token_non_padded.dtype,
+        device=x.device,
+    )
+    x.masked_fill_((rows >= num_token_non_padded)[:, None], fill_value)
 
 
 @plugin_hook(
@@ -367,7 +504,6 @@ def select_experts_kunlun(
                 renormalize=renormalize,
                 routed_scaling_factor=routed_scaling_factor,
                 apply_routed_scaling_factor_on_output=apply_routed_scaling_factor_on_output,
-                num_token_non_padded=num_token_non_padded,
                 sqrtsoftplus_log1p=getattr(topk_config, "sqrtsoftplus_log1p", False),
             )
         elif (

@@ -32,6 +32,7 @@ import numpy as np
 import torch
 
 from sglang_kunlun.kernels import dsv4_mixed_kv
+from sglang_kunlun.kernels.batch_mm_state import batch_has_mm
 from sglang_kunlun.kernels.kernel_ops import (
     note_op_path,
     register_jit_op,
@@ -334,6 +335,9 @@ def fused_engram_gate_kunlun(
     ``torch.where`` on a ``[T,1,1]`` mask, no host sync, and it leaves the op on
     the production path instead of falling back to torch for every multimodal
     batch.
+
+    That ``where`` is skipped when the batch provably cannot carry image tokens
+    (see ``_keep_image_rows``), which is every decode / target-verify forward.
     """
     if _engram_gate_v2_usable(x, kv, q_weight, k_weight, eps):
         note_op_path("fused_engram_gate", "xspeedgate:fused_engram_gate")
@@ -354,8 +358,20 @@ def _keep_image_rows(
     input_ids: Optional[torch.Tensor],
     image_token_id: Optional[int],
 ) -> torch.Tensor:
-    """0.5.23: image-token rows pass through ungated."""
+    """0.5.23: image-token rows pass through ungated.
+
+    Skipped entirely when the current forward is known to be text-only. The
+    flag defaults to "may contain image tokens", so every path that does not
+    publish keeps the ``where``. The publishers (``cp_mm_embeds``) mark decode,
+    target-verify, draft-extend and idle forwards -- and the whole decode-graph
+    capture, whose dummy batch has no ``mm_inputs`` -- as text-only: those
+    forwards carry one generated token per request, which is never
+    ``image_token_id``. Dropping the ``where`` there removes the mask, the
+    broadcast and the select from both engram layers of every decode step.
+    """
     if input_ids is None:
+        return out
+    if not batch_has_mm():
         return out
     assert image_token_id is not None and input_ids.shape == (x.shape[0],)
     keep = (input_ids == image_token_id).reshape(x.shape[0], 1, 1)

@@ -524,18 +524,30 @@ def low_ratio_compress_torch_kunlun(
 
 
 def _fused_low_ratio_enabled() -> bool:
-    """Return True when decode-side fused low-ratio compress supports the KV dtype."""
+    """Return True when decode-side fused low-ratio compress supports the KV dtype.
+
+    The fused ops implement decode / target-verify only; a worker that runs
+    prefill would reach ``c2_prefill_norm_rope_store``, which has no
+    implementation and raises. Only a decode worker is guaranteed never to
+    prefill -- a standalone server (``null``) does both, so it stays on the
+    decomposed path.
+
+    ``--kv-cache-dtype int8`` is served by the 604 B/token ``dsv4_mixed_kv``
+    pool, which ``_low_ratio_layout_int`` maps to XSpeedGate layout 4
+    (MIXED_INT8, xspeedgate >= 1.7.0+21d7e64) after checking the cache row
+    width; a mismatch raises there instead of mis-writing. 0.5.22 forced
+    ``fused_compress=True`` on this same int8 pool, so the dtype is supported.
+    """
     try:
         from sglang_kunlun.compat import server_arg
 
         mode = str(server_arg("disaggregation_mode", None) or "null")
-        kv_dtype = str(server_arg("kv_cache_dtype", None) or "auto").lower()
     except Exception:
         mode = "null"
-        kv_dtype = "auto"
-    if kv_dtype == "int8":
-        return False
-    return mode != "prefill"
+    return mode == "decode"
+
+
+_LOGGED_FUSED_LOW_RATIO = False
 
 
 @plugin_hook(
@@ -544,15 +556,22 @@ def _fused_low_ratio_enabled() -> bool:
 )
 def fused_low_ratio_compress_supported_kunlun(original_fn) -> bool:
     """Report Kunlun XSpeedGate fused low-ratio compress support on decode."""
+    global _LOGGED_FUSED_LOW_RATIO
     del original_fn
     if not torch.cuda.is_available() or not _fused_low_ratio_enabled():
         return False
     ops = getattr(torch.ops, "xspeedgate_ops", None)
-    return bool(
+    supported = bool(
         ops is not None
         and hasattr(ops, "c1_decode_norm_rope_store")
         and hasattr(ops, "c2_decode_norm_rope_store")
         and hasattr(ops, "index_k_norm_rope_pack_store")
     )
+    if not _LOGGED_FUSED_LOW_RATIO:
+        _LOGGED_FUSED_LOW_RATIO = True
+        logger.warning(
+            "[kunlun] low-ratio compressor fused path -> supported=%s", supported
+        )
+    return supported
 
 

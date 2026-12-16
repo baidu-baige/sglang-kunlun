@@ -125,7 +125,12 @@ def markov_greedy_step(cls, **kwargs):
     if gather is None:
         out = torch.empty(rows, device=base.device, dtype=torch.int64)
         xsg.sharded_greedy_finish(blocks, out, rows, parts, 1)
-        return torch.where(out == 2147483647, vocab_start, out)
+        # No sentinel fixup: the 2147483647 output only arises when every valid
+        # lane is -inf (the vendor partial marks such a row's winner invalid),
+        # which a linear head's finite logits do not hit; 0.5.22's identity-
+        # gather branch also returned ``out`` untouched. Draft tokens are
+        # proposals guarded by target verify.
+        return out
 
     gathered = gather(blocks.view(rows, parts * 2))
     if not gathered.is_contiguous():

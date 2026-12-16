@@ -2648,8 +2648,9 @@ def window_gather_kernel(
     offsets = _dspark_kernel_out(offsets_ptr, torch.int32)
     invalid = _dspark_kernel_out(invalid_ptr, torch.bool)
 
+    seq_lens_casual_i32 = seq_lens_casual_ptr.to(torch.int32).contiguous()
     torch.ops.xspeedgate_ops.window_gather_kernel(
-        seq_lens_casual_ptr.to(torch.int32).contiguous(),
+        seq_lens_casual_i32,
         req_pool_rep_ptr.to(torch.int32).contiguous(),
         context_lens,
         req_pool_out,
@@ -2660,6 +2661,25 @@ def window_gather_kernel(
         W_BLOCK,
     )
 
+    if HAS_VALID_FROM:
+        # ``first_token = arange(bs) * block_size`` reads one element per request
+        # out of the ``[bs * block_size]`` buffers, which is the strided view
+        # ``[: bs * block_size : block_size]`` -- no arange, no multiply and no
+        # gather. The bound keeps the view at ``bs`` rows even if a caller hands
+        # over a longer buffer, which the explicit index vector also guaranteed.
+        # ``prefix``/``valid_from`` are < 2**31, so the whole clamp fits in
+        # int32: reuse the int32 inputs the vendor op needs, and clamp the
+        # int32 ``context_lens`` in place before any copy back.
+        span = bs * block_size
+        prefix = seq_lens_casual_i32.reshape(-1)[:span:block_size] - 1
+        req_pool = req_pool_rep_ptr.reshape(-1)[:span:block_size]
+        if req_pool.dtype != torch.int64:
+            req_pool = req_pool.to(torch.int64)
+        allowed = (
+            prefix - valid_from_ptr.reshape(-1)[req_pool].to(torch.int32)
+        ).clamp_min_(0)
+        torch.minimum(context_lens, allowed, out=context_lens)
+
     if context_lens is not context_lens_ptr:
         context_lens_ptr.copy_(context_lens)
     if req_pool_out is not req_pool_out_ptr:
@@ -2668,20 +2688,6 @@ def window_gather_kernel(
         offsets_ptr.copy_(offsets)
     if invalid is not invalid_ptr:
         invalid_ptr.copy_(invalid)
-
-    if HAS_VALID_FROM:
-        first_token = (
-            torch.arange(bs, device=seq_lens_casual_ptr.device, dtype=torch.int64)
-            * block_size
-        )
-        prefix = seq_lens_casual_ptr.reshape(-1)[first_token].to(torch.int64) - 1
-        req_pool = req_pool_rep_ptr.reshape(-1)[first_token].to(torch.int64)
-        allowed = (prefix - valid_from_ptr.reshape(-1)[req_pool]).clamp_min(0)
-        context_lens_ptr.copy_(
-            torch.minimum(context_lens_ptr.to(torch.int64), allowed).to(
-                context_lens_ptr.dtype
-            )
-        )
 
 
 @register_triton_op(
@@ -5220,19 +5226,30 @@ def assign_extend_cache_locs_uniform_torch(
             "the Kunlun replacement only serves the untranslated window"
         )
     del full_out, swa_out, page_size
-    req_indices = req_pool_indices[:batch_size].to(torch.int64)
-    token_rows = req_to_token.index_select(0, req_indices)
-    token_offsets = torch.arange(
-        draft_token_num,
-        dtype=torch.int64,
-        device=req_to_token.device,
-    ).unsqueeze(0)
-    token_offsets = token_offsets + start_offset[:batch_size].to(torch.int64).unsqueeze(1)
     if positions_out is not None:
-        positions_out.copy_(token_offsets)
+        positions_out.copy_(
+            start_offset[:batch_size].to(torch.int64).unsqueeze(1)
+            + torch.arange(
+                draft_token_num, dtype=torch.int64, device=req_to_token.device
+            )
+        )
     if anchor_out is not None:
         anchor_out[:, 0].copy_(anchor_src.reshape(-1))
-    return torch.gather(token_rows, 1, token_offsets).reshape(-1).to(torch.int64)
+    # Every row extends exactly draft_token_num tokens, so the end offsets are
+    # start + draft_token_num and the non-uniform fused op's cross-row prefix sum
+    # lands on pid * draft_token_num -- the same layout the uniform kernel
+    # writes. 0.5.22's ``alloc_verify_window`` took exactly this route, so this
+    # restores the fused launch for 1.0's ``plan_uniform_extend`` instead of the
+    # full-row ``index_select`` + ``gather`` (13 MB of gathered table per step).
+    end_offset = start_offset[:batch_size] + draft_token_num
+    return torch.ops.xspeedgate_ops.assign_extend_cache_locs(
+        req_pool_indices[:batch_size],
+        req_to_token,
+        start_offset[:batch_size],
+        end_offset,
+        batch_size,
+        draft_token_num,
+    ).to(torch.int64)
 
 
 @register_jit_op(

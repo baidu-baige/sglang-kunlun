@@ -30,15 +30,14 @@ exactly the engram layer.
 
 from __future__ import annotations
 
-import contextvars
 import logging
 import os
 
 from sglang.srt.plugins.hook_registry import HookType, plugin_hook
 
-logger = logging.getLogger(__name__)
+from sglang_kunlun.kernels.batch_mm_state import BATCH_HAS_MM, batch_has_mm
 
-_BATCH_HAS_MM = contextvars.ContextVar("kunlun_dsv41_batch_has_mm", default=True)
+logger = logging.getLogger(__name__)
 
 # managers/schedule_batch.py:160: the hash value filled into mm placeholder rows is always >= this threshold
 _MM_PAD_SHIFT_VALUE = 1_000_000
@@ -61,11 +60,57 @@ def _has_mm_items(forward_batch) -> bool:
 )
 def cp_extend_with_mm_embeds(original_fn, self, forward_batch, kwargs):
     """Prepare MM inputs and publish batch MM presence for CP extend."""
-    token = _BATCH_HAS_MM.set(_has_mm_items(forward_batch))
+    token = BATCH_HAS_MM.set(_has_mm_items(forward_batch))
     try:
         return _cp_extend_with_mm_embeds(original_fn, self, forward_batch, kwargs)
     finally:
-        _BATCH_HAS_MM.reset(token)
+        BATCH_HAS_MM.reset(token)
+
+
+@plugin_hook(
+    "sglang.srt.model_executor.runner.eager_runner.EagerRunner.execute",
+    type=HookType.AROUND,
+)
+def eager_publish_batch_mm_kunlun(original_fn, self, forward_batch, *args, **kwargs):
+    """Publish whether this eager forward can carry image tokens.
+
+    Only an extend-shaped batch (EXTEND / MIXED, speculative verify excluded) can
+    contain prompt image placeholders, so only it consults ``mm_inputs``. Decode,
+    target-verify, draft-extend and idle feed generated tokens, which are never
+    ``image_token_id`` -- publishing False there lets ``forward_megamoe_deepseek``
+    route through ``moe.topk`` exactly like the pre-1.0 plugin did, instead of
+    running the VL gate twice per layer.
+    """
+    mode = forward_batch.forward_mode
+    has_mm = (
+        _has_mm_items(forward_batch)
+        if mode.is_extend_without_speculative()
+        else False
+    )
+    token = BATCH_HAS_MM.set(has_mm)
+    try:
+        return original_fn(self, forward_batch, *args, **kwargs)
+    finally:
+        BATCH_HAS_MM.reset(token)
+
+
+@plugin_hook(
+    "sglang.srt.model_executor.runner.decode_cuda_graph_runner.DecodeCudaGraphRunner.capture",
+    type=HookType.AROUND,
+)
+def decode_capture_is_text_only_kunlun(original_fn, self, *args, **kwargs):
+    """Capture every decode graph as text-only.
+
+    The captured batch is a synthetic dummy with no ``mm_inputs``, and the gate
+    branch chosen here is what every later replay executes -- nothing Python runs
+    inside a replay. ``capture`` is the frame that covers ``warmup`` plus every
+    ``capture_one_shape`` -> ``run_once`` -> ``forward``.
+    """
+    token = BATCH_HAS_MM.set(False)
+    try:
+        return original_fn(self, *args, **kwargs)
+    finally:
+        BATCH_HAS_MM.reset(token)
 
 
 def _cp_extend_with_mm_embeds(original_fn, self, forward_batch, kwargs):
@@ -168,6 +213,6 @@ def _with_mm_ids_remapped(original_fn, self, forward_batch, kwargs, model):
 )
 def vision_topk_text_only_kunlun(original_fn, moe, logits, input_ids, *args, **kwargs):
     """Skip VL alternative bias evaluation on CP batches with no multimodal items."""
-    if input_ids is not None and not _BATCH_HAS_MM.get():
+    if input_ids is not None and not batch_has_mm():
         input_ids = None
     return original_fn(moe, logits, input_ids, *args, **kwargs)

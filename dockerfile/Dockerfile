@@ -425,6 +425,24 @@ RUN set -eu; \
     tail -6 /tmp/doctor.log; \
     rm -f /tmp/doctor.log
 
+# deepseek-recipe: SGLang 1.0 declares it (sglang/python/pyproject.toml:36,
+# `deepseek-recipe==0.2.0`) and the DeepSeek-V4 / V4.1 chat encoder imports it
+# while the HTTP server starts, so a missing wheel kills the server *after* the
+# weights are loaded:
+#   ImportError: Serving DeepSeek-V4 / V4.1 requires the `deepseek-recipe` package
+# (sglang/srt/parser/deepseek_recipe_renderer.py::load_deepseek_recipe).
+#
+# Separate step on purpose: adding it to the SGLang dependency layer above would
+# invalidate that ~4h cached layer. The wheel is cp310-abi3 manylinux_2_28_x86_64
+# and declares no dependencies of its own, so --no-deps here cannot move anything
+# else in the venv.
+ARG DEEPSEEK_RECIPE=deepseek-recipe==0.2.0
+RUN set -eux; \
+    pip install --no-deps --retries 5 "${DEEPSEEK_RECIPE}"; \
+    python -c "import deepseek_recipe; print('deepseek_recipe', deepseek_recipe.__file__)"; \
+    rm -rf /root/.cache/pip; \
+    echo "deepseek_recipe=${DEEPSEEK_RECIPE}" >> /versions
+
 WORKDIR /workspace
 
 # Keep the JIT caches (tvm-ffi / sglang / triton); drop only package manager ones.
