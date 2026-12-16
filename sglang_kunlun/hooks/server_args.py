@@ -22,6 +22,7 @@ phases there for full-graph capture, which does not apply to the Kunlun BCG path
 from __future__ import annotations
 
 import logging
+import os
 
 from sglang.srt.plugins.hook_registry import HookType, plugin_hook
 
@@ -154,6 +155,42 @@ def decline_tp_lm_head_all_to_all_kunlun(original, view, *args, **kwargs):
             "(no PyNCCL communicator); keeping vocab-parallel LM head."
         )
         return {"enable_tp_lm_head_all_to_all": False}
+    return result
+
+
+@plugin_hook(
+    "sglang.srt.arg_groups.overrides._a2a_ep_size",
+    type=HookType.AROUND,
+)
+def a2a_ep_size_kunlun(original, view, *args, **kwargs):
+    """Make the forced ep_size=tp_size adjustment explicit for A2A backends."""
+    result = original(view, *args, **kwargs)
+    if isinstance(result, dict) and "ep_size" in result:
+        requested_ep = getattr(view, "ep_size", None)
+        tp_size = getattr(view, "tp_size", None)
+        effective = result.get("ep_size")
+        if (
+            requested_ep is not None
+            and tp_size is not None
+            and requested_ep != tp_size
+            and effective == tp_size
+        ):
+            requested_backend = os.environ.get(
+                "SGLANG_KUNLUN_MEGA_MOE_BACKEND", ""
+            ).strip().lower()
+            backend = requested_backend or str(
+                getattr(view, "moe_a2a_backend", "") or ""
+            )
+            logger.warning(
+                "[kunlun] MoE A2A backend=%s forces expert parallel size to TP size: "
+                "requested ep_size=%s, tp_size=%s -> effective ep_size=%s. "
+                "The --ep value is ignored in this mode; experts are sharded over "
+                "tp_size ranks.",
+                backend,
+                requested_ep,
+                tp_size,
+                effective,
+            )
     return result
 
 
