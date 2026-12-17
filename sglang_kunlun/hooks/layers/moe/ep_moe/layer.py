@@ -16,6 +16,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Kunlun plugin hooks for ``sglang.srt.layers.moe.ep_moe.layer``."""
+
 from __future__ import annotations
 
 import logging
@@ -23,13 +24,9 @@ import os
 from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
 
 import torch
-
-from sglang.srt.plugins.hook_registry import HookType, plugin_hook
-from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
-    is_in_tc_piecewise_cuda_graph as is_in_piecewise_cuda_graph,
-)
 from sglang.srt.environ import envs
 from sglang.srt.layers import deep_gemm_wrapper
+from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.moe import (
     get_deepep_mode,
     get_moe_a2a_backend,
@@ -43,12 +40,15 @@ from sglang.srt.layers.moe.token_dispatcher.deepep import (
 from sglang.srt.layers.moe.topk import TopKOutput, TopKOutputChecker
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.fp8 import Fp8Config
-from sglang.srt.layers.quantization.fp8_kernel import is_fp8_fnuz
 from sglang.srt.layers.quantization.w4afp8 import W4AFp8Config, W4AFp8MoEMethod
+from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
+    is_in_tc_piecewise_cuda_graph as is_in_piecewise_cuda_graph,
+)
+from sglang.srt.plugins.hook_registry import HookType, plugin_hook
 from sglang.srt.server_args import get_global_server_args
+from sglang.srt.utils import dispose_tensor, get_bool_env_var
+
 from sglang_kunlun.environ import envs as patch_envs
-from sglang.srt.utils import get_bool_env_var, dispose_tensor
-from sglang.srt.layers.activation import SiluAndMul
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.token_dispatcher import (
@@ -57,19 +57,11 @@ if TYPE_CHECKING:
         DispatchOutput,
     )
 
-
-from sglang.srt.layers.quantization.w8a8_int8 import W8A8Int8Config, W8A8Int8MoEMethod
-from sglang_kunlun.hooks.layers.quantization.compressed_tensors.compressed_tensors import (
-    KunlunCompressedTensorsConfig,
-    KunlunCompressedTensorsWNA16MoE,
-)
 from kunlun_ops import (
     dequant2d_per_token,
     m_grouped_gemm_bf16_bf16_bf16_nt_contiguous_v3,
     m_grouped_gemm_bf16_bf16_bf16_nt_masked_v3,
-    m_grouped_gemm_fp16_fp16_bf16_nt_contiguous_castte_v3,
     m_grouped_gemm_fp16_fp16_bf16_nt_contiguous_v3,
-    m_grouped_gemm_fp16_fp16_bf16_nt_masked_castte_v3,
     m_grouped_gemm_fp16_fp16_bf16_nt_masked_v3,
     m_grouped_gemm_fp16_I4_bf16_nt_contiguous_v3,
     m_grouped_gemm_fp16_I4_bf16_nt_masked_v3,
@@ -77,12 +69,147 @@ from kunlun_ops import (
     m_grouped_gemm_I8_I4_bf16_nt_masked_v3,
     m_grouped_gemm_I8_I8_bf16_nt_contiguous_v3,
     m_grouped_gemm_I8_I8_bf16_nt_masked,
-    m_grouped_gemm_I8_I8_bf16_nt_masked_v3,
     per_token_dequant2d_with_mask,
     silu_and_mul_mask_fwd,
     silu_and_per_token_group_quant_I8,
 )
+from sglang.srt.layers.quantization.w8a8_int8 import W8A8Int8Config
+
+from sglang_kunlun.hooks.layers.quantization.compressed_tensors.compressed_tensors import (
+    KunlunCompressedTensorsConfig,
+    KunlunCompressedTensorsWNA16MoE,
+)
+
 logger = logging.getLogger(__name__)
+
+
+# One symmetric-memory workspace is shared by every MegaMoE layer, keyed by the
+# shapes it was sized for (int8/int4 MegaMoE fused kernels).
+_INT8_MEGA_MOE_SYMM_BUFFER: Dict[tuple, Any] = {}
+
+
+def _import_int8_mega_moe():
+    """Return the ``(get_symm_buffer, int8_int8_mega_moe)`` pair.
+
+    ``hydrax.xaccelerator.mega_moe`` also exports an ``int8_int8_mega_moe``,
+    but it forwards to the flat ``Hydra.int8_int8_mega_moe``, which is still a
+    stub ("not implemented yet"). Only the fusion module is backed by a real
+    kernel.
+    """
+    from hydrax.xaccelerator.mega_moe_fusion import get_symm_buffer, int8_int8_mega_moe
+
+    return get_symm_buffer, int8_int8_mega_moe
+
+
+def _import_int4_mega_moe():
+    """Return the ``(get_symm_buffer, int8_int4_mega_moe)`` pair.
+
+    W4A8 analogue of ``int8_int8_mega_moe``: activations stay int8 while the
+    weights are packed int4. Same ``get_symm_buffer`` workspace, same explicit
+    ``(y, x, x_sf, topk_idx, topk_weights, l1_weights, l2_weights, sym_buffer)``
+    call form.
+    """
+    from hydrax.xaccelerator.mega_moe_fusion import get_symm_buffer, int8_int4_mega_moe
+
+    return get_symm_buffer, int8_int4_mega_moe
+
+
+def _get_int8_mega_moe_symm_buffer(
+    group,
+    num_experts: int,
+    num_max_tokens_per_rank: int,
+    num_topk: int,
+    hidden: int,
+    intermediate_hidden: int,
+    num_shared_experts: int = 0,
+):
+    """Create (or reuse) the MegaMoE symmetric-memory workspace."""
+    key = (
+        id(group),
+        num_experts,
+        num_max_tokens_per_rank,
+        num_topk,
+        hidden,
+        intermediate_hidden,
+        num_shared_experts,
+    )
+    buf = _INT8_MEGA_MOE_SYMM_BUFFER.get(key)
+    if buf is None:
+        get_symm_buffer, _ = _import_int8_mega_moe()
+        free_before = torch.cuda.mem_get_info()[0]
+        buf = get_symm_buffer(
+            group,
+            num_experts=num_experts,
+            num_max_tokens_per_rank=num_max_tokens_per_rank,
+            num_topk=num_topk,
+            hidden=hidden,
+            intermediate_hidden=intermediate_hidden,
+            num_shared_experts=num_shared_experts,
+        )
+        _INT8_MEGA_MOE_SYMM_BUFFER[key] = buf
+        free_after = torch.cuda.mem_get_info()[0]
+        logger.info(
+            "int8 mega MoE: allocated symm buffer ranks=%d num_experts=%d "
+            "num_max_tokens_per_rank=%d (padded %d) num_topk=%d hidden=%d ffn=%d "
+            "free_mem %.2f -> %.2f GB (cost %.2f GB)",
+            group.size(),
+            num_experts,
+            num_max_tokens_per_rank,
+            buf.topk_idx.shape[0],
+            num_topk,
+            hidden,
+            intermediate_hidden,
+            free_before / 1e9,
+            free_after / 1e9,
+            (free_before - free_after) / 1e9,
+        )
+    return buf
+
+
+def maybe_transform_mega_moe_weights(model: torch.nn.Module) -> None:
+    """Materialize the interleaved MegaMoE L1 weights for every MoE layer.
+
+    Called from the ModelRunner warmup window (0.5.14: top of
+    ``init_cuda_graphs``, i.e. after ``init_memory_pool()`` and before graph
+    capture). That window is the only safe one:
+
+    * during ``load_model()``, before ``init_memory_pool()``: wedges the
+      device -- every rank dies a few batches later with a
+      ``KL_XID_KERNEL_EXCEPTION``-style failure and no Python traceback;
+    * lazily on the first forward: with graph capture enabled that forward is
+      a *captured* one, so the interleave kernels are recorded into the graph
+      and their temporary scratch comes out of the graph private pool -- that
+      is the decode OOM, and it also hangs mid-capture;
+    * here the KV pool is already sized, so the transient copy fits in the
+      leftover headroom, and no graph is being captured yet.
+    """
+    for module in model.modules():
+        # Hand the shared-experts MLP to the EP experts module so the dense
+        # phase can pick up its weights. object.__setattr__ on purpose: a plain
+        # assignment goes through nn.Module.__setattr__ and would register the
+        # shared MLP in experts._modules, giving its parameters a second name in
+        # the module tree. named_parameters(remove_duplicate=True) then keeps
+        # only the first one seen (experts.moe_shared_experts.*) and drops
+        # .mlp.shared_experts.*, so load_weights can no longer find the
+        # checkpoint names -- which silently leaves the shared experts
+        # uninitialized when SGLANG_SKIP_CHECKPOINT_LOAD_CHECK is set.
+        experts = getattr(module, "experts", None)
+        if experts is None:
+            continue
+        if getattr(experts, "use_int8_mega_moe", False) or getattr(
+            experts, "use_int4_mega_moe", False
+        ):
+            object.__setattr__(
+                experts, "moe_shared_experts", getattr(module, "shared_experts", None)
+            )
+
+    for module in model.modules():
+        if getattr(module, "use_int8_mega_moe", False) or getattr(
+            module, "use_int4_mega_moe", False
+        ):
+            module._get_mega_moe_weights()
+            if hasattr(module, "_init_mega_moe_shared_weights"):
+                module._init_mega_moe_shared_weights()
 
 
 class _DSV4ClampedSiluAndMul(torch.nn.Module):
@@ -107,6 +234,7 @@ class ReusedBuffer:
     """
     ReusedBuffer
     """
+
     def __init__(self, buffer: torch.Tensor):
         """
         init
@@ -139,11 +267,11 @@ class Bfp16orFp16NormalMoeBuffer:
     (1) N <= M <= local_num_experts * N
     (2) F < H. e.g.: F = 2048, H = 7168
     solution:
-        recv_x   -> recv_x_all_i8 -> recv_x_all_bfp16 -> gateup_out_bfp16 -> 
+        recv_x   -> recv_x_all_i8 -> recv_x_all_bfp16 -> gateup_out_bfp16 ->
         down_inp_bfp16 -> down_out_bfp16 -> x_to_combine
-        [N, H]i8 -> [M, H]i8      -> [M, H]bfp16      -> [M, 2*F]bfp16    -> 
+        [N, H]i8 -> [M, H]i8      -> [M, H]bfp16      -> [M, 2*F]bfp16    ->
         [M, F]bfp16    -> [M, H]bfp16    -> [N, H]bfp16
-        buffer0: (recv_x_all_i8, gateup_out_bfp16, down_out_bfp16, x_to_combine) : 
+        buffer0: (recv_x_all_i8, gateup_out_bfp16, down_out_bfp16, x_to_combine) :
         max(M * H * 2, M * 2*F * 2, N * H * 2)
         buffer1: (recv_x_all_bfp16, down_inp_bfp16): max(M * H * 2, M * F * 2)
     """
@@ -435,9 +563,11 @@ class DeepEPMoE(FusedMoE):
             if packed_int4 and layer_id == 0:
                 logger.info(
                     "[DeepEPMoE] packed INT4 experts detected, using %s",
-                    "W4A8 (INT8 activations)"
-                    if self.use_w4a8
-                    else "W4A16 (FP16 activations)",
+                    (
+                        "W4A8 (INT8 activations)"
+                        if self.use_w4a8
+                        else "W4A16 (FP16 activations)"
+                    ),
                 )
         else:
             self.use_w4afp8 = False
@@ -454,7 +584,317 @@ class DeepEPMoE(FusedMoE):
         # Same clamp for the mask-aware kunlun_ops activations, which take the
         # limit as an argument (<= 0.0 disables it).
         self.swiglu_limit = 0.0 if _swiglu_limit is None else float(_swiglu_limit)
- 
+
+        # The MegaMoE fused kernel fuses dispatch + both GEMMs + SwiGLU +
+        # combine, and drives the all-to-all over its own symmetric-memory
+        # workspace instead of DeepEP's dispatcher. That makes it agnostic to
+        # deepep_mode: normal (prefill) and low_latency (decode) both feed it
+        # the same pre-dispatch [T, H] hidden_states, so both are allowed here.
+        # AUTO is not accepted -- the buffer sizing needs a concrete mode at
+        # __init__ time.
+        self.use_int8_mega_moe = (
+            patch_envs.SGLANG_OPT_USE_INT8_MEGA_MOE.get()
+            and get_moe_a2a_backend().is_deepep()
+            and (self.deepep_mode.is_normal() or self.deepep_mode.is_low_latency())
+            and hasattr(self, "w2_weight")
+            and self.w2_weight.dtype == torch.int8
+        )
+        # W4A8 fused kernel: int8 activations x packed int4 weights. Reuses the
+        # same symmetric buffer / dispatch semantics as int8_int8_mega_moe; the
+        # only difference is the weight dtype (packed int4, `w13_weight_packed`,
+        # registered by the compressed-tensors int4 scheme). The kernel
+        # quantizes the pre-dispatch hidden_states to int8 itself, so this
+        # depends only on packed int4 weights being present, not on the
+        # non-mega W4A8 activation path.
+        self.use_int4_mega_moe = (
+            patch_envs.SGLANG_OPT_USE_INT4_MEGA_MOE.get()
+            and get_moe_a2a_backend().is_deepep()
+            and (self.deepep_mode.is_normal() or self.deepep_mode.is_low_latency())
+            and hasattr(self, "w13_weight_packed")
+        )
+        self._mega_moe_weights = None
+        if self.use_int8_mega_moe or self.use_int4_mega_moe:
+            self._init_mega_moe()
+
+    def _init_mega_moe(self):
+        """Allocate the MegaMoE workspace and record the activation clamp.
+
+        Done at construction time so the symmetric-memory allocation is visible
+        to memory profiling (it shrinks the KV pool instead of colliding with
+        it) and happens outside any CUDA graph capture.
+        """
+        from sglang.srt.distributed.parallel_state import get_moe_ep_group
+
+        assert (
+            self.num_experts % self.moe_ep_size == 0
+        ), f"mega MoE needs num_experts ({self.num_experts}) % ep_size ({self.moe_ep_size}) == 0"
+        self.mega_moe_num_max_tokens_per_rank = (
+            patch_envs.SGLANG_OPT_INT8_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
+        )
+        # Same clamp the unfused path applies in forward_deepgemm_contiguous.
+        # The kernel spells "no clamp" as None, not as the unfused path's 0.0
+        # sentinel. The 2604 submode clamps at 10.0; any other submode leaves
+        # the clamp disabled.
+        self.mega_moe_activation_clamp = (
+            10.0
+            if os.environ.get("SGLANG_DSV4_2604_SUBMODE", "2604B") == "2604B"
+            else None
+        )
+        # Unconditionally 1. This value goes into
+        # get_symm_buffer(num_shared_experts=...), which sizes the kernel's
+        # dense-phase region and is part of the buffer cache key, so it changes
+        # the kernel configuration. The dense-phase region is declared even
+        # when the fused shared phase is off (_init_mega_moe_shared_weights
+        # then returns early and no shared weights are passed); sizing it as 0
+        # produces incorrect numerics.
+        self.mega_moe_num_shared_experts = 1
+        self.mega_moe_buffer = _get_int8_mega_moe_symm_buffer(
+            get_moe_ep_group().device_group,
+            num_experts=self.num_experts,
+            num_max_tokens_per_rank=self.mega_moe_num_max_tokens_per_rank,
+            num_topk=self.top_k,
+            hidden=self.hidden_size,
+            intermediate_hidden=self.intermediate_size_per_partition,
+            num_shared_experts=self.mega_moe_num_shared_experts,
+        )
+
+    def _get_mega_moe_weights(self):
+        """Per-channel weights in the MegaMoE kernel layout.
+
+        int8: w13_weight [E, 2*ffn, hidden] / w2_weight [E, hidden, ffn] already
+        match; the scales only need the trailing singleton dropped. Both are
+        absmax (process_weights_after_loading multiplies the checkpoint scale
+        by 127), which is the convention the kernel expects, so no rescaling is
+        needed.
+
+        int4: w13_weight_packed [E, 2*ffn, hidden/2] / w2_weight_packed
+        [E, hidden, ffn/2] are the compressed-tensors packed int4 weights
+        (already rebiased to signed int4 via bitwise_xor_(0x88) and
+        pre-multiplied scales by 7 == int4 max, i.e. per-channel absmax). Same
+        L1 interleave, same scale layout, just packed along the contraction
+        dim.
+
+        Called once from maybe_transform_mega_moe_weights, which runs in the
+        ModelRunner warmup window -- after the weights are loaded and the KV
+        pool is sized, but before graph capture. The cache guard keeps the
+        forward path a no-op lookup.
+        """
+        # Use the kernel library's transform rather than a local
+        # reimplementation: the library interleaves the gate/up rows at its own
+        # granularity, and a mismatched row layout corrupts every routed
+        # expert, with or without the fused shared dense phase.
+        from hydrax.xaccelerator.mega_moe import transform_weights_for_mega_moe
+
+        if self._mega_moe_weights is None:
+            if self.use_int4_mega_moe:
+                l1_weight = self.w13_weight_packed
+                l2_weight = self.w2_weight_packed
+            else:
+                l1_weight = self.w13_weight
+                l2_weight = self.w2_weight
+            w13_scale = self.w13_weight_scale.data
+            w2_scale = self.w2_weight_scale.data
+            l1 = (
+                l1_weight.data,
+                w13_scale.reshape(w13_scale.shape[0], -1).contiguous(),
+            )
+            l2 = (
+                l2_weight.data,
+                w2_scale.reshape(w2_scale.shape[0], -1).contiguous(),
+            )
+            # Interleave L1 into the MegaMoE layout ONCE. Publish only after
+            # the transform succeeds -- otherwise a failure would leave a
+            # non-interleaved tuple cached that the `is None` guard treats as
+            # valid and silently feeds wrong-layout weights to the kernel.
+            l1_transformed, l2_transformed = transform_weights_for_mega_moe(l1, l2)
+
+            # Drop the original L1 storage but KEEP the Parameter entry, so
+            # state_dict()/weight-update and the non-mega fallback paths (which
+            # still reference self.w13_weight / self.w13_weight_packed) don't
+            # break. Rebinding .data lets the pre-interleave storage be freed
+            # once l1 goes out of scope.
+            l1_weight.data = l1_transformed[0]
+            del l1
+            self._mega_moe_weights = (
+                (l1_weight.data, l1_transformed[1]),
+                l2_transformed,
+            )
+        return self._mega_moe_weights
+
+    def _init_mega_moe_shared_weights(self):
+        """Prepare the shared-expert weights for the kernel's dense phase.
+
+        Called from maybe_transform_mega_moe_weights, i.e. after the weights
+        are loaded and after moe_shared_experts has been wired on. Leaves
+        use_fused_shared_mega_moe False (separate shared GEMM) when the env is
+        off or no shared MLP exists.
+        """
+        self.use_fused_shared_mega_moe = False
+        # Deliberately NOT resetting mega_moe_num_shared_experts: _init_mega_moe
+        # already sized the symmetric buffer with it and that value is part of
+        # the buffer cache key.
+        if not patch_envs.SGLANG_OPT_MEGA_MOE_FUSE_SHARED.get():
+            return
+
+        shared = getattr(self, "moe_shared_experts", None)
+        if shared is None:
+            shared = getattr(self, "shared_experts", None)
+        if shared is None or not hasattr(shared, "gate_up_proj"):
+            logger.warning(
+                "[MegaMoE.shared] no shared expert found on %s, skip",
+                type(self).__name__,
+            )
+            return
+        from hydrax.xaccelerator.mega_moe import transform_weights_for_mega_moe
+
+        l1_weight = shared.gate_up_proj.weight
+        l2_weight = shared.down_proj.weight
+
+        l1_scale = getattr(l1_weight, "weight_scale", None)
+        if l1_scale is None:
+            l1_scale = getattr(shared.gate_up_proj, "weight_scale", None)
+        l2_scale = getattr(l2_weight, "weight_scale", None)
+        if l2_scale is None:
+            l2_scale = getattr(shared.down_proj, "weight_scale", None)
+
+        l1_is_int = l1_weight.data.dtype in (torch.int8, torch.uint8)
+        l1 = (
+            (l1_weight.data, l1_scale.reshape(-1).contiguous())
+            if l1_is_int and l1_scale is not None
+            else l1_weight.data
+        )
+        l2_is_int = l2_weight.data.dtype in (torch.int8, torch.uint8)
+        l2 = (
+            (l2_weight.data, l2_scale.reshape(-1).contiguous())
+            if l2_is_int and l2_scale is not None
+            else l2_weight.data
+        )
+        shared_l1, shared_l2 = transform_weights_for_mega_moe(l1, l2)
+        self.mega_moe_shared_weights = (shared_l1, shared_l2)
+        self.use_fused_shared_mega_moe = True
+        logger.info("[MegaMoE.shared] fused-shared enabled")
+
+    def _forward_mega_moe(
+        self,
+        kernel_fn,
+        kernel_label: str,
+        hidden_states: torch.Tensor,
+        topk_output: TopKOutput,
+    ):
+        """Shared fused MegaMoE: dispatch + both GEMMs + SwiGLU + combine.
+
+        Replaces the deepep-normal dispatch/run_moe_core/combine trio; the
+        all-to-all runs over the MegaMoE symmetric buffer instead of deepep.
+        ``kernel_fn`` is ``int8_int8_mega_moe`` (W8A8) or ``int8_int4_mega_moe``
+        (W4A8); the dispatch/quantization/symm-buffer plumbing is identical for
+        both.
+        """
+        import kunlun_ops
+
+        topk_weights, topk_idx = topk_output.topk_weights, topk_output.topk_ids
+        topk_weights = topk_weights.to(torch.float32)
+        if self.use_fused_shared_mega_moe:
+            # With the shared experts fused in as a dense phase the kernel
+            # output is already (routed + shared), so the caller can no longer
+            # scale it by routed_scaling_factor -- that would scale shared too.
+            # Fold the factor into the routed topk weights instead; the dense
+            # phase does not go through topk_weights and stays unscaled.
+            # `_run_mega_routed` skips its y.mul_() for exactly this case; the
+            # two must be changed together.
+            # Out-of-place on purpose: .to(float32) above is a no-op when the
+            # weights already are float32, so an in-place scale would corrupt
+            # the caller's topk_output.
+            _scale = self.moe_runner_config.routed_scaling_factor
+            if (
+                _scale is not None
+                and not self.should_fuse_routed_scaling_factor_in_topk
+            ):
+                topk_weights = topk_weights * _scale
+        num_tokens, hidden_size = hidden_states.shape
+        buf = self.mega_moe_buffer
+        padded_max = buf.topk_idx.shape[0]
+        assert num_tokens <= padded_max, (
+            f"{kernel_label}: num_tokens={num_tokens} exceeds symm buffer capacity "
+            f"{padded_max} (SGLANG_OPT_INT8_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK="
+            f"{self.mega_moe_num_max_tokens_per_rank}); raise it together with "
+            f"XSHMEM_SYMMETRIC_SIZE, or lower chunked_prefill_size"
+        )
+
+        if num_tokens > 0:
+            # per-token absmax int8, quantized straight into symmetric memory
+            kunlun_ops.quant2d(
+                hidden_states,
+                buf.x[:num_tokens],
+                buf.x_sf[:num_tokens].view(num_tokens, 1),
+            )
+
+        # Rows past num_tokens still hold routing from an earlier, larger
+        # batch. Reset them to the all-zero state the kernel is validated
+        # against (expert 0 with weight 0, i.e. what get_symm_buffer leaves
+        # behind) rather than a -1 sentinel, which is deepep's masking
+        # convention and not something the kernel promises.
+        if num_tokens < padded_max:
+            topk_idx[num_tokens:].zero_()
+            topk_weights[num_tokens:].zero_()
+
+        l1_weights, l2_weights = self._get_mega_moe_weights()
+        y = torch.empty(
+            (num_tokens, hidden_size),
+            dtype=torch.bfloat16,
+            device=hidden_states.device,
+        )
+        # x/x_sf/topk_* are slices of the symmetric buffer the kernel reads
+        # from, passed explicitly because that is what the underlying
+        # `_int8_int8_mega_moe_impl(y, x, x_sf, topk_idx, topk_weights,
+        # l1_weights, l2_weights, sym_buffer,
+        # cumulative_local_expert_recv_stats=None, activation_clamp=None,
+        # fast_math=True)` takes. The public entry point is a
+        # `(y, *args, **kwargs)` compat dispatcher, so it cannot be
+        # introspected.
+        kernel_inputs = dict(
+            y=y,
+            x=buf.x[:num_tokens],
+            x_sf=buf.x_sf[:num_tokens],
+            topk_idx=topk_idx[:num_tokens],
+            topk_weights=topk_weights[:num_tokens],
+            l1_weights=l1_weights,
+            l2_weights=l2_weights,
+            sym_buffer=buf,
+            activation_clamp=self.mega_moe_activation_clamp,
+        )
+        if self.use_fused_shared_mega_moe:
+            # Shared experts as a dense phase inside the fused kernel: no
+            # separate GEMM, no dispatch/combine traffic. Scheduling relative
+            # to the routed GEMMs is handled kernel-side via
+            # MEGA_MOE_SHARED_SCHEDULE.
+            shared_l1, shared_l2 = self.mega_moe_shared_weights
+            kernel_inputs["shared_l1_weights"] = shared_l1
+            kernel_inputs["shared_l2_weights"] = shared_l2
+        kernel_fn(**kernel_inputs)
+        return y
+
+    def forward_int8_mega_moe(
+        self,
+        hidden_states: torch.Tensor,
+        topk_output: TopKOutput,
+    ):
+        """Fused INT8 x INT8 MegaMoE (W8A8)."""
+        _, int8_int8_mega_moe = _import_int8_mega_moe()
+        return self._forward_mega_moe(
+            int8_int8_mega_moe, "int8 mega MoE", hidden_states, topk_output
+        )
+
+    def forward_int4_mega_moe(
+        self,
+        hidden_states: torch.Tensor,
+        topk_output: TopKOutput,
+    ):
+        """Fused INT8 x INT4 MegaMoE (W4A8)."""
+        _, int8_int4_mega_moe = _import_int4_mega_moe()
+        return self._forward_mega_moe(
+            int8_int4_mega_moe, "int4 mega MoE", hidden_states, topk_output
+        )
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -515,15 +955,20 @@ class DeepEPMoE(FusedMoE):
 
     def forward_deepgemm_contiguous(
         self,
-        dispatch_output: "DeepEPNormalOutput",
+        dispatch_output: DeepEPNormalDispatchOutput,
     ):
         """
         forward_deepgemm_contiguous
         """
         import kunlun_ops
-        hidden_states, hidden_states_scale, topk_idx, topk_weights, num_recv_tokens_per_expert = (
-            dispatch_output
-        )
+
+        (
+            hidden_states,
+            hidden_states_scale,
+            topk_idx,
+            topk_weights,
+            num_recv_tokens_per_expert,
+        ) = dispatch_output
         hidden_states_fp8 = (hidden_states, hidden_states_scale)
         forward_int8: bool = self.w2_weight.dtype == torch.int8
 
@@ -688,7 +1133,6 @@ class DeepEPMoE(FusedMoE):
 
         # Act
         down_input = self.act_fn(gateup_output)
-        d = down_input.shape[1]
 
         down_output = moe_buffer.down_output
         if forward_int8:
@@ -806,15 +1250,11 @@ class DeepEPMoE(FusedMoE):
         # token, so every metadata tensor must be zero-initialised (see
         # forward_deepgemm_contiguous for what uninitialised rows do).
         recv_x_all_int8 = moe_buffer.recv_x_all_int8
-        input_scale = torch.zeros(
-            num_all_tokens, 1, device=device, dtype=torch.float32
-        )
+        input_scale = torch.zeros(num_all_tokens, 1, device=device, dtype=torch.float32)
         m_indices = torch.zeros(num_all_tokens, dtype=torch.int32, device=device)
         token_counts = torch.zeros(num_tokens, dtype=torch.int32, device=device)
         token_to_m = torch.zeros(num_tokens, topk, dtype=torch.int32, device=device)
-        token_weights = torch.zeros(
-            num_all_tokens, dtype=torch.bfloat16, device=device
-        )
+        token_weights = torch.zeros(num_all_tokens, dtype=torch.bfloat16, device=device)
         torch.ops.custom_ops.dispatch_convert(
             hidden_states,
             hidden_states_scale,
@@ -867,6 +1307,7 @@ class DeepEPMoE(FusedMoE):
             y=x_to_combine,
         )
         return x_to_combine
+
     def forward_w4a16_contiguous(
         self,
         dispatch_output: "DeepEPNormalDispatchOutput",
@@ -926,6 +1367,7 @@ class DeepEPMoE(FusedMoE):
         return self._w4_combine_tokens(
             down_output, scatter_meta, num_tokens, num_all_tokens, hidden_size
         )
+
     def forward_w4a8_contiguous(
         self,
         dispatch_output: "DeepEPNormalDispatchOutput",
@@ -985,6 +1427,7 @@ class DeepEPMoE(FusedMoE):
         return self._w4_combine_tokens(
             down_output, scatter_meta, num_tokens, num_all_tokens, hidden_size
         )
+
     def forward_w4a16_masked(
         self,
         dispatch_output: "DeepEPLLDispatchOutput",
@@ -1002,9 +1445,7 @@ class DeepEPMoE(FusedMoE):
             # BF16 dispatch (SGLANG_DEEPEP_BF16_DISPATCH).
             hidden_states_fp16 = hidden_states.to(torch.float16)
         else:
-            hidden_states_fp16 = torch.empty_like(
-                hidden_states, dtype=torch.float16
-            )
+            hidden_states_fp16 = torch.empty_like(hidden_states, dtype=torch.float16)
             per_token_dequant2d_with_mask(
                 hidden_states,
                 hidden_states_scale,
@@ -1062,6 +1503,7 @@ class DeepEPMoE(FusedMoE):
             expected_m,
         )
         return down_output
+
     def forward_w4a8_masked(
         self,
         dispatch_output: "DeepEPLLDispatchOutput",
@@ -1134,7 +1576,6 @@ class DeepEPMoE(FusedMoE):
         )
         return down_output
 
-
     def forward_deepgemm_masked_bfp16(
         self,
         hidden_states_fp8: Tuple[torch.Tensor, torch.Tensor],
@@ -1170,8 +1611,10 @@ class DeepEPMoE(FusedMoE):
             hidden_states_fp16 = torch.empty_like(
                 hidden_states_fp8[0], dtype=self.w13_weight.dtype
             )
-            if (hidden_states_fp8[0].dtype == torch.bfloat16
-                or hidden_states_fp8[0].dtype == torch.float16):
+            if (
+                hidden_states_fp8[0].dtype == torch.bfloat16
+                or hidden_states_fp8[0].dtype == torch.float16
+            ):
                 hidden_states_fp16 = hidden_states_fp8[0]
             else:
                 hidden_states_fp16 = torch.empty_like(
@@ -1240,13 +1683,14 @@ class DeepEPMoE(FusedMoE):
 
     def forward_deepgemm_masked(
         self,
-        dispatch_output: "DeepEPLLOutput",
+        dispatch_output: DeepEPLLDispatchOutput,
     ):
         """
         forward_deepgemm_masked
         """
         import kunlun_ops
-        hidden_states, hidden_states_scale,  _, _, masked_m, expected_m = dispatch_output
+
+        hidden_states, hidden_states_scale, _, _, masked_m, expected_m = dispatch_output
         assert self.quant_method is not None
         assert self.moe_runner_config.activation == "silu"
         hidden_states_fp8 = (hidden_states, hidden_states_scale)
@@ -1262,9 +1706,7 @@ class DeepEPMoE(FusedMoE):
             (num_groups, m, n), device=hidden_states_fp8[0].device, dtype=torch.bfloat16
         )
         w13_scale = (
-            self.w13_weight_scale_inv
-            if self.use_block_quant
-            else self.w13_weight_scale
+            self.w13_weight_scale_inv if self.use_block_quant else self.w13_weight_scale
         )
         kunlun_ops.m_grouped_gemm_I8_I8_bf16_nt_masked(
             hidden_states_fp8,
@@ -1297,24 +1739,19 @@ class DeepEPMoE(FusedMoE):
             device=gateup_output.device,
             dtype=torch.float32,
         )
-        kunlun_ops.silu_and_per_token_group_quant_I8(gateup_output,
-                                          down_input,
-                                          down_input_scale,
-                                          masked_m)
+        kunlun_ops.silu_and_per_token_group_quant_I8(
+            gateup_output, down_input, down_input_scale, masked_m
+        )
         del gateup_output
 
         # GroupGemm-1
         n = self.w2_weight.size(1)
-        down_input_fp8 = (
-            down_input, down_input_scale
-        )
+        down_input_fp8 = (down_input, down_input_scale)
         down_output = torch.empty(
             (num_groups, m, n), device=down_input.device, dtype=torch.bfloat16
         )
         w2_scale = (
-            self.w2_weight_scale_inv
-            if self.use_block_quant
-            else self.w2_weight_scale
+            self.w2_weight_scale_inv if self.use_block_quant else self.w2_weight_scale
         )
         m_grouped_gemm_I8_I8_bf16_nt_masked(
             down_input_fp8,
@@ -1435,6 +1872,7 @@ class DeepEPMoE(FusedMoE):
             layer=self,
             dispatch_output=dispatch_output,
         )
+
 
 @plugin_hook(
     "sglang.srt.layers.moe.ep_moe.layer.get_moe_impl_class",

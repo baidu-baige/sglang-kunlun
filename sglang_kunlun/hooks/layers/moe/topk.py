@@ -17,101 +17,139 @@
 # limitations under the License.
 """Kunlun MoE top-k hooks.
 
-Two functional differences vs upstream:
-  * The fused sigmoid+grouped-topk+norm JIT kernel
-    (``sglang.jit_kernel.grouped_topk.grouped_topk``) is replaced with
-    ``kunlun_ops.moe_sigmoid_group_topk_norm`` — the upstream JIT path nvcc-
-    compiles ``moe/grouped_topk.cuh`` with ``-std=c++20`` which the Kunlun
-    nvcc (11.7) rejects. The replacement returns ``(topk_values, topk_indices)``
-    exactly like upstream; the per-block routing statistic that Kunlun's MoE
-    needs is regenerated on demand in ``unquant.py`` via
-    ``kunlun_ops.gen_block_statistic`` (so dropping it here is fine).
-  * ``select_experts`` returns a Kunlun-specific ``StandardTopKOutput``
-    that carries the extra ``block_statistic`` field alongside the
-    standard ``topk_weights`` / ``topk_ids`` / ``router_logits``.
+``select_experts`` is a REPLACE hook that keeps the upstream routing flow and
+substitutes Kunlun kernels at the three call sites where the nvcc-JIT kernels
+cannot run on XPU:
+
+* biased (``sqrtsoftplus``, the DeepSeek-V4 gate) -> ``kunlun_ops.moe_fused_gate_dsv4``
+  (fused sigmoid + grouped top-k + renormalisation), followed by the EPLB
+  logical->physical remap and the padded-region mask in
+  ``biased_topk_dsv4_kunlun``.
+* grouped / fused / native / custom branches -> upstream implementations,
+  reachable through the module-level bindings (the grouped-top-k JIT kernel
+  they reach for is swapped at import time by ``kernels/kernel_ops.py``).
+* mask -> ``torch.ops.xspeedgate_ops.mask_topk_ids_padded_region``, with an
+  int64 -> int32 fallback that preserves the caller dtype.
+
+The output is the plain 3-field ``StandardTopKOutput``; consumers regenerate
+``block_statistic`` on demand via ``kunlun_ops.gen_block_statistic`` when they
+need it.
 """
+
 from __future__ import annotations
 
+from typing import Optional, Tuple
+
+import kunlun_ops
 import torch
-from sglang.srt.plugins.hook_registry import HookType, plugin_hook
-from sglang.srt.layers.moe import get_moe_runner_backend
-from sglang.srt.layers.moe.topk import (
-    TopKConfig,
-    TopKOutputFormat,
-    biased_grouped_topk,
-    _use_aiter,
-    _post_process_topk_ids,
-    grouped_topk,
-    fused_topk_native,
-    fused_topk,
-    fused_topk_softmax_torch_raw_logits,
-)
-from typing import Optional, NamedTuple, Tuple
+from sglang.srt.environ import envs
 from sglang.srt.eplb import expert_location_dispatch
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.eplb.expert_location_dispatch import ExpertLocationDispatchInfo
-import kunlun_ops
+from sglang.srt.layers.moe import get_moe_runner_backend
+from sglang.srt.layers.moe.topk import (
+    StandardTopKOutput,
+    TopKConfig,
+    _use_aiter,
+    fused_topk,
+    fused_topk_native,
+    fused_topk_softmax_torch_raw_logits,
+    grouped_topk,
+)
+from sglang.srt.plugins.hook_registry import HookType, plugin_hook
 
 
-def biased_topk_impl(
+def _topk_ids_logical_to_physical(
+    topk_ids: torch.Tensor,
+    info: Optional[ExpertLocationDispatchInfo],
+) -> torch.Tensor:
+    """EPLB logical->physical remap; a no-op when the dispatcher is off."""
+    return expert_location_dispatch.topk_ids_logical_to_physical(topk_ids, info)
+
+
+def _mask_topk_ids_padded_region_kunlun(
+    topk_ids: torch.Tensor,
+    num_token_non_padded: Optional[torch.Tensor],
+) -> None:
+    """Mask the padded region of ``topk_ids`` in place via xspeedgate_ops.
+
+    The kernel requires int32; callers holding another dtype (int64 shows up on
+    some EPLB paths) are masked on an int32 copy that is written back, so the
+    caller dtype is preserved.
+    """
+    if num_token_non_padded is None:
+        return
+    nnp = num_token_non_padded.to(device=topk_ids.device, dtype=torch.int32)
+    if topk_ids.dtype == torch.int32:
+        torch.ops.xspeedgate_ops.mask_topk_ids_padded_region(topk_ids, nnp)
+    else:
+        topk_ids_i32 = topk_ids.to(torch.int32)
+        torch.ops.xspeedgate_ops.mask_topk_ids_padded_region(topk_ids_i32, nnp)
+        topk_ids.copy_(topk_ids_i32)
+
+
+def _maybe_override_topk_ids_random(
+    topk_ids: torch.Tensor, num_experts: int
+) -> torch.Tensor:
+    """Benchmark override: swap ``topk_ids`` for random ids.
+
+    Driven by ``SGLANG_HACK_OVERRIDE_TOPK_IDS_RANDOM`` when the running sglang
+    build defines it; a missing attribute simply means "not overridden".
+    """
+    override = getattr(envs, "SGLANG_HACK_OVERRIDE_TOPK_IDS_RANDOM", None)
+    if override is None or not override.get() or topk_ids.numel() == 0:
+        return topk_ids
+    n_tokens, k = topk_ids.shape
+    scores = torch.rand(n_tokens, num_experts, device=topk_ids.device)
+    return scores.topk(k, dim=-1).indices.to(topk_ids.dtype)
+
+
+def biased_topk_dsv4_kunlun(
     hidden_states: torch.Tensor,
     gating_output: torch.Tensor,
     correction_bias: torch.Tensor,
     topk: int,
     renormalize: bool,
-    scoring_func: str = "sigmoid",
-    num_fused_shared_experts: int = 0,
-    routed_scaling_factor: Optional[float] = None,
-    num_token_non_padded: Optional[torch.Tensor] = None,
-    expert_location_dispatch_info: Optional[ExpertLocationDispatchInfo] = None,
-    apply_routed_scaling_factor_on_output: Optional[bool] = False,
+    routed_scaling_factor: Optional[float],
+    apply_routed_scaling_factor_on_output: bool,
+    num_expert_group: Optional[int],
+    topk_group: Optional[int],
+    num_fused_shared_experts: int,
+    expert_location_dispatch_info: Optional[ExpertLocationDispatchInfo],
+    num_token_non_padded: Optional[torch.Tensor],
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Kunlun replacement for sglang.srt.layers.moe.topk.biased_topk_impl.
+    """DeepSeek-V4 biased gate: one fused kernel plus the routing tail.
 
-    Wraps kunlun_ops.moe_fused_gate_dsv4 (via kunlun_fused_moe_gate) with the
-    same pre/post-processing the upstream JIT-kernel impl performs.
+    DeepSeek-V4 checkpoints carry no ``n_group`` / ``topk_group`` (grouping is
+    a DeepSeek-V3 concept), so ``sqrtsoftplus`` routing runs through a single
+    fused kernel (``kunlun_ops.moe_fused_gate_dsv4``) that handles the
+    sqrtsoftplus scoring, biased selection and renormalisation at once, which
+    is measurably shorter than the grouped-variant kernel. The EPLB
+    logical->physical remap and the padded-region mask follow, mirroring the
+    non-fused routing tail. Returns float32 weights / int32 ids.
     """
-    assert hidden_states.shape[0] == gating_output.shape[0], "Number of tokens mismatch"
-
-    num_rows, _ = gating_output.shape
-    device = gating_output.device
-
-    topk_weights = torch.empty(num_rows, topk, dtype=torch.float32, device=device)
-    topk_ids = torch.empty(num_rows, topk, dtype=torch.int32, device=device)
+    num_rows = hidden_states.shape[0]
+    topk_weights = torch.empty(
+        num_rows, topk, dtype=torch.float32, device=gating_output.device
+    )
+    topk_ids = torch.empty(
+        num_rows, topk, dtype=torch.int32, device=gating_output.device
+    )
     kunlun_ops.moe_fused_gate_dsv4(
         gating_output.to(torch.float32),
         correction_bias,
         topk_weights,
         topk_ids,
         topk,
-        scoring_func,
+        "sqrtsoftplus",
         num_fused_shared_experts,
         renormalize,
         routed_scaling_factor,
         apply_routed_scaling_factor_on_output,
     )
+    topk_ids = _topk_ids_logical_to_physical(topk_ids, expert_location_dispatch_info)
+    _mask_topk_ids_padded_region_kunlun(topk_ids, num_token_non_padded)
     return topk_weights, topk_ids
-
-
-class StandardTopKOutput(NamedTuple):
-    """Standard top-k output format."""
-
-    topk_weights: torch.Tensor
-    topk_ids: torch.Tensor
-    router_logits: torch.Tensor
-    block_statistic: torch.Tensor
-
-    @property
-    def format(self) -> TopKOutputFormat:
-        """TopKOutputFormat"""
-        return TopKOutputFormat.STANDARD
-
-
-# NOTE: the JIT replacement for ``sglang.jit_kernel.grouped_topk.grouped_topk``
-# lives in ``sglang_kunlun/kernels/kernel_ops.py`` (registered + installed via
-# ``kernel_ops.install()`` BEFORE the hook modules are imported). Registering it
-# here would be too late — install() has already run by the time this module is
-# imported, so the upstream nvcc-JIT kernel would not get patched.
 
 
 @plugin_hook(
@@ -152,10 +190,7 @@ def select_experts_kunlun(
         )
     )
 
-    # DeepSeek V2/V3/R1 series models use grouped_top_k
-    # remove num_fused_shared_experts from grouped_topk/biased_grouped_topk
     num_routed_topk = top_k - num_fused_shared_experts
-    block_statistic = None
     if use_grouped_topk:
         assert topk_group is not None
         assert num_expert_group is not None
@@ -169,20 +204,26 @@ def select_experts_kunlun(
                 topk_group=topk_group,
                 num_fused_shared_experts=num_fused_shared_experts,
                 routed_scaling_factor=routed_scaling_factor,
+                num_token_non_padded=num_token_non_padded,
+                expert_location_dispatch_info=expert_location_dispatch_info,
                 apply_routed_scaling_factor_on_output=apply_routed_scaling_factor_on_output,
             )
         else:
-            topk_weights, topk_ids = biased_grouped_topk(
+            # DeepSeek-V4 biased gate (sqrtsoftplus): fused Kunlun kernel plus
+            # the routing tail instead of the upstream biased_grouped_topk.
+            topk_weights, topk_ids = biased_topk_dsv4_kunlun(
                 hidden_states=hidden_states,
                 gating_output=router_logits,
                 correction_bias=correction_bias,
                 topk=num_routed_topk if _use_aiter else top_k,
                 renormalize=renormalize,
+                routed_scaling_factor=routed_scaling_factor,
+                apply_routed_scaling_factor_on_output=apply_routed_scaling_factor_on_output,
                 num_expert_group=num_expert_group,
                 topk_group=topk_group,
                 num_fused_shared_experts=num_fused_shared_experts,
-                routed_scaling_factor=routed_scaling_factor,
-                apply_routed_scaling_factor_on_output=apply_routed_scaling_factor_on_output,
+                expert_location_dispatch_info=expert_location_dispatch_info,
+                num_token_non_padded=num_token_non_padded,
             )
     elif torch_native and custom_routing_function is None:
         assert (
@@ -200,18 +241,19 @@ def select_experts_kunlun(
         )
     elif custom_routing_function is None:
         if scoring_func == "sqrtsoftplus":
-            topk_weights, topk_ids = biased_topk_impl(
+            topk_weights, topk_ids = biased_topk_dsv4_kunlun(
                 hidden_states=hidden_states,
                 gating_output=router_logits,
                 correction_bias=correction_bias,
                 topk=num_routed_topk if _use_aiter else top_k,
                 renormalize=renormalize,
-                scoring_func=scoring_func,
-                num_fused_shared_experts=num_fused_shared_experts,
                 routed_scaling_factor=routed_scaling_factor,
-                num_token_non_padded=num_token_non_padded,
-                expert_location_dispatch_info=expert_location_dispatch_info,
                 apply_routed_scaling_factor_on_output=apply_routed_scaling_factor_on_output,
+                num_expert_group=num_expert_group,
+                topk_group=topk_group,
+                num_fused_shared_experts=num_fused_shared_experts,
+                expert_location_dispatch_info=expert_location_dispatch_info,
+                num_token_non_padded=num_token_non_padded,
             )
         elif (
             get_moe_runner_backend().is_flashinfer_trtllm_routed()
@@ -248,16 +290,54 @@ def select_experts_kunlun(
             renormalize=renormalize,
         )
 
-    topk_ids, topk_weights, _ = _post_process_topk_ids(
-        topk_ids=topk_ids,
-        topk_weights=topk_weights,
-        topk_config=topk_config,
-        router_logits=router_logits,
-        num_token_non_padded=num_token_non_padded,
-        layer_id=layer_id,
-        expert_location_dispatch_info=expert_location_dispatch_info,
+    topk_ids = _maybe_override_topk_ids_random(
+        topk_ids, num_experts=router_logits.shape[-1]
     )
-    
     get_global_expert_distribution_recorder().on_select_experts(topk_ids=topk_ids)
+    return StandardTopKOutput(topk_weights, topk_ids, router_logits)
 
-    return StandardTopKOutput(topk_weights, topk_ids, router_logits, block_statistic)
+
+# ---------------------------------------------------------------------------
+# Fused XPU replacements for the EPLB expert-location dispatch helpers.
+# ---------------------------------------------------------------------------
+
+
+@plugin_hook(
+    "sglang.srt.eplb.expert_location_dispatch.transform_select_experts_inputs",
+    type=HookType.REPLACE,
+)
+def transform_select_experts_inputs_xpu(router_logits, correction_bias, info):
+    """XPU fused version of the fake-mode gating fill.
+
+    Semantics identical to upstream (0.5.14 eplb/expert_location_dispatch.py):
+    fake mode fills router_logits uniform(5,10) in-place and zeroes
+    correction_bias (fresh tensor, model params untouched); non-fake is no-op.
+    """
+    if (info is not None) and (info.ep_dispatch_algorithm == "fake"):
+        torch.ops.xspeedgate_ops.transform_select_experts_inputs(
+            router_logits, None, True, None
+        )
+        if correction_bias is not None:
+            correction_bias = torch.zeros_like(correction_bias)
+    return router_logits, correction_bias
+
+
+@plugin_hook(
+    "sglang.srt.eplb.expert_location_dispatch._topk_ids_logical_to_physical_dynamic",
+    type=HookType.REPLACE,
+)
+def _topk_ids_logical_to_physical_dynamic_xpu(
+    topk_ids: torch.Tensor, info
+) -> torch.Tensor:
+    """XPU fused dynamic dispatch.
+
+    Replaces the upstream 3-kernel chain (randint + modulo-gather + map-gather)
+    with one ``moe_redundant_topk_dispatch`` call. Output dtype follows the map
+    (same as upstream); RNG differs bitwise from torch but stays uniform and
+    independent -- acceptable for redundant-expert selection.
+    """
+    return torch.ops.xspeedgate_ops.moe_redundant_topk_dispatch(
+        topk_ids,
+        info.partial_logical_to_all_physical_map,
+        info.partial_logical_to_all_physical_map_num_valid,
+    )
