@@ -40,7 +40,7 @@ ARG XRE_ADDR=https://klx-sdk-release-public.su.bcebos.com/xre/kl3-release/5.49.0
 ARG XCCL_ADDR=https://su.bcebos.com/v1/klx-sdk-release-public/xccl/release/3.1.8.1/xccl_Linux_x86_64_cuda12.tar.gz
 ARG XDLL_ADDR=http://aihc-private-hcd.bj.bcebos.com/xdll_release/kl3/torch29_cp312/20261123_185840/xdll_ops-1.0.0+da9d995.torch29-cp312-cp312-linux_x86_64.whl
 ARG XPYTORCH_ADDR=https://klx-sdk-release-public.su.bcebos.com/kunlun2jituan/20261123/xpytorch-cp312-torch290-ubuntu2004-x64.run
-ARG KUNLUN_OPS_ADDR=https://aihc-private-hcd.bj.bcebos.com/zhouzhengsen/tmp_kunlun_ops/kunlun_ops-0.1.288%2B6c7e920d-cp312-cp312-linux_x86_64.whl
+ARG KUNLUN_OPS_ADDR=https://klx-sdk-release-public.su.bcebos.com/kunlunxin/20261208/kunlun_ops-0.1.303%2B922e6f9e-cp312-cp312-linux_x86_64.whl
 ARG CHEN_OPS_ADDR=https://aihc-private-hcd.bj.bcebos.com/zhz/chen_ops-0.2.0%2Bflashmla.20261028-cp312-cp312-linux_x86_64.whl
 # xspeedgate_ops >= 1.8.1+146b432 adds dsv4_fused_k_norm_rope_mixed (fused
 # 604 B mixed-INT8 SWA K norm+RoPE+quantize+store; kernel_ops falls back when absent).
@@ -315,11 +315,16 @@ RUN set -eux; \
     done; \
     rm -rf /tmp/* /root/.cache/pip; \
     sp="$(python -c 'import sysconfig;print(sysconfig.get_paths()["purelib"])')"; \
+    # kunlun_ops >= 0.1.303 把库挪进了包内 so/ 子目录（__init__.py 也按 so/ 加载）；
+    # 旧版本(<0.1.303)仍在包根目录。按实际布局选择源目录。
+    kops_libdir="${sp}/kunlun_ops/so"; \
+    [ -e "${kops_libdir}/libapiinfer.so" ] || kops_libdir="${sp}/kunlun_ops"; \
     for so in libapiinfer.so libinnerinfer.so; do \
-        ln -sf "${sp}/kunlun_ops/${so}" "${sp}/torch_xmlir/${so}"; \
+        ln -sf "${kops_libdir}/${so}" "${sp}/torch_xmlir/${so}"; \
     done; \
-    # kunlun_ops 0.1.288 起 libxpuapi.so 只是 link/ 下的 ld script，dlopen 用不了。
-    ln -sf "${sp}/kunlun_ops/libxpu_klops_api.so" "${sp}/torch_xmlir/libxpuapi.so"; \
+    # libxpuapi.so 在旧包是 link/ 下的 ld script（dlopen 用不了），0.1.303 是 so/ 下的
+    # 真实库；一律指向真实库。
+    ln -sf "${kops_libdir}/libxpu_klops_api.so" "${sp}/torch_xmlir/libxpuapi.so"; \
     # 临时过渡：补齐 kunlun_ops 目录下的 JIT 工具链。
     # kunlun_ops 的 libxpujitc_cudnn_xblas.so 用 RUNPATH=$ORIGIN 找编译器，即
     # 要求 clang / ld.lld / *_builtins_p800.enc 与它同目录；但 kunlun_ops wheel
