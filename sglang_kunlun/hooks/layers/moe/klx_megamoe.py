@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextvars
 import logging
 import os
 from typing import Optional
@@ -409,15 +410,130 @@ def should_use_megamoe(moe) -> bool:
     )
 
 
-def _prepare_inputs(hidden_states, topk_ids, topk_weights):
+class _PrequantInput:
+    """One shared dynamic-int8 quantization of the MoE input."""
+
+    __slots__ = ("x", "key", "x_q", "x_scale")
+
+    def __init__(self, x, x_q, x_scale):
+        self.x = x
+        self.key = (x.data_ptr(), tuple(x.shape), x.dtype, tuple(x.stride()))
+        self.x_q = x_q
+        self.x_scale = x_scale
+
+    def matches(self, x: torch.Tensor) -> bool:
+        if x is self.x:
+            return True
+        return (
+            x.data_ptr() == self.key[0]
+            and tuple(x.shape) == self.key[1]
+            and x.dtype == self.key[2]
+            and tuple(x.stride()) == self.key[3]
+        )
+
+
+_PREQUANT = contextvars.ContextVar("kunlun_moe_prequant", default=None)
+_LOGGED_SHARED_QUANT = False
+
+
+def shared_input_prequant_enabled() -> bool:
+    """Whether the MoE input is quantized once and shared with the shared experts.
+
+    On by default. Set `SGLANG_KUNLUN_MOE_SHARE_INPUT_QUANT=0` to have the
+    shared-expert path and MegaMoE quantize `hidden_states` independently.
+    """
+    return os.environ.get("SGLANG_KUNLUN_MOE_SHARE_INPUT_QUANT", "1").strip().lower() not in (
+        "0",
+        "",
+        "false",
+        "no",
+    )
+
+
+def _shared_gate_up_is_w8a8(shared_experts) -> bool:
+    gate_up = getattr(shared_experts, "gate_up_proj", None)
+    if gate_up is None:
+        return False
+    scheme = getattr(gate_up, "scheme", None)
+    if scheme is None:
+        scheme = getattr(getattr(gate_up, "quant_method", None), "scheme", None)
+    if scheme is None:
+        return False
+    from sglang_kunlun.hooks.layers.quantization.compressed_tensors.schemes.compressed_tensors_w8a8_int8 import (
+        KunlunCompressedTensorsW8A8Int8,
+    )
+
+    return isinstance(scheme, KunlunCompressedTensorsW8A8Int8)
+
+
+def active_prequant_for(x: torch.Tensor) -> Optional[_PrequantInput]:
+    """Return the active shared quant result when ``x`` matches its input."""
+    pre = _PREQUANT.get()
+    if pre is None:
+        return None
+    return pre if pre.matches(x) else None
+
+
+def _maybe_shared_prequant(
+    moe, hidden_states: torch.Tensor, fused_shared: bool, skip_shared_experts: bool
+) -> Optional[_PrequantInput]:
+    """Quantize the MoE input once before shared experts + routed MegaMoE.
+
+    Both consumers read the same `(x_q, x_scale)`: the shared expert's W8A8
+    gate_up runs on the alt stream after `alt_stream.wait_stream(current)`, and
+    the routed MegaMoE call uses the contextvar-derived tuple on the main
+    stream. Skipped (falling back to each path quantizing independently) when
+    shared experts are fused inside the op or the input is ineligible.
+    """
+    global _LOGGED_SHARED_QUANT
+    if (
+        not shared_input_prequant_enabled()
+        or fused_shared
+        or skip_shared_experts
+        or getattr(moe, "num_fused_shared_experts", 0)
+        or getattr(moe, "_fuse_shared_experts_inside_sbo", False)
+    ):
+        return None
+    shared_experts = getattr(moe, "shared_experts", None)
+    if shared_experts is None or not _shared_gate_up_is_w8a8(shared_experts):
+        return None
+    if not (
+        isinstance(hidden_states, torch.Tensor)
+        and hidden_states.dim() == 2
+        and hidden_states.numel() > 0
+        and hidden_states.is_contiguous()
+        and hidden_states.dtype in (torch.float16, torch.bfloat16)
+    ):
+        return None
+    from sglang_kunlun.hooks.layers.quantization.compressed_tensors.utils import (
+        dynamic_quantize_int8,
+    )
+
+    x_q, x_scale = dynamic_quantize_int8(hidden_states, keepdim=False)
+    pre = _PrequantInput(hidden_states, x_q, x_scale)
+    if not _LOGGED_SHARED_QUANT:
+        _LOGGED_SHARED_QUANT = True
+        logger.info(
+            "[kunlun] MoE shared-expert + MegaMoE input quant shared "
+            "(rows=%d, hidden=%d, dtype=%s)",
+            hidden_states.shape[0],
+            hidden_states.shape[1],
+            hidden_states.dtype,
+        )
+    return pre
+
+
+def _prepare_inputs(hidden_states, topk_ids, topk_weights, pre=None):
     """Quantize activations to per-token int8 and hand the routing through as-is."""
     import kunlun_ops
 
+    if pre is not None and pre.matches(hidden_states):
+        return pre.x_q, pre.x_scale, topk_ids, topk_weights.to(torch.float32)
     x = hidden_states.contiguous()
     q = torch.empty(x.shape, dtype=torch.int8, device=x.device)
     absmax = torch.empty((x.shape[0], 1), dtype=torch.float32, device=x.device)
     kunlun_ops.quant2d(x, q, absmax, force_sdnn=True)
-    return q, absmax.view(-1), topk_ids.to(torch.int64), topk_weights.to(torch.float32)
+    return q, absmax.view(-1), topk_ids, topk_weights.to(torch.float32)
 
 
 def _idle_routing(hidden_states, hidden_size, num_topk):
@@ -467,6 +583,7 @@ def _run_fused(
     topk_weights,
     num_tokens: int,
     fused_shared: bool = False,
+    pre=None,
 ):
     """Execute hydrax symmetric-memory int8xint4 MegaMoE op."""
     from hydrax.xaccelerator import mega_moe_fusion
@@ -502,7 +619,9 @@ def _run_fused(
         num_shared_experts=1 if fused_shared else 0,
     )
     _log_max_tokens(num_tokens, capacity)
-    x, x_sf, ids, weights = _prepare_inputs(hidden_states, topk_ids, topk_weights)
+    x, x_sf, ids, weights = _prepare_inputs(
+        hidden_states, topk_ids, topk_weights, pre=pre
+    )
     if fused_shared:
         # Routed and shared are summed inside the op, so the factor has to ride on
         # the routing weights -- scaling ``y`` afterwards would hit shared too.
@@ -510,8 +629,10 @@ def _run_fused(
         if scale != 1.0:
             weights = weights * scale
 
+    # Allocate the serving dtype directly: the op writes `y` in its dtype, so
+    # under fp16 this avoids a full [T, hidden] bf16->fp16 cast every layer.
     y = torch.empty(
-        rows, hidden_size, dtype=torch.bfloat16, device=hidden_states.device
+        rows, hidden_size, dtype=hidden_states.dtype, device=hidden_states.device
     )
     op_kwargs = {}
     if config.swiglu_limit is not None:
@@ -586,11 +707,23 @@ def forward_megamoe_deepseek(
         not skip_shared_experts
         and getattr(moe, "mega_shared_l1_weights", None) is not None
     )
-    shared_output, alt_stream = (
-        (None, None)
-        if (skip_shared_experts or fused_shared)
-        else _run_shared_experts(moe, hidden_states, gemm_output_zero_allocator)
+    pre = _maybe_shared_prequant(
+        moe, hidden_states, fused_shared, skip_shared_experts
     )
+    if skip_shared_experts or fused_shared:
+        shared_output, alt_stream = None, None
+    elif pre is not None:
+        token = _PREQUANT.set(pre)
+        try:
+            shared_output, alt_stream = _run_shared_experts(
+                moe, hidden_states, gemm_output_zero_allocator
+            )
+        finally:
+            _PREQUANT.reset(token)
+    else:
+        shared_output, alt_stream = _run_shared_experts(
+            moe, hidden_states, gemm_output_zero_allocator
+        )
 
     if num_tokens > 0:
         router_logits = moe.gate(
@@ -628,7 +761,7 @@ def forward_megamoe_deepseek(
         torch.cuda.current_stream().wait_stream(alt_stream)
 
     out = _run_fused(
-        moe, routed_input, topk_ids, topk_weights, num_tokens, fused_shared
+        moe, routed_input, topk_ids, topk_weights, num_tokens, fused_shared, pre=pre
     )
     if fused_shared:
         # The factor already rode on the routing weights (see ``_run_fused``).
