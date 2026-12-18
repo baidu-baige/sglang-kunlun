@@ -27,10 +27,12 @@
 # export/import step. Do not strip it further without reading the inline notes
 # below -- several seemingly unused pieces are load-time hard requirements.
 
+ARG SGLANG_ADDR=https://github.com/sgl-project/sglang.git 
+ARG SGLANG_REF=v1.0.0
 ARG BASE_IMAGE=iregistry.baidu-int.com/xmlir/xpytorch:torch29-py312-ubuntu20.04-v0.45
 FROM ${BASE_IMAGE} AS build
 
-SHELL ["bash", "-c"]
+SHELL ["/bin/bash", "-c"]
 
 ARG DEBIAN_FRONTEND=noninteractive
 
@@ -55,7 +57,8 @@ ARG HYDRAX_ADDR=https://klx-sdk-release-public.su.bcebos.com/guoxiaokang/mega_mo
 ARG XTRITON_ADDR=https://su.bcebos.com/v1/klx-sdk-release-public/DS_PD/xtriton/20250624/output.tar.gz
 ARG XFLASH_MLA_ADDR=https://su.bcebos.com/v1/klx-sdk-release-public/DS_PD/flash_mla/20250529/output.tar.gz
 
-ARG PIP_INDEX=http://mirrors.baidubce.com/pypi/simple/
+ARG TORCH_INDEX_URL=https://download.pytorch.org/whl/cu129
+ARG PIP_INDEX=https://pip.baidu-int.com/simple/
 ARG PIP_HOST=mirrors.baidubce.com
 ARG APT_MIRROR=http://mirrors.baidubce.com/ubuntu/
 
@@ -283,6 +286,7 @@ RUN set -eux; \
     rm -rf /tmp/* /root/.cache/pip; \
     echo "xpytorch=${XPYTORCH_ADDR}" >> /versions
 
+
 # Kunlun operator libraries and KV transfer engine.
 RUN set -eux; \
     cd /tmp; \
@@ -293,12 +297,14 @@ RUN set -eux; \
                 "chen_ops=${CHEN_OPS_ADDR}" "proteus=${PROTEUS_ADDR}"\
                 "xdll_ops=${XDLL_ADDR}" "xmooncake=${XMOONCAKE_ADDR}"; do \
         name="${spec%%=*}"; url="${spec#*=}"; \
+        [ -n "${url}" ] || continue; \
         pip install --no-deps --force-reinstall --retries 5 "${url}"; \
         echo "${name}=${url}" >> /versions; \
     done; \
     for spec in "deep_ep=${DEEPEP_ADDR}" \
                 "xtriton=${XTRITON_ADDR}" "flash_mla=${XFLASH_MLA_ADDR}"; do \
         name="${spec%%=*}"; url="${spec#*=}"; \
+        [ -n "${url}" ] || continue; \
         curl -fsSL --retry 5 -o pkg.tar.gz "${url}"; \
         mkdir -p unpack && tar -xzf pkg.tar.gz -C unpack; \
         whl="$(find unpack -name '*.whl' | head -n 1)"; test -n "${whl}"; \
@@ -352,7 +358,59 @@ RUN set -eux; \
 # SGLang and this plugin are used from source through PYTHONPATH, so only the
 # plugin is installed (for its entry points) and SGLang itself is not.
 RUN rm -rf /workspace/* /workspace/.[!.]* 2>/dev/null || true
-COPY sglang /workspace/sglang
+ARG SGLANG_ADDR
+ARG SGLANG_REF
+ARG SGLANG_CACHE_BUST
+ARG GIT_ACCOUNT
+RUN --mount=type=ssh --mount=type=secret,id=git_ssh_key \
+    set -eux; \
+    ssh_opts="-o StrictHostKeyChecking=no -o BatchMode=yes -o PreferredAuthentications=publickey"; \
+    ssh_opts="${ssh_opts} -o PubkeyAcceptedKeyTypes=+ssh-rsa"; \
+    if [ -r /run/secrets/git_ssh_key ]; then \
+        ls -l /run/secrets/git_ssh_key; \
+        unset SSH_AUTH_SOCK; \
+        mkdir -p /root/.ssh; \
+        install -m 600 /run/secrets/git_ssh_key /root/.ssh/sglang_key; \
+        ssh-keygen -yf /root/.ssh/sglang_key > /dev/null; \
+        ssh_opts="-i /root/.ssh/sglang_key -o IdentitiesOnly=yes ${ssh_opts}"; \
+    fi; \
+    export GIT_SSH_COMMAND="ssh ${ssh_opts}"; \
+    addr="${SGLANG_ADDR}"; \
+    case "${addr}" in \
+        icode.baidu.com:*) \
+            addr="ssh://${GIT_ACCOUNT:?GIT_ACCOUNT is required for iCode}@${addr}"; \
+            ssh ${ssh_opts} -T -v -p 8235 "${GIT_ACCOUNT}@icode.baidu.com" 2>&1 | tail -30 || true ;; \
+        *://*) ;; \
+        *) addr="https://${addr}" ;; \
+    esac; \
+    mkdir -p /workspace/sglang; \
+    cd /workspace/sglang; \
+    git init; \
+    git remote add origin "${addr}"; \
+    git_http_opts=(-c http.version=HTTP/1.1 -c http.postBuffer=524288000 -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60); \
+    fetched=0; \
+    for attempt in 1 2 3 4 5; do \
+        if GIT_TERMINAL_PROMPT=0 git "${git_http_opts[@]}" fetch --depth=1 origin "${SGLANG_REF}"; then \
+            fetched=1; \
+            break; \
+        fi; \
+        echo "WARN: git fetch attempt ${attempt} failed, retrying..." >&2; \
+        sleep $(( attempt * 5 )); \
+    done; \
+    if [ "${fetched}" -ne 1 ]; then \
+        GIT_TERMINAL_PROMPT=0 git "${git_http_opts[@]}" clone "${addr}" /tmp/sglang_full; \
+        rm -rf /workspace/sglang && mv /tmp/sglang_full /workspace/sglang; \
+        cd /workspace/sglang; \
+        if ! git checkout "${SGLANG_REF}" 2>/dev/null; then \
+            git "${git_http_opts[@]}" fetch origin "${SGLANG_REF}"; \
+            git checkout FETCH_HEAD; \
+        fi; \
+    else \
+        git checkout FETCH_HEAD; \
+    fi; \
+    rm -f /root/.ssh/sglang_key; \
+    { echo "sglang_addr=${SGLANG_ADDR}"; echo "sglang_ref=${SGLANG_REF}"; \
+      echo "sglang=$(git rev-parse HEAD)"; } >> /versions
 COPY sglang-kunlun /workspace/sglang-kunlun
 RUN set -eux; \
     pip install --no-deps -e /workspace/sglang-kunlun; \
@@ -471,6 +529,9 @@ RUN set -eux; \
     find "${VENV}" -name '__pycache__' -type d -prune -exec rm -rf {} + ; \
     find /workspace -name '__pycache__' -type d -prune -exec rm -rf {} + ; \
     rm -rf /workspace/sglang/.git /workspace/sglang-kunlun/.git; \
+    apt-get purge -y git openssh-client; \
+    apt-get clean; \
+    rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*.deb; \
     sp="$(python -c 'import sysconfig;print(sysconfig.get_paths()["purelib"])')"; \
     if [ -f "${sp}/lib/libxdnn_pytorch.so" ] && [ -f "${sp}/torch_xmlir/libxdnn_pytorch.so" ]; then \
         ln -sfn ../torch_xmlir/libxdnn_pytorch.so "${sp}/lib/libxdnn_pytorch.so"; \
@@ -509,10 +570,7 @@ ENV PATH=${VENV}/bin:/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/
     DEBIAN_FRONTEND=noninteractive \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
-    PIP_INDEX_URL=http://mirrors.baidubce.com/pypi/simple/ \
+    PIP_INDEX_URL=https://pip.baidu-int.com/simple \
     PIP_TRUSTED_HOST=mirrors.baidubce.com
 
 WORKDIR /workspace
-
-CMD ["/bin/bash"]
-
