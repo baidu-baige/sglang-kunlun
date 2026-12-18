@@ -4049,6 +4049,11 @@ def dsv4_linear_bf16_fp32_kunlun(
     parameter turns that call into a TypeError.
     """
     del hpc_kernel_min_m
+    if (x.dtype, y.dtype) == (torch.float16, torch.bfloat16):
+        # xblas has no fp16 GEMM.  Cast only the activation to bf16 and use the
+        # bf16 x bf16 -> fp32 matmul instead of widening x, the weight and both
+        # to fp32 (F.linear fallback): one cast + one GEMM, no weight cast.
+        x = x.to(torch.bfloat16)
     out_dtype = _dsv4_kunlun_matmul_out_dtype(x, y)
     if out_dtype is None:
         result = torch.nn.functional.linear(x.float(), y.float())

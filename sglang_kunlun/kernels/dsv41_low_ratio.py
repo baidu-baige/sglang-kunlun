@@ -1521,14 +1521,13 @@ def fused_store_cache_kunlun(
             "fused_store_cache", "kunlun_ops:quantize_mla_kv_cache_split_v2"
         )
         flat = cache.view(torch.int8).reshape(-1, dsv4_mixed_kv.STRIDE)
-        loc_i32 = (
-            indices.clamp(min=0, max=flat.shape[0] - 1)
-            .to(torch.int32)
-            .contiguous()
-        )
+        # quantize_mla_kv_cache_split_v2 accepts int32/int64 loc and skips
+        # loc < 0 or >= total_tokens in-kernel.  Upstream already maps negative
+        # out_loc to 0, so clamp + int32 cast only added two launches.
+        loc = indices if indices.is_contiguous() else indices.contiguous()
         kunlun_ops.quantize_mla_kv_cache_split_v2(
             input.to(dsv4_mixed_kv.ROPE_DTYPE).contiguous(),
-            loc_i32,
+            loc,
             flat,
             dsv4_mixed_kv.NOPE_DIM,
             dsv4_mixed_kv.ROPE_DIM,
@@ -1789,9 +1788,46 @@ def c2_prefill_norm_rope_store_kunlun(
     layout=None,
     out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Raise on ratio-2 extend variant as XSpeedGate only supports decode/verify."""
-    raise NotImplementedError(
-        "c2_prefill_norm_rope_store has no XSpeedGate implementation"
+    """Ratio-2 extend: pair-pool + RMSNorm + RoPE + store + ring writeback."""
+    op = _xsg_low_ratio_op("c2_prefill_norm_rope_store")
+    layout_int = _low_ratio_layout_int(layout, k_cache, page_size)
+    note_op_path("c2_prefill_norm_rope_store", "xspeedgate")
+    kv_input = kv_input if kv_input.is_contiguous() else kv_input.contiguous()
+    kv_state = kv_state if kv_state.is_contiguous() else kv_state.contiguous()
+    positions = positions if positions.is_contiguous() else positions.contiguous()
+    req = req if req.is_contiguous() else req.contiguous()
+    raw_out_loc = (
+        raw_out_loc if raw_out_loc.is_contiguous() else raw_out_loc.contiguous()
+    )
+    freqs_cis = (
+        freqs_cis if freqs_cis.is_contiguous() else freqs_cis.contiguous()
+    )
+    extend_start_loc = (
+        extend_start_loc
+        if extend_start_loc.is_contiguous()
+        else extend_start_loc.contiguous()
+    )
+    extend_seq_lens = (
+        extend_seq_lens
+        if extend_seq_lens.is_contiguous()
+        else extend_seq_lens.contiguous()
+    )
+    return op(
+        kv_input,
+        kv_state,
+        _bf16_fp16_contig(norm_weight),
+        positions,
+        req,
+        raw_out_loc,
+        float(eps),
+        freqs_cis,
+        k_cache,
+        extend_start_loc,
+        extend_seq_lens,
+        int(page_size),
+        int(ring_size),
+        layout_int,
+        out,
     )
 
 

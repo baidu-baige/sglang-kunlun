@@ -33,6 +33,7 @@ behavior.
 
 from __future__ import annotations
 
+import contextvars
 import logging
 import os
 
@@ -486,6 +487,28 @@ def pool_pairs_kunlun(kv2, score2):
     return out.to(kv2.dtype)
 
 
+_CP_LOW_RATIO_FORWARD_BATCH = contextvars.ContextVar(
+    "kunlun_cp_low_ratio_forward_batch", default=None
+)
+
+
+def _fused_prefill_enabled() -> bool:
+    return os.environ.get("SGLANG_KUNLUN_FUSED_PREFILL", "1") != "0"
+
+
+def _fused_skip_ratio1_enabled() -> bool:
+    return os.environ.get("SGLANG_KUNLUN_FUSED_SKIP_RATIO1", "0") == "1"
+
+
+def _low_ratio_disagg_mode() -> str:
+    try:
+        from sglang_kunlun.compat import server_arg
+
+        return str(server_arg("disaggregation_mode", None) or "null")
+    except Exception:
+        return "null"
+
+
 @plugin_hook(
     "sglang.srt.layers.attention.deepseek_v4_backend"
     ".DeepseekV4AttnBackend._low_ratio_compress_torch",
@@ -494,7 +517,33 @@ def pool_pairs_kunlun(kv2, score2):
 def low_ratio_compress_torch_kunlun(
     original_fn, self, layer, x, req, pos, projected=None, *, fuse_index_store=False
 ):
-    """Blend the ratio-2 pair directly without torch.stack slice copies."""
+    """Use the fused extend compressor on prefill CP; otherwise blend ratio-2."""
+    cp_batch = _CP_LOW_RATIO_FORWARD_BATCH.get()
+    if (
+        cp_batch is not None
+        and projected is None
+        and _fused_low_ratio_enabled()
+        and getattr(layer.compressor, "use_fused_compress", False)
+        and (
+            getattr(layer, "compress_ratio", None) != 1
+            or not _fused_skip_ratio1_enabled()
+        )
+        and cp_batch.forward_mode.is_extend()
+        and cp_batch.extend_start_loc is not None
+        and cp_batch.extend_seq_lens is not None
+        and getattr(self.forward_metadata, "late_layer_tail", None) is None
+        and hasattr(self, "_low_ratio_compress_fused")
+    ):
+        start_loc = cp_batch.extend_start_loc
+        seq_lens = cp_batch.extend_seq_lens[: start_loc.shape[0]]
+        self._low_ratio_compress_fused(
+            layer,
+            x,
+            req,
+            pos,
+            extend_offsets=(start_loc.to(torch.int32), seq_lens.to(torch.int32)),
+        )
+        return
     if getattr(layer, "compress_ratio", None) != 2:
         return original_fn(
             self, layer, x, req, pos, projected, fuse_index_store=fuse_index_store
@@ -524,27 +573,64 @@ def low_ratio_compress_torch_kunlun(
 
 
 def _fused_low_ratio_enabled() -> bool:
-    """Return True when decode-side fused low-ratio compress supports the KV dtype.
+    """Return True when the fused low-ratio compress path is enabled.
 
-    The fused ops implement decode / target-verify only; a worker that runs
-    prefill would reach ``c2_prefill_norm_rope_store``, which has no
-    implementation and raises. Only a decode worker is guaranteed never to
-    prefill -- a standalone server (``null``) does both, so it stays on the
-    decomposed path.
-
-    ``--kv-cache-dtype int8`` is served by the 604 B/token ``dsv4_mixed_kv``
-    pool, which ``_low_ratio_layout_int`` maps to XSpeedGate layout 4
-    (MIXED_INT8, xspeedgate >= 1.7.0+21d7e64) after checking the cache row
-    width; a mismatch raises there instead of mis-writing. 0.5.22 forced
-    ``fused_compress=True`` on this same int8 pool, so the dtype is supported.
+    Decode / target-verify workers always use the fused ops.  Prefill can now
+    use ``c2_prefill_norm_rope_store`` too; enable it by default and keep
+    ``SGLANG_KUNLUN_FUSED_PREFILL=0`` as the fallback switch.  A standalone
+    server (``null``) keeps the decomposed path.
     """
-    try:
-        from sglang_kunlun.compat import server_arg
+    mode = _low_ratio_disagg_mode()
+    if mode == "decode":
+        return True
+    if mode == "prefill":
+        return _fused_prefill_enabled()
+    return False
 
-        mode = str(server_arg("disaggregation_mode", None) or "null")
-    except Exception:
-        mode = "null"
-    return mode == "decode"
+
+@plugin_hook(
+    "sglang.srt.layers.attention.dsv4.dsv41_sparse.DeepseekV41Compressor.__init__",
+    type=HookType.AFTER,
+)
+def compressor_init_kunlun(result, self, *args, **kwargs):
+    """Allow ratio-1 to stay on the decomposed path via env switch."""
+    if getattr(self, "compress_ratio", None) == 1 and _fused_skip_ratio1_enabled():
+        self.use_fused_compress = False
+    return result
+
+
+@plugin_hook(
+    "sglang.srt.layers.attention.deepseek_v4_backend"
+    ".DeepseekV4AttnBackend._forward_low_ratio_sources_cp",
+    type=HookType.AROUND,
+)
+def cp_low_ratio_sources_kunlun(
+    original_fn,
+    self,
+    *,
+    layer,
+    x,
+    q_lora,
+    positions,
+    forward_batch,
+    run_compressor,
+    run_indexer,
+):
+    """Expose the CP forward batch so the compressor hook can use extend offsets."""
+    token = _CP_LOW_RATIO_FORWARD_BATCH.set(forward_batch)
+    try:
+        return original_fn(
+            self,
+            layer=layer,
+            x=x,
+            q_lora=q_lora,
+            positions=positions,
+            forward_batch=forward_batch,
+            run_compressor=run_compressor,
+            run_indexer=run_indexer,
+        )
+    finally:
+        _CP_LOW_RATIO_FORWARD_BATCH.reset(token)
 
 
 _LOGGED_FUSED_LOW_RATIO = False
@@ -555,23 +641,23 @@ _LOGGED_FUSED_LOW_RATIO = False
     type=HookType.AROUND,
 )
 def fused_low_ratio_compress_supported_kunlun(original_fn) -> bool:
-    """Report Kunlun XSpeedGate fused low-ratio compress support on decode."""
+    """Report Kunlun XSpeedGate fused low-ratio compress support."""
     global _LOGGED_FUSED_LOW_RATIO
     del original_fn
     if not torch.cuda.is_available() or not _fused_low_ratio_enabled():
         return False
     ops = getattr(torch.ops, "xspeedgate_ops", None)
-    supported = bool(
-        ops is not None
-        and hasattr(ops, "c1_decode_norm_rope_store")
-        and hasattr(ops, "c2_decode_norm_rope_store")
-        and hasattr(ops, "index_k_norm_rope_pack_store")
+    required = (
+        "c1_decode_norm_rope_store",
+        "c2_decode_norm_rope_store",
+        "index_k_norm_rope_pack_store",
     )
+    if _low_ratio_disagg_mode() == "prefill":
+        required = required + ("c2_prefill_norm_rope_store",)
+    supported = bool(ops is not None and all(hasattr(ops, n) for n in required))
     if not _LOGGED_FUSED_LOW_RATIO:
         _LOGGED_FUSED_LOW_RATIO = True
         logger.warning(
             "[kunlun] low-ratio compressor fused path -> supported=%s", supported
         )
     return supported
-
-
