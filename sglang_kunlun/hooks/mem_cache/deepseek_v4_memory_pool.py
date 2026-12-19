@@ -83,7 +83,9 @@ def create_buffer_kunlun(original_fn, self, *, num_pages):
         # Build the layout here rather than calling the original: its fp8-584 buffer
         # would be discarded anyway, and it is pool-sized.
         self.kv_cache_total_dim = 512
-        self.bytes_per_page_padded = self.page_size * 512  # elements/page
+        # Bytes, not elements: the HiCache assembler sizes the host mirror of this
+        # pool with it (host item_bytes), so an element count halves the host page.
+        self.bytes_per_page_padded = self.page_size * 512 * self.store_dtype.itemsize
         logger.info(
             "sglang-kunlun: DSV4 bf16 KV pool create_buffer page_size=%d "
             "elems_per_page=%d store_dtype=%s num_pages=%d",
