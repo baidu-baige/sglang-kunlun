@@ -116,6 +116,61 @@ def cp_extend_with_mm_embeds(original_fn, self, forward_batch, kwargs):
 def _cp_extend_mm_dispatch(original_fn, self, forward_batch, kwargs):
     """Prepare MM inputs before the CP runner bypasses the model's forward.
 
+    Args:
+        original_fn: Wrapped EagerRunner CP execution method.
+        self: EagerRunner instance.
+        forward_batch: Batch whose scheduler IDs must survive execution.
+        kwargs: Model keyword arguments, including optional input_embeds.
+
+    Returns:
+        The wrapped runner's output; incompatible MM inputs raise ValueError.
+    """
+    global _warned
+
+    model = self.model_runner.model
+    # baa9befa exposes this boundary explicitly. Reuse its validation and ID
+    # remapping, rather than bypassing validation when embeddings were supplied.
+    prepare_inputs = getattr(model, "prepare_language_model_inputs", None)
+    if prepare_inputs is not None:
+        ids = forward_batch.input_ids
+        model_ids, embeds = prepare_inputs(
+            ids, forward_batch, kwargs.get("input_embeds")
+        )
+        kwargs = dict(kwargs, input_embeds=embeds)
+        forward_batch.input_ids = model_ids
+        try:
+            return original_fn(self, forward_batch, kwargs)
+        finally:
+            forward_batch.input_ids = ids
+
+    if os.environ.get("DSV4_CP_MM_EMBEDS", "1") != "1":
+        return original_fn(self, forward_batch, kwargs)
+    if kwargs.get("input_embeds") is not None or not _has_mm_items(forward_batch):
+        return original_fn(self, forward_batch, kwargs)
+
+    prepare = getattr(model, "_prepare_mm_embeddings", None)
+    if prepare is None:
+        if not _warned:
+            _warned = True
+            logger.warning(
+                "[kunlun] CP extend 收到图片请求，但 %s 没有 _prepare_mm_embeddings，"
+                "图片特征仍会被丢掉",
+                type(model).__name__,
+            )
+        return original_fn(self, forward_batch, kwargs)
+
+    # Same order as upstream ForCausalLM.forward: first merge image features using the
+    # **original** ids (mm positions are hash values), and only then rewrite the ids --
+    # `embed_mm_inputs` relies on the hash values to locate the mm ranges.
+    kwargs["input_embeds"] = prepare(forward_batch.input_ids, forward_batch)
+    if not _warned:
+        _warned = True
+        logger.info(
+            "[kunlun] CP extend：已为图片请求补上 mm input_embeds"
+            "（上游 _execute_extend_cp 只做 token 查表，图片特征会被丢掉）"
+        )
+    return _with_mm_ids_remapped(original_fn, self, forward_batch, kwargs, model)
+
 
 @plugin_hook(
     "sglang.srt.model_executor.runner.eager_runner.EagerRunner.execute",

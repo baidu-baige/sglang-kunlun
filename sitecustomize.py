@@ -286,6 +286,8 @@ if (
             _enable_kunlun_attention_choice(sys.modules["sglang.srt.server_args"])
         elif not any(isinstance(finder, _ServerArgsFinder) for finder in sys.meta_path):
             sys.meta_path.insert(0, _ServerArgsFinder())
+        _quiet_plugin_loader()
+        _load_sglang_plugins_early()
             
         if "sglang.srt.sampling.penalties" in sys.modules:
             _disable_penalty_cuda_kernels(

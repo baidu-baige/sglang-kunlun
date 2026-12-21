@@ -11,6 +11,9 @@ import torch
 from sglang.srt.mem_cache.utils import get_num_new_pages
 from sglang.srt.plugins.hook_registry import HookType, plugin_hook
 from sglang.srt.utils import next_power_of_2
+from sglang_kunlun.kernels.dsv4_mixed_kv import (
+    mixed_int8_bytes_per_token as dsv4_mixed_int8_bytes_per_token,
+)
 
 # 0.5.23 把 get_num_new_pages 从 sglang.srt.utils 挪到了 sglang.srt.mem_cache.utils；
 # 老位置兜底，避免插件在不同 0.5.23 快照间漂移时 import 直接炸。

@@ -386,6 +386,14 @@ def allocate_megamoe_buffers_for_model(model: torch.nn.Module) -> None:
     """Build fused W8A8 shared experts (if any) and allocate one symmetric buffer per MoE shape."""
     if not get_moe_a2a_backend().is_megamoe():
         return
+    # ERNIE 5.5's routed experts run through hooks/models/ernie55.py's own
+    # SiTU symmetric buffer, allocated lazily on the first forward (AFTER the
+    # KV pool is sized). Preallocating the swiglu-flavoured workspace here
+    # burned ~16 GB per rank before KV sizing and shrank the pool from 2.26M
+    # to 0.79M tokens per rank, while the buffer itself was never used.
+    archs = getattr(getattr(model, "config", None), "architectures", None) or []
+    if any("Ernie5_5" in a for a in archs):
+        return
     from sglang.srt.models.deepseek_v2 import DeepseekV2MoE
 
     handled_experts = set()

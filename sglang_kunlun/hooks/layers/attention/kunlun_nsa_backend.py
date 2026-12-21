@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import dataclasses
 import math
 import os
@@ -15,6 +16,18 @@ import torch
 
 import kunlun_ops
 import xspeedgate_ops  # noqa: F401  # registers torch.ops.xspeedgate_ops
+
+# `xspeedgate_ops.sparse_attn_fwd` is registered by *this* extension, not by
+# the `xspeedgate_ops` python package: its `__init__` only binds the proxy, the
+# schema comes out of the cocopod .so. The `torch.ops.<ns>` proxy is lazy, so
+# neither `dir()` nor `hasattr` can tell whether an op exists -- enumerating
+# `torch._C._jit_get_all_schemas()` is the only reliable probe. That gives
+#   xspeedgate_ops::sparse_attn_fwd(Tensor q, Tensor kv, Tensor indices,
+#       float sm_scale, int d_v, Tensor topk_length, Tensor? attn_sink=None)
+#       -> Tensor[]
+# The import is for the registration side effect only, exactly like the
+# `xspeedgate_ops` import above.
+import cocopod  # noqa: F401  # registers torch.ops.xspeedgate_ops.sparse_attn_fwd
 
 from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH
 from sglang.srt.environ import envs
@@ -87,6 +100,207 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+
+# Diagnostic only: under the existing stage-probe switch, verify once per
+# (bs, mode) that the CPU-derived host mirrors equal what the device producer
+# wrote. The derivation is an inference from `seq_lens_cpu`; if the runner ever
+# fills the device buffer from a different tensor, the host and device LODs
+# would disagree and the kernel would read the wrong lengths. One D2H per
+# (bs, mode), never on the measured path.
+_LEN_MIRROR_PROBE = os.environ.get("SGLANG_KUNLUN_PROBE", "0") not in ("", "0")
+
+# --------------------------------------------------------------------------- #
+# Native INT8 mixed-cache sparse MLA attention
+# --------------------------------------------------------------------------- #
+# The 0.5.8 baseline never dequantized the packed rows. When the pool reported
+# int8 storage it branched straight to `_native_mixed_attn` -- the same helper
+# from both arms, sparse prefill/verify
+# (`sgl-kernel/.../attention/nsa_backend.py:1751-1759`) and decode
+# (`:2235-2238`) -- and handed the 656 B rows to the vendor op as they are.
+#
+# Restoring that call is also what puts the three baseline kernels back into
+# the torch-profiler trace. All three are launched by ONE host function,
+# `xfa::dsa_prefill_with_mixed_cache<float16, int8, bfloat16, float16, float16,
+# float, int>` in `torch_xmlir/libxpu_flash_attention.so` (symbol at
+# 0x13ffe10; disassembled and its call targets resolved):
+#   * `fa_xpu3::dsa_fwd_mixed_cache_multistream_cluster<int8, bfloat16,
+#     float16, int>` -- called directly through its PLT entry,
+#   * `fa_xpu3::dsa_fwd_multistream_sdnn<float16, ..., float, 0>` -- through the
+#     helper at 0x2286ed0,
+#   * `fa_xpu3::constant_kl` -- through the fill helper at 0x2e51050.
+# The dequant + `sparse_attn_fwd` chain reaches none of them, which is why the
+# fresh traces are missing exactly those three.
+#
+# Two python entry points land on that host function in this image, and 0.5.8
+# could use either (`SGLANG_NSA_MIXED_ATTN_IMPL`, `nsa_backend.py:190-214`):
+#
+#   * `torch.ops.xspeedgate_ops.sparse_mixed_attn_int8` -- 0.5.8's default
+#     (`nsa_backend.py:166`). Registered here too, schema
+#       (q, kv, indices, out!, max_logits!, lse!, sm_scale, qlod_cpu, qlod_xpu,
+#        kvlod_cpu, kvlod_xpu, is_causal, topk, side_stream,
+#        max_seq_kv_bound=-1) -> int
+#     and `nm -D --undefined-only` on its .so shows it links exactly the two
+#     int8/bf16-rope instantiations (q=fp16 and q=bf16) plus
+#     `xmlir_rt::getXdnnContext`, i.e. the runtime context that makes it
+#     graph-capture safe.
+#   * `kunlun_ops.dsa_prefill_with_mixed_cache` -- 0.5.8's `=kunlun` variant
+#     (`nsa_backend.py:208`). Same work, different argument order, and no
+#     `max_seq_kv_bound`: it derives that scalar from `kvlod_cpu` on the host,
+#     so a capture has to be fed an upper-bound host lod
+#     (`nsa_backend.py:2091-2110`).
+#
+# Row layout: both the op's own docstring and the writer agree on
+# `[kv_lora_rank(512) int8 nope | 4 fp32 scales (one per 128 nope) |
+# rope_head_dim(64) bf16]` = 656 B/token, which is what
+# `kunlun_ops.quantize_mla_kv_cache_split` emits and what
+# `kernels/mixed_int8_kv.py` documents. The 604 B
+# `kv_lora_rank(int8) + rope(TROPE) + n_scale(fp32)` order in the docstring of
+# `kunlun_ops.hybrid_attention_with_mixed_cache` belongs to that *other* op
+# (DSV4 SWA/CSA, 448+64+7); it takes win/com caches and window/compress
+# arguments this model has no use for, and nothing in 0.5.8 ever called it.
+# There is no `n_scale_blocks` / `xbf16_label` selector: the rope element type
+# is a template parameter of the host function (bfloat16 in every instantiation
+# the wrapper links) and the scale tiling follows from the kv_lora_rank
+# argument, so the field order is fixed by the instantiation, not by a flag.
+
+_MIXED_ATTN_IMPL = None  # ("xspeed"|"kunlun"|"none", op) -- resolved once
+_MIXED_ATTN_SIDE_STREAMS: dict = {}  # device index -> persistent side stream
+_MIXED_ATTN_BOUND_KVLODS: dict = {}  # (rows, topk) -> capture-time host lod
+_MIXED_ATTN_FALLBACK_LOGGED = False
+
+
+def _resolve_mixed_attn_impl():
+    """Resolve the native mixed-cache op once. ``(kind, None)`` means none."""
+    global _MIXED_ATTN_IMPL
+    if _MIXED_ATTN_IMPL is None:
+        # A C++ extension registers its schemas when it is *imported*, not when
+        # it is installed -- so the probe below answers "has anything imported
+        # `xspeedgate_ops` yet", not "does the wheel contain the op". Measured
+        # on this box: before `import xspeedgate_ops` the schema set has zero
+        # `xspeedgate_ops::` entries, after it has 256. If the plugin happened
+        # to reach this resolver before any other module imported the package,
+        # it would silently pick the dequant fallback and cost 3.5x decode
+        # throughput with no error. Import it here so the answer depends on the
+        # wheel, not on import order.
+        try:
+            import xspeedgate_ops  # noqa: F401
+        except Exception:  # noqa: BLE001 - absent wheel is a legitimate state
+            pass
+        # `torch.ops.<ns>` is a lazy proxy, so neither `dir()` nor `hasattr`
+        # can answer "is this op registered" -- enumerating the schemas is the
+        # only reliable probe (same note as `sparse_attn_fwd` at the top of
+        # this file).
+        names = {schema.name for schema in torch._C._jit_get_all_schemas()}
+        has_xspeed = "xspeedgate_ops::sparse_mixed_attn_int8" in names
+        has_kunlun = hasattr(kunlun_ops, "dsa_prefill_with_mixed_cache")
+        # Both entry points land on the same vendor host function
+        # (`xfa::dsa_prefill_with_mixed_cache`); the wheel only carries the
+        # wrapper. The `kunlun` arm was measured and returns NOT_IMPLEMENT at
+        # this model's decode shape, so it is not a substitute.
+        want = os.environ.get("SGLANG_NSA_MIXED_ATTN_IMPL", "auto").strip().lower()
+        if want not in ("auto", "xspeed", "kunlun", "none"):
+            logger.warning(
+                "sglang-kunlun: SGLANG_NSA_MIXED_ATTN_IMPL=%r is not one of "
+                "auto/xspeed/kunlun/none; treating it as auto.",
+                want,
+            )
+            want = "auto"
+        if want == "none":
+            _MIXED_ATTN_IMPL = ("none", None)
+        elif want == "kunlun" and has_kunlun:
+            _MIXED_ATTN_IMPL = ("kunlun", kunlun_ops.dsa_prefill_with_mixed_cache)
+        elif want == "xspeed" and has_xspeed:
+            _MIXED_ATTN_IMPL = (
+                "xspeed",
+                torch.ops.xspeedgate_ops.sparse_mixed_attn_int8,
+            )
+        elif has_xspeed:
+            if want != "auto":
+                logger.warning(
+                    "sglang-kunlun: SGLANG_NSA_MIXED_ATTN_IMPL=%s is "
+                    "unavailable; falling back to xspeed.",
+                    want,
+                )
+            _MIXED_ATTN_IMPL = (
+                "xspeed",
+                torch.ops.xspeedgate_ops.sparse_mixed_attn_int8,
+            )
+        elif has_kunlun:
+            _MIXED_ATTN_IMPL = (
+                "kunlun",
+                kunlun_ops.dsa_prefill_with_mixed_cache,
+            )
+        else:
+            _MIXED_ATTN_IMPL = ("none", None)
+        # Say which branch won, once per process. Without this the only signal
+        # that the fast path was skipped is a warning that fires from the *call*
+        # site, which reads like "neither library has it" even when the real
+        # reason is that the wheel was rebuilt without the operator.
+        logger.info(
+            "sglang-kunlun: DSA decode attention implementation = %s "
+            "(requested %s; xspeedgate_ops::sparse_mixed_attn_int8 "
+            "registered: %s, kunlun_ops.dsa_prefill_with_mixed_cache: %s)",
+            _MIXED_ATTN_IMPL[0],
+            want,
+            has_xspeed,
+            has_kunlun,
+        )
+    return _MIXED_ATTN_IMPL
+
+
+def _mixed_attn_side_stream(device: torch.device) -> torch.cuda.Stream:
+    """Persistent non-default side stream for one device.
+
+    The op is multi-stream only ("仅支持多流版本, side_stream 需外部管理" in the
+    vendor docstring) and dispatches part of its work onto the handle it is
+    given. 0.5.8 kept one pair alive per device rather than creating one per
+    call (`nsa_backend.py:229-238`): a fresh stream per call would be recorded
+    into every captured graph.
+    """
+    index = device.index
+    if index is None:
+        index = torch.cuda.current_device()
+    stream = _MIXED_ATTN_SIDE_STREAMS.get(index)
+    if stream is None:
+        stream = torch.cuda.Stream(device=index)
+        _MIXED_ATTN_SIDE_STREAMS[index] = stream
+    return stream
+
+
+def _mixed_attn_bound_kvlod(rows: int, topk: int) -> torch.Tensor:
+    """Capture-time upper-bound host kv lod, one ``topk``-long segment per row.
+
+    Only `kunlun_ops.dsa_prefill_with_mixed_cache` needs this: it reads the
+    batch's kv total off `kvlod_cpu` on the host, and under capture that scalar
+    is baked into the recorded launch, so the warmup batch's (short) real lod
+    would under-plan every replay. Each row's count is
+    ``min(valid_kv_len, topk) <= topk``, so ``rows * topk`` bounds it. The
+    device lod stays the real one, which is what the kernel reads per row
+    (`nsa_backend.py:217-226`, `:2091-2110`).
+    """
+    cpu = _MIXED_ATTN_BOUND_KVLODS.get((rows, topk))
+    if cpu is None:
+        cpu = (torch.arange(0, rows + 1, dtype=torch.int32) * int(topk)).contiguous()
+        _MIXED_ATTN_BOUND_KVLODS[(rows, topk)] = cpu
+    return cpu
+
+
+def _log_mixed_attn_fallback(reason: str) -> None:
+    """Warn once that the packed rows are being dequantized instead."""
+    global _MIXED_ATTN_FALLBACK_LOGGED
+    if _MIXED_ATTN_FALLBACK_LOGGED:
+        return
+    _MIXED_ATTN_FALLBACK_LOGGED = True
+    logger.warning(
+        "sglang-kunlun: native INT8 mixed-cache attention unusable (%s); "
+        "falling back to dequant + xspeedgate_ops.sparse_attn_fwd. That costs "
+        "one dense copy of the whole KV table per layer per forward, and the "
+        "torch-profiler trace will then lack fa_xpu3::constant_kl, "
+        "fa_xpu3::dsa_fwd_mixed_cache_multistream_cluster and "
+        "fa_xpu3::dsa_fwd_multistream_sdnn.",
+        reason,
+    )
+
 
 _PAGED_TOPK_PATH_SEEN: set = set()
 _PAGED_TOPK_FUSED_DISABLED = False
@@ -417,6 +631,44 @@ class KunlunDSAMetadata(DSAMetadata):
             dev = getattr(self, dev_name, None)
             object.__setattr__(self, host_name, None if dev is None else dev.cpu())
 
+    def refresh_host_mirrors(self, *, fixed_query_lod: bool = False) -> None:
+        """Update the host mirrors in place, keeping their storage stable.
+
+        The graph was recorded against these host buffers, so copy into the
+        existing storage and reallocate only when shape/dtype changes.
+
+        One ``host.copy_(dev)`` per mirror, not a staged transfer. The staged
+        form this replaces (seven device-to-device packs into one buffer per
+        dtype, one pinned D2H each, then a single
+        ``current_stream().synchronize()``) was written for bs 8; at the batch
+        this cell actually decodes it is slower, because the packing costs more
+        launches than the seven small reads it saves. Measured at the two
+        operating shapes with ``test/test_decode_host_segments.py``
+        (us per call, three calls per decode step):
+
+            bs=2  staged 230.1 | 7x .cpu() 172.4 | 7x copy_ 126.1
+            bs=3  staged 219.6 | 7x .cpu() 168.3 | 7x copy_ 124.5
+
+        i.e. 0.69 -> 0.38 ms/step at bs=2 and 0.66 -> 0.37 at bs=3. The
+        ``.cpu()`` variant is the middle column: it allocates a host tensor per
+        mirror and then copies it into the recorded buffer, so it pays an extra
+        allocation this form does not.
+        """
+
+        # ERNIE 5.5 decode (7d9af27): one coalesced D2H for all mirrors first;
+        # per-tensor ``copy_`` remains the fallback (mixed dtypes / layout change
+        # / ERNIE55_COALESCE_MIRRORS=0).
+        if self._refresh_coalesced():
+            return
+        pairs = self._mirror_pairs(fixed_query_lod=fixed_query_lod)
+        if pairs is None:
+            # Shapes/dtypes changed (or a mirror had to be reallocated); the
+            # mirrors are already up to date in that case.
+            return
+        for host, dev in pairs:
+            host.copy_(dev)
+
+
     def _refresh_coalesced(self) -> bool:
         """One D2H for every mirror instead of one per tensor.
 
@@ -476,33 +728,97 @@ class KunlunDSAMetadata(DSAMetadata):
             )
         return True
 
-    def refresh_host_mirrors(self) -> None:
-        """Update the host mirrors *in place*, keeping their storage stable.
+    def refresh_host_lengths_from_cpu(
+        self, seq_lens_cpu, forward_mode, num_draft_tokens, index_topk
+    ) -> bool:
+        """Derive this replay's host lengths from its current padded CPU input.
 
-        One ``host.copy_(dev)`` per mirror, not a staged transfer. The staged
-        form this replaces (seven device-to-device packs into one buffer per
-        dtype, one pinned D2H each, then a single
-        ``current_stream().synchronize()``) was written for bs 8; at the batch
-        this cell actually decodes it is slower, because the packing costs more
-        launches than the seven small reads it saves. Measured at the two
-        operating shapes with ``test/test_decode_host_segments.py``
-        (us per call, three calls per decode step):
-
-            bs=2  staged 230.1 | 7x .cpu() 172.4 | 7x copy_ 126.1
-            bs=3  staged 219.6 | 7x .cpu() 168.3 | 7x copy_ 124.5
-
-        i.e. 0.69 -> 0.38 ms/step at bs=2 and 0.66 -> 0.37 at bs=3. The
-        ``.cpu()`` variant is the middle column: it allocates a host tensor per
-        mirror and then copies it into the recorded buffer, so it pays an extra
-        allocation this form does not.
-
-        A blocking copy into pageable host memory is still correct without an
-        explicit synchronise -- each ``copy_`` is ordered and waits for its own
-        transfer, which is the same guarantee the single synchronise gave.
+        Only fixed graph layouts with index_kpool <= 1 may use this method.
+        Device metadata still gets updated by the normal producer. No device
+        tensor is read here, and every host destination keeps its storage.
         """
-        if self._refresh_coalesced():
-            return
-        for host_name, dev_name in self._MIRRORED:
+        if seq_lens_cpu is None or seq_lens_cpu.device.type != "cpu":
+            return False
+        seq = seq_lens_cpu.to(dtype=torch.int32)
+        if forward_mode.is_decode_or_idle():
+            cache = expanded = seq
+        elif forward_mode.is_target_verify() or forward_mode.is_draft_extend_v2():
+            if num_draft_tokens <= 0:
+                return False
+            offsets = torch.arange(1, num_draft_tokens + 1, dtype=torch.int32)
+            if forward_mode.is_target_verify():
+                cache = seq + num_draft_tokens
+                expanded = (seq[:, None] + offsets).reshape(-1)
+            else:
+                cache = seq
+                expanded = (
+                    seq[:, None] - num_draft_tokens + offsets
+                ).clamp(min=0).reshape(-1)
+        else:
+            return False
+        capped = expanded.clamp(max=index_topk)
+        # The two prefix sums are as long as their own input: in decode both
+        # are `bs`, but in target-verify / draft-extend `expanded` has
+        # `bs * num_draft_tokens` rows, so one shape cannot serve both. (The
+        # first cut of this used `cache`'s length for both; the shipped-helper
+        # gate in `test/check_shipped_helpers.py` caught it.)
+        cu_shape = (cache.shape[0] + 1,)
+        dsa_cu_shape = (capped.shape[0] + 1,)
+        # The two prefix sums are written straight into their destinations:
+        # each is one longer than its input by a leading zero, which the
+        # `torch.cat` form this replaces built with a fresh allocation plus a
+        # copy. Measured at the two decode shapes
+        # (`test/test_decode_host_segments.py`): a four-call step 250-265 us
+        # before, and this form removes two of the eight launches each call
+        # issues. The lean form is byte-exact at both shapes.
+        updates = (
+            ("cache_seqlens_int32_cpu", cache, cache.shape),
+            ("dsa_seqlens_expanded_cpu", expanded, expanded.shape),
+            ("cu_seqlens_k_cpu", cache, cu_shape),
+            ("dsa_cu_seqlens_k_cpu", capped, dsa_cu_shape),
+        )
+        # Validate every destination before touching any of them: a different
+        # layout must fall back to the device producer's mirrors as a whole.
+        if any(
+            (host := getattr(self, name, None)) is None
+            or host.device.type != "cpu"
+            or tuple(host.shape) != tuple(shape)
+            for name, _, shape in updates
+        ):
+            return False
+        for name, values, _ in updates[:2]:
+            getattr(self, name).copy_(values)
+        for name, src, _ in updates[2:]:
+            dst = getattr(self, name)
+            dst[0].zero_()
+            torch.cumsum(src, dim=0, dtype=torch.int32, out=dst[1:])
+        return True
+
+    def _mirror_pairs(self, *, fixed_query_lod: bool = False):
+        """Return the cached ``(host, dev)`` list, rebuilding when shapes change.
+
+        Returns ``None`` when a rebuild happened: the rebuild path already
+        refreshed every mirror, so the caller is done. The signature includes
+        each device tensor's ``data_ptr`` so a producer that swaps a buffer
+        (rather than writing into it) invalidates the list.
+        """
+        mirrored = tuple(
+            (host_name, dev_name)
+            for host_name, dev_name in self._MIRRORED
+            if not fixed_query_lod
+            or dev_name not in ("cu_seqlens_q", "dsa_cu_seqlens_q", "cum_q_lod")
+        )
+        signature = tuple(
+            None if (dev := getattr(self, dev_name, None)) is None
+            else (dev_name, tuple(dev.shape), dev.dtype, dev.data_ptr())
+            for _, dev_name in mirrored
+        )
+        cached = getattr(self, "_mirror_staging", None)
+        if cached is not None and cached[0] == signature:
+            return cached[1]
+
+        pairs = []
+        for host_name, dev_name in mirrored:
             dev = getattr(self, dev_name, None)
             if dev is None:
                 object.__setattr__(self, host_name, None)
@@ -790,11 +1106,27 @@ class KunlunDSAAttnBackend(DeepseekSparseAttnBackend):
     def _build_forward_metadata_cuda_graph(
         self,
         bs: int,
+        num_tokens: int,
+        req_pool_indices: torch.Tensor,
         seq_lens: torch.Tensor,
+        seq_lens_cpu: Optional[torch.Tensor],
         forward_mode: ForwardMode,
+        spec_info: Optional[SpecInput],
+        out_cache_loc: Optional[torch.Tensor] = None,
+        actual_forward_mode: Optional[ForwardMode] = None,
     ):
         """Capture-time metadata: upstream build + Kunlun ``cum_q_lod``."""
-        super()._build_forward_metadata_cuda_graph(bs, seq_lens, forward_mode)
+        super()._build_forward_metadata_cuda_graph(
+            bs,
+            num_tokens,
+            req_pool_indices,
+            seq_lens,
+            seq_lens_cpu,
+            forward_mode,
+            spec_info,
+            out_cache_loc,
+            actual_forward_mode,
+        )
         if self._is_aligned_graph_topk(self.forward_metadata):
             logical_k = self._graph_page_table_width(self.forward_metadata)
             if self.forward_metadata.max_seq_len_k != logical_k:
@@ -816,6 +1148,7 @@ class KunlunDSAAttnBackend(DeepseekSparseAttnBackend):
         actual_forward_mode: Optional[ForwardMode] = None,
     ):
         """Shared capture+replay body: upstream apply + Kunlun ``cum_q_lod``."""
+        already_built = bs in self.decode_cuda_graph_metadata
         page_table_write_max_cols = None
         if (
             getattr(self, "_align_graph_page_table_for_topk", False)
@@ -843,7 +1176,16 @@ class KunlunDSAAttnBackend(DeepseekSparseAttnBackend):
             )
         finally:
             self._page_table_write_max_cols = previous_max_cols
-        self._rewrap_graph_metadata(bs, forward_mode)
+        # On the first call, super dispatches to our build override, which
+        # already wraps the freshly built metadata and initializes its mirrors.
+        if already_built:
+            self._rewrap_graph_metadata(
+                bs, forward_mode, seq_lens_cpu=seq_lens_cpu
+            )
+
+    def _refresh_paged_mqa_schedule_metadata(self, metadata, seqlens_32_2d):
+        """Kunlun paged MQA reads context lengths directly, without this plan."""
+        return
 
     def init_forward_metadata_replay_cuda_graph_from_precomputed(
         self,
@@ -979,6 +1321,178 @@ class KunlunDSAAttnBackend(DeepseekSparseAttnBackend):
     # forward
     # ------------------------------------------------------------------ #
 
+    def _native_mixed_attn(
+        self,
+        q_all: torch.Tensor,
+        page_table_1: torch.Tensor,
+        layer: RadixAttention,
+        metadata: KunlunDSAMetadata,
+        attn_output: Optional[torch.Tensor] = None,
+    ) -> Optional[torch.Tensor]:
+        """Sparse MLA attention read straight off the packed INT8 rows."""
+        kind, op = _resolve_mixed_attn_impl()
+        if op is None:
+            _log_mixed_attn_fallback(
+                "neither xspeedgate_ops::sparse_mixed_attn_int8 nor "
+                "kunlun_ops.dsa_prefill_with_mixed_cache is available"
+            )
+            return None
+
+        ql_cpu = metadata.dsa_cu_seqlens_q_cpu
+        ql_xpu = metadata.dsa_cu_seqlens_q
+        kvl_cpu = metadata.dsa_cu_seqlens_k_cpu
+        kvl_xpu = metadata.dsa_cu_seqlens_k
+        if any(t is None for t in (ql_cpu, ql_xpu, kvl_cpu, kvl_xpu)):
+            _log_mixed_attn_fallback("the DSA lods are absent from the metadata")
+            return None
+
+        kv_rows = self.token_to_kv_pool.mixed_int8_kv_rows(layer.layer_id)
+        q_all = q_all.contiguous()
+        n_rows = q_all.shape[0]
+        n_lod = int(kvl_cpu.numel()) - 1
+        if n_lod > n_rows:
+            # Cuda-graph buckets size these buffers for the batch they were
+            # captured at; a lod with more segments than there are q rows would
+            # make the kernel read q past its end. Slicing from 0 keeps
+            # `data_ptr`, so a recorded launch still reads the same storage on
+            # replay.
+            ql_cpu, ql_xpu = ql_cpu[: n_rows + 1], ql_xpu[: n_rows + 1]
+            kvl_cpu, kvl_xpu = kvl_cpu[: n_rows + 1], kvl_xpu[: n_rows + 1]
+            n_lod = n_rows
+        elif n_lod < n_rows:
+            # TP + partial-DP padding adds q rows the metadata never saw.
+            pad_q = torch.arange(n_lod + 1, n_rows + 1, dtype=torch.int32)
+            ql_cpu = torch.cat([ql_cpu, pad_q])
+            ql_xpu = torch.cat([ql_xpu, pad_q.to(ql_xpu.device)])
+            pad_kv = kvl_cpu[-1:].expand(n_rows - n_lod)
+            kvl_cpu = torch.cat([kvl_cpu, pad_kv])
+            kvl_xpu = torch.cat([kvl_xpu, pad_kv.to(kvl_xpu.device)])
+            n_lod = n_rows
+
+        idx = page_table_1
+        if idx.dtype != torch.int32:
+            idx = idx.to(torch.int32)
+        # Clamp indices into [0, n_kv_rows - 1] in one kernel; -1 maps to zeroed slot 0.
+        n_kv_rows = kv_rows.shape[0]
+        idx = idx.clamp(0, n_kv_rows - 1).contiguous()
+        topk = idx.shape[-1]
+
+        out_shape = (n_rows, q_all.shape[1], layer.v_head_dim)
+        if (
+            attn_output is not None
+            and attn_output.dtype == q_all.dtype
+            and attn_output.is_contiguous()
+            and attn_output.numel() == n_rows * q_all.shape[1] * layer.v_head_dim
+        ):
+            out = attn_output.view(out_shape)
+        else:
+            out = torch.empty(out_shape, dtype=q_all.dtype, device=q_all.device)
+        # Both outputs are required by the op even though only `out` is used
+        # here; 0.5.8 read `lse` only for its DCP merge.
+        max_logits = torch.empty(
+            (n_rows, q_all.shape[1]), dtype=torch.float32, device=q_all.device
+        )
+        lse = torch.empty_like(max_logits)
+
+        side = _mixed_attn_side_stream(q_all.device)
+        capturing = torch.cuda.is_current_stream_capturing()
+        try:
+            if kind == "xspeed":
+                # `max_seq_kv_bound` is a by-value scalar baked into a recorded
+                # launch, so a capture must not let the C++ side derive it from
+                # the (short) warmup lod -- pass the per-bucket upper bound
+                # `n_rows * topk`; eager passes -1 and lets the op compute the
+                # exact last-first value.
+                # `is_causal=False` in both arms, decode and prefill alike:
+                # each q row carries its own already causal-filtered top-k
+                # list, so there is no triangle left to mask.
+                if not capturing and n_rows > 4096:
+                    status = 0
+                    for s in range(0, n_rows, 4096):
+                        e = min(s + 4096, n_rows)
+                        c_ql_cpu = ql_cpu[s : e + 1] - ql_cpu[s]
+                        c_kvl_cpu = kvl_cpu[s : e + 1] - kvl_cpu[s]
+                        status = op(
+                            q_all[s:e],
+                            kv_rows,
+                            idx[s:e],
+                            out[s:e],
+                            max_logits[s:e],
+                            lse[s:e],
+                            layer.scaling,
+                            c_ql_cpu,
+                            c_ql_cpu.to(q_all.device),
+                            c_kvl_cpu,
+                            c_kvl_cpu.to(q_all.device),
+                            False,
+                            topk,
+                            side.cuda_stream,
+                            -1,
+                        )
+                        if int(status) != 0:
+                            break
+                else:
+                    status = op(
+                        q_all,
+                        kv_rows,
+                        idx,
+                        out,
+                        max_logits,
+                        lse,
+                        layer.scaling,
+                        ql_cpu,
+                        ql_xpu,
+                        kvl_cpu,
+                        kvl_xpu,
+                        False,
+                        topk,
+                        side.cuda_stream,
+                        n_rows * topk if capturing else -1,
+                    )
+            else:
+                status = op(
+                    q=q_all,
+                    kv_cache=kv_rows,
+                    indices=idx,
+                    o=out,
+                    max_logits=max_logits,
+                    lse=lse,
+                    qlod_cpu=ql_cpu,
+                    qlod_xpu=ql_xpu,
+                    kvlod_cpu=(
+                        _mixed_attn_bound_kvlod(n_rows, topk)
+                        if capturing
+                        else kvl_cpu
+                    ),
+                    kvlod_xpu=kvl_xpu,
+                    sm_scale=layer.scaling,
+                    is_causal=False,
+                    topk=topk,
+                    side_stream=side.cuda_stream,
+                    use_xfa_boost=False,
+                )
+            if not capturing:
+                # The op farms sub-work out to `side_stream`, so this stream has
+                # to join it before anyone reads `out`. Illegal during capture,
+                # where the graph records the dependency itself.
+                torch.cuda.current_stream(q_all.device).wait_stream(side)
+        except Exception as exc:  # noqa: BLE001 - degrade, do not kill the server
+            _log_mixed_attn_fallback(f"the {kind} op raised: {exc}")
+            return None
+        if int(status) != 0:
+            _log_mixed_attn_fallback(
+                f"the {kind} op returned {int(status)} (1=INVALID_PARAM "
+                f"2=RUNTIME_ERROR 3=NO_ENOUGH_WORKSPACE 4=NOT_IMPLEMENT); "
+                f"capturing={capturing} rows={n_rows} lod={n_lod} topk={topk} "
+                f"q={tuple(q_all.shape)}/{q_all.dtype} "
+                f"kv={tuple(kv_rows.shape)}/{kv_rows.dtype} "
+                f"idx={tuple(idx.shape)}"
+            )
+            return None
+        return out
+
+
+
     def _forward_windowed_sparse_mla(
         self, q, kv_cache, slots, layer, forward_batch, attn_sink
     ):
@@ -1055,13 +1569,6 @@ class KunlunDSAAttnBackend(DeepseekSparseAttnBackend):
 
         # Do absorbed multi-latent attention (MLA path)
         assert q_rope is not None
-        # `get_key_buffer` is the accessor that yields the table this op indexes:
-        # one row per *token slot*, in slot order (`memory_pool.py:4893-4900`;
-        # the Kunlun DSA pool overrides only the allocation, not the accessor --
-        # `kunlun_pools.py`). `indices` below is built with `page_size=1`
-        # from the token id, so it addresses those rows directly. A dense
-        # bf16/fp16 pool row *is* that table; a mixed INT8 row is 656 bytes of
-        # packed nope/scales/rope and is dequantized into it at the call site.
         kv_cache = self.token_to_kv_pool.get_key_buffer(layer.layer_id)
 
         q_nope = q.view(-1, layer.tp_q_head_num, layer.v_head_dim)
@@ -1168,11 +1675,12 @@ class KunlunDSAAttnBackend(DeepseekSparseAttnBackend):
             cum_q_lod_cpu = torch.tensor(
                 [0, actual_seq_q_prev, q_all.shape[0]], dtype=torch.int32
             )
-            if native is not None:
-                return native
-            kv = self.token_to_kv_pool.dequant_mixed_kv_table(
-                layer.layer_id, out_dtype
+            kv_lod_cpu = torch.tensor(
+                [0, kv_len_prev_total, kv_len_prev_total + kv_len_next_total],
+                dtype=torch.int32,
             )
+            cum_q_lod = cum_q_lod_cpu.to(device=q_all.device)
+            kv_lod = kv_lod_cpu.to(device=q_all.device)
         else:
             cum_q_lod = metadata.cu_seqlens_q
             cum_q_lod_cpu = metadata.cu_seqlens_q_cpu
@@ -1306,65 +1814,22 @@ class KunlunDSAAttnBackend(DeepseekSparseAttnBackend):
             dtype=torch.float32,
             device=q_all.device,
         )
-
-        # Decode runs the SAME operator as sparse prefill, exactly as the 0.5.8
-        # baseline does: `sgl-kernel/.../nsa_backend.py:2240-2244` calls
-        # `torch.ops.xspeedgate_ops.sparse_attn_fwd(q_all, kv_attn, page_table_1,
-        # layer.scaling, layer.v_head_dim, nsa_cache_seqlens_int32)` for both
-        # arms -- on the int8 arm 0.5.8 only reaches `_native_mixed_attn` because
-        # that image's op had an int8 instantiation; this one takes plain
-        # values, so the mixed row is dequantized first
-        # (`KunlunNSATokenToKVPool.dequant_mixed_kv_table`).
-        #
-        # The 0.5.23 plugin called `kunlun_ops.fwd_kvcache_mla` here instead,
-        # which is a different vendor entry point and fails on this stack with
-        # `decode_attention_dsa failed ret=3` once its dtype gate is satisfied.
-        # Same contract as prefill: q [tokens, heads, qk_head_dim], kv
-        # [tokens, qk_head_dim], indices [tokens, topk] int32, a per-row
-        # `topk_length`, and the result in q's dtype.
-        # bf16, not the pool dtype: the layer chain this feeds runs bf16 on
-        # this platform even under `--dtype float16` (the vendor attention and
-        # projection ops are bf16-only). Measured in both directions -- fp32 out
-        # makes the W8A8 `o_proj` raise `matmul unimplemented`, fp16 out makes
-        # the next `add_rmsnorm_inplace` raise `x and residual must have the
-        # same dtype` against the bf16 residual stream.
-        # fp16, the residual stream's dtype. Measured with a one-shot probe in
-        # the plugin's `fused_add_rmsnorm`: x=bf16 vs residual=fp16, weight=fp16,
-        # hence `x and residual must have the same dtype`. The earlier fp32
-        # attempt failed the W8A8 `o_proj` (`matmul unimplemented`), so the
-        # model dtype is the only value both consumers accept.
-        out_dtype = torch.float16
-        q_all = q_all.to(out_dtype)
-        if getattr(self.token_to_kv_pool, "mixed_int8_kv", False):
-            # Decode takes the same native op as sparse prefill, exactly as
-            # 0.5.8 did: `nsa_backend.py:2235-2238` calls the one
-            # `_native_mixed_attn` helper for both arms (with `allow_dcp=True`,
-            # which is a no-op here -- see `_native_mixed_attn`).
-            native = self._native_mixed_attn(q_all, page_table_1, layer, metadata)
-            if native is not None:
-                return native
-            # Fallback: `--kv-cache-dtype int8` rows are packed
-            # [int8 nope | fp32 scales | bf16 rope] and `sparse_attn_fwd` takes
-            # plain values in q's dtype only, so they are dequantized per
-            # layer. `.to(fp16)` here would reinterpret the packed bytes as
-            # codes.
-            kv_attn = self.token_to_kv_pool.dequant_mixed_kv_table(
-                layer.layer_id, out_dtype
-            )
-        else:
-            kv_attn = kv_cache.to(out_dtype).contiguous().view(-1, layer.head_dim)
-
-        topk_length = metadata.cache_seqlens_int32
-        if topk_length.shape[0] != q_all.shape[0]:
-            topk_length = (page_table_1 >= 0).sum(dim=-1).to(torch.int32)
-
-        o_, _, _ = torch.ops.xspeedgate_ops.sparse_attn_fwd(
-            q_all,
-            kv_attn,
-            page_table_1.to(torch.int32),
-            layer.scaling,
-            layer.v_head_dim,
-            topk_length,
+        p_sums = torch.zeros(
+            [bs, reshape_q.shape[1], layer.tp_q_head_num],
+            dtype=torch.float32,
+            device=q_all.device,
+        )
+        kunlun_ops.fwd_kvcache_mla(
+            q_c=reshape_q,
+            kv_cache=kv_cache.view(-1, self.kv_cache_dim),
+            indices=page_table_1.view(bs, reshape_q.shape[1], page_table_1.shape[-1]),
+            out=o_,
+            max_logits=max_logits,
+            p_sums=p_sums,
+            softmax_scale=layer.scaling,
+            kv_lod_cpu=metadata.cache_seqlens_int32_cpu,
+            kv_lod_xpu=metadata.cache_seqlens_int32,
+            max_seq_kv=metadata.max_seq_len_k,
         )
         if attn_sink is not None:
             # lse = max_logits + ln(p_sums); o *= sigmoid(lse - sink).

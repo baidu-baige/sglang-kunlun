@@ -11,14 +11,12 @@ from torch import nn
 
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.plugins.hook_registry import HookType, plugin_hook
+from sglang.srt.utils import get_bool_env_var
 from sglang_kunlun.hooks.models.ernie55 import fused_postmix_rope
-from sglang_kunlun.kernels.kernel_ops import dsv4_mqa_wo_a_einsum_kunlun
-
-
-def _dsv4_dump(self, name, value):
-    callback = getattr(self, "_dsv4_tensor_dump_callback", None)
-    if callback is not None and isinstance(value, torch.Tensor):
-        callback(name, value)
+from sglang_kunlun.kernels.kernel_ops import (
+    dsv4_mqa_wo_a_einsum_kunlun,
+    dsv4_mqa_wo_a_int8_kunlun,
+)
 
 logger = logging.getLogger(__name__)
 

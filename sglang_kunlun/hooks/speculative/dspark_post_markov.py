@@ -40,6 +40,24 @@ def dspark_post_markov_native(original, markov_head, prev_tokens, base_logits, *
         or base_logits.stride(1) != 1
         or markov_head.step_logits_dtype(base_logits.dtype) != torch.float32
     ):
+        if not _reported:
+            _reported = True
+            logger.info(
+                "ERNIE 5.5 native DSpark post-Markov step SKIPPED: "
+                "activation=%s logits_out=%s sharded_accept=%s vocab_shard=%s "
+                "softcap=%s vocab_limit=%s base=(%s, %s) stride1=%s step_dtype=%s",
+                activation is not None,
+                kwargs["logits_out"] is not None,
+                kwargs["sharded_accept"],
+                markov_head.vocab_shard is not None,
+                getattr(markov_head, "step_softcap", None) is not None,
+                getattr(markov_head, "step_vocab_limit", None) is not None,
+                tuple(base_logits.shape), base_logits.dtype,
+                base_logits.stride(1) if base_logits.ndim == 2 else None,
+                markov_head.step_logits_dtype(base_logits.dtype)
+                if base_logits.ndim == 2 and base_logits.numel()
+                else None,
+            )
         return original(markov_head, prev_tokens, base_logits, **kwargs)
 
     from sglang.srt.models.ernie55_dspark import Ernie5_5_MoeForCausalLMDSpark

@@ -191,7 +191,6 @@ def prepare_for_draft_extend_kunlun(
     iteration_ids=None,
     kv_loc_plan=None,
     write_cols=None,
-    iteration_ids=None,
 ):
     """Build fixed-width graph metadata or correct ragged eager metadata."""
     from sglang.srt.model_executor.forward_batch_info import (
@@ -200,11 +199,7 @@ def prepare_for_draft_extend_kunlun(
         ForwardMode,
     )
     from sglang.srt.utils.async_probe import maybe_detect_oob
-
-    try:
-        from sglang.srt.utils.common import is_npu
-    except ImportError:  # 0.5.23 moved is_npu to utils.device
-        from sglang.srt.utils.device import is_npu
+    from sglang.srt.utils.device import is_npu
 
     _de("e0")
     batch_size = len(batch.seq_lens)
@@ -451,8 +446,8 @@ def capture_cuda_graphs_kunlun(self):
     capture_bs, _ = upstream.get_batch_sizes_to_capture(self.draft_runner)
 
     device_to_draft_runner = {
-        # NPU runners were dropped from eagle_worker_v2's namespace in 0.5.23;
-        "npu": getattr(upstream, "EAGLEDraftNpuGraphRunner", None),
+        "xpu": upstream.EAGLEDraftCudaGraphRunner,
+        "npu": upstream.EAGLEDraftCudaGraphRunner,
         "cuda": upstream.EAGLEDraftCudaGraphRunner,
         "musa": upstream.EAGLEDraftCudaGraphRunner,
     }
@@ -485,7 +480,8 @@ def capture_cuda_graphs_kunlun(self):
         )
 
     device_to_extend_runner = {
-        "npu": getattr(upstream, "EAGLEDraftExtendNpuGraphRunner", None),
+        "xpu": upstream.EAGLEDraftExtendCudaGraphRunner,
+        "npu": upstream.EAGLEDraftExtendCudaGraphRunner,
         "cuda": upstream.EAGLEDraftExtendCudaGraphRunner,
         "musa": upstream.EAGLEDraftExtendCudaGraphRunner,
     }
@@ -642,7 +638,7 @@ def _is_ernie55_draft(self) -> bool:
     type=HookType.REPLACE,
 )
 def draft_extend_for_decode_kunlun(
-    self, batch, batch_result, *, kv_loc_plan=None, iteration_ids=None
+    self, batch, batch_result, *, iteration_ids=None, kv_loc_plan=None
 ):
     """Compact accepted request prefixes for synchronous DSV4 draft extend."""
     _dh("g0")
@@ -668,6 +664,9 @@ def draft_extend_for_decode_kunlun(
         if kv_loc_plan is not None and "kv_loc_plan" in params:
             extra["kv_loc_plan"] = kv_loc_plan
         return upstream_fn(self, batch, batch_result, **extra)
+    if getattr(self, "draft_runtime", None) is not None:
+        self.draft_runtime.note_draft_extend()
+    resolved_plan = iteration_ids if iteration_ids is not None else kv_loc_plan
 
     # GLM-5.3's MTP input correction (QuaRot/R1 compensation for the draft's
     # input hidden, ``model.norm.mtp_input_correction.blocks``) is attached to
@@ -754,7 +753,6 @@ def draft_extend_for_decode_kunlun(
             self.cuda_graph_runner_for_draft_extend,
             iteration_ids=resolved_plan,
             write_cols=write_cols,
-            iteration_ids=iteration_ids,
         )
     _dh("g2")
     if self.plan_stream:

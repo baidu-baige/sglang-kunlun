@@ -35,38 +35,6 @@ logger = logging.getLogger(__name__)
 # Subsystems whose in-tree implementation is device-agnostic enough for Kunlun,
 # with the plugin owning the device-specific parts. Keep this list short: every
 # entry is a promise that the plugin covers that pool family.
-_KUNLUN_SUPPORTED_SUBSYSTEMS = frozenset(
-    {
-        "the DeepSeek-V4 KV pool",
-        # hooks/models/minimax/kv_cache.py swaps in KunlunMiniMaxSparseKVPool.
-        "the MiniMax sparse-index KV pool",
-    }
-)
-
-_announced: set[str] = set()
-
-
-@plugin_hook(
-    "sglang.srt.mem_cache.kv_cache_configurator.reject_out_of_tree_path",
-    type=HookType.REPLACE,
-)
-def reject_out_of_tree_path_kunlun(platform, *, subsystem: str) -> None:
-    """Allow the pool families Kunlun implements; keep rejecting the rest."""
-    if subsystem in _KUNLUN_SUPPORTED_SUBSYSTEMS:
-        if subsystem not in _announced:
-            _announced.add(subsystem)
-            logger.info(
-                "sglang-kunlun: %s has a Kunlun implementation; keeping the "
-                "in-tree pool instead of rejecting the out-of-tree platform",
-                subsystem,
-            )
-        return
-
-    from sglang.srt.platforms.interface import reject_out_of_tree_path
-
-    reject_out_of_tree_path(platform, subsystem=subsystem)
-
-
 @plugin_hook(
     "sglang.srt.mem_cache.memory_pool.DSATokenToKVPool._scatter_mla_rows",
     type=HookType.REPLACE,

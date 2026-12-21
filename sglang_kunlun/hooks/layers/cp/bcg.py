@@ -3,9 +3,10 @@
 Upstream gates context-parallel prefill capture on ``supports_prefill_cp_bcg``,
 which only whitelists ``cp_strategy=zigzag`` with the ``trtllm_mha`` prefill
 backend. Kunlun runs DSV4 prefill CP as the *interleave* (round-robin) strategy
-with the ``kunlun_compressed`` backend, and the gate below only admits models
-whose CP body contract the DSV4 adapter can drive (ERNIE 5.5). Everything else
-the CP-BCG path needs is already strategy-agnostic and available here:
+# Public Kunlun names for the compressed-KV prefill backend. ``ernie55`` is the
+# ERNIE 5.5 subclass of the DSV4 backend: the CP strategy dispatch only needs
+# the calling convention (DSV4), so both spellings map to it.
+_KUNLUN_PREFILL_ATTENTION_BACKENDS = ("kunlun_compressed", "ernie55")
 
 * ``init_cp_strategy`` selects ``InterleaveCPStrategy`` for ``--cp-strategy
   interleave``, and that strategy implements ``can_apply`` /
@@ -47,10 +48,16 @@ from sglang.srt.plugins.hook_registry import HookType, plugin_hook
 logger = logging.getLogger(__name__)
 
 _KUNLUN_PREFILL_CP_STRATEGY = "interleave"
-# Public Kunlun names for the compressed-KV prefill backend. ``ernie55`` is the
-# ERNIE 5.5 subclass of the DSV4 backend: the CP strategy dispatch only needs
-# the calling convention (DSV4), so both spellings map to it.
-_KUNLUN_PREFILL_ATTENTION_BACKENDS = ("kunlun_compressed", "ernie55")
+# Two prefill backends reach this platform's CP path. ``kunlun_compressed`` is
+# the DSV4 backend the 0.5.22 work was validated on; ``ernie55`` is the ERNIE 5.5
+# subclass of the DSV4 backend (the CP strategy dispatch only needs the calling
+# convention); ``nsa``/``dsa`` is the upstream DeepseekSparseAttnBackend that
+# ``--attention-backend nsa`` resolves to for GLM-5.3, which the launchers
+# actually pass. The DSA backend has
+# ``use_captured_forward_metadata_for_breakable_cuda_graph`` False, so the
+# runner rebuilds attention metadata eagerly per replay instead of refreshing a
+# capture-time copy -- the DSV4-only class of BCG bug is structurally absent there.
+_KUNLUN_PREFILL_ATTENTION_BACKENDS = ("kunlun_compressed", "ernie55", "nsa", "dsa")
 
 # 0.5.19 的 core 已经原生实现了 0.5.17 时代由本插件承担的 CP-v2 + BCG 几何
 # （init_forward_metadata_prefill 自己 pad + reindex、PrefillCPBCGInput.prepare 自己

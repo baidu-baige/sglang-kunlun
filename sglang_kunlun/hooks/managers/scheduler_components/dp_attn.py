@@ -174,20 +174,28 @@ def _local_tensor_cached(self, device, dtype=torch.int64) -> torch.Tensor:
 
 
 def read_sync_fields(tp0_info_cpu: torch.Tensor):
-    """Extract host-side DP sync fields from one tp0_info_cpu.tolist()."""
-    rows = tp0_info_cpu.tolist()
+    """Extract host-side DP sync fields from the tp0 info tensor.
+
+    Vectorized over the DP dimension: the previous per-field generator
+    expressions (``min/max(r[i] for r in rows)``) iterated the row list once
+    per field in Python -- at 64-way concurrency that dominated the scheduler
+    thread's profile (8k+ ``<genexpr>`` events per decode step, measured on
+    the 2026-12-17 fused profiles). ``.tolist()`` runs once per field only for
+    the list-typed fields; the reductions use CPU tensor ops instead.
+    """
+    rows = tp0_info_cpu
     return (
-        [r[0] for r in rows],
-        [r[1] for r in rows],
-        bool(min(r[2] for r in rows)),
-        bool(max(r[3] for r in rows)),
-        [r[5] for r in rows],
-        bool(min(r[6] for r in rows)),
-        int(max(r[7] for r in rows)),
-        bool(min(r[8] for r in rows)),
-        bool(max(r[9] for r in rows)),
-        [r[10] for r in rows],
-        bool(max(r[11] for r in rows)),
+        rows[:, 0].tolist(),
+        rows[:, 1].tolist(),
+        bool(rows[:, 2].min()),
+        bool(rows[:, 3].max()),
+        rows[:, 5].tolist(),
+        bool(rows[:, 6].min()),
+        int(rows[:, 7].max()),
+        bool(rows[:, 8].min()),
+        bool(rows[:, 9].max()),
+        rows[:, 10].tolist(),
+        bool(rows[:, 11].max()),
     )
 
 

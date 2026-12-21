@@ -186,4 +186,5 @@ async def _skip_hisparse_pd_warmup(original_fn, *args, **kwargs):
 # Imported here so their hooks register with the rest of the package. Must stay
 # at the bottom: ``mooncake.conn`` reads ``ALIGNMENT_2M`` from this module.
 from sglang_kunlun.hooks.disaggregation import dspark_hidden_states  # noqa: E402,F401
+from sglang_kunlun.hooks.disaggregation import fake_send_noop  # noqa: E402,F401
 from sglang_kunlun.hooks.disaggregation import mooncake  # noqa: E402,F401

@@ -685,3 +685,9 @@ def fused_hc_head_kunlun(
     pre = torch.sigmoid(mixes * hc_scale + hc_base) + hc_eps
     y = torch.sum(pre.unsqueeze(-1) * xf.view(shape), dim=1)
     return y.to(dtype)
+
+
+
+from .mhc_post import register_hooks as _register_mhc_post
+
+_register_mhc_post()

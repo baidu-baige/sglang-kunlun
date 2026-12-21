@@ -1900,7 +1900,8 @@ def dsv4_compress_norm_rope_store_v2_kunlun(
         plan.is_decode,
         plan.compress_ratio,
         page_size,
-        _store_bf16,
+        False if int8_mixed_cache else _store_bf16,
+        int8_mixed_cache,
     )
 
 
@@ -7384,70 +7385,11 @@ def dsv4_fused_q_norm_rope_kunlun(
         dsv4_fused_q_norm_rope_kunlun._rope_dumped = True
 
 
-def _dsv4_fused_k_norm_rope_mixed_op():
-    return getattr(
-        torch.ops.xspeedgate_ops, "dsv4_fused_k_norm_rope_mixed", None
-    )
-
-
-def _dsv4_fused_k_norm_rope_mixed_kunlun(
-    kv: torch.Tensor,
-    kv_weight: torch.Tensor,
-    freqs_cis: torch.Tensor,
-    positions: torch.Tensor,
-    out_loc: torch.Tensor,
-    kvcache: torch.Tensor,
-    eps: float,
-    page_size: int,
-) -> bool:
-    """Try the single-launch 604 B mixed-INT8 K store; False -> 3-step fallback.
-
-    xspeedgate 1.8.1 adds ``dsv4_fused_k_norm_rope_mixed``, fusing the
-    RMSNorm(512) -> GPT-J RoPE(64) -> symmetric INT8 quantize -> paged scatter
-    that the 604 B/token ``--kv-cache-dtype int8`` branch otherwise assembles
-    from ``kunlun_ops.rmsnorm`` +
-    ``flashinfer_rotary_embedding`` + ``kunlun_ops.quantize_mla_kv_cache_split_v2``.
-    The op is defined bit-for-bit against that fp16 pipeline and skips
-    ``out_loc < 0`` / out-of-range rows natively (no dummy slot-0 write).
-
-    Returns False when the installed wheel predates the op, the env switch
-    ``SGLANG_KUNLUN_FUSED_K_NORM_ROPE_MIXED=0`` is set, or the inputs are
-    outside its ABI (fp16 kv/weight, contiguous cache and tables).
-    """
-    if os.environ.get("SGLANG_KUNLUN_FUSED_K_NORM_ROPE_MIXED", "1") == "0":
-        return False
-    op = _dsv4_fused_k_norm_rope_mixed_op()
-    if op is None:
-        return False
-    if (
-        kv.dtype != torch.float16
-        or kv_weight.dtype != torch.float16
-        or positions.dtype not in (torch.int32, torch.int64)
-        or out_loc.dtype not in (torch.int32, torch.int64)
-        or not kvcache.is_contiguous()
-    ):
-        return False
-    kv_rows = kv.reshape(-1, kv.shape[-1])
-    if kv_rows.shape[-1] != (
-        dsv4_mixed_kv.NOPE_DIM + dsv4_mixed_kv.ROPE_DIM
-    ):
-        return False
-    op(
-        kv_rows.contiguous(),
-        kv_weight.reshape(-1).contiguous(),
-        _dsv4_freqs_cis_interleaved(freqs_cis),
-        positions.reshape(-1).contiguous(),
-        out_loc.reshape(-1).contiguous(),
-        kvcache,
-        float(eps),
-        int(page_size),
-    )
-    return True
-
-
 @register_jit_op(
     "sglang.kernels.ops.attention.dsv4.norm_rope", "fused_k_norm_rope_flashmla"
 )
+
+
 def dsv4_fused_k_norm_rope_flashmla_kunlun(
     kv: torch.Tensor,
     kv_weight: torch.Tensor,
@@ -9142,15 +9084,11 @@ DSV4_KV_DIM = 512
 
 @register_jit_op(
     "sglang.kernels.ops.attention.dsv4.dequant_k_cache",
-    # Upstream 0.5.23 renamed the paged-dequant helper
-    # `dequantize_k_cache_paged` -> `dequantize_k_cache_paged_dsv4` (the V4.1
-    # layouts split off into `dequantize_k_cache_paged_v41`). The old op name no
-    # longer exists, so `_patch_symbol` logged "not found" and the Triton
-    # launcher stayed live; the sparse-prefill path then hit
-    # `_dequantize_k_cache_paged_kernel[grid]` and failed ('function' object is
-    # not subscriptable, triton absent). Target the drifted name so
-    # `_replace_imported_bindings` also rebinds the by-name import captured in
-    # `deepseek_v4_backend` (its `_forward_prefill_sparse` call site).
+    # 0.5.23 renamed the V4 wrapper to `..._dsv4` and added a separate
+    # `dequantize_k_cache_paged_v41` it dispatches to for the packed V4.1
+    # layouts. Registering the old name only produced a "not found" warning, and
+    # upstream's own wrapper then subscripted its `@triton.jit` kernel --
+    # "'function' object is not subscriptable" at the first sparse prefill.
     "dequantize_k_cache_paged_dsv4",
 )
 def dsv4_dequantize_k_cache_paged_kunlun(
@@ -9295,6 +9233,422 @@ def top_p_renorm_prob_kunlun(
     from sglang_kunlun.kernels.sgl_kernel_kunlun.sampling import top_p_renorm_prob
 
     return top_p_renorm_prob(probs, top_p)
+
+
+@register_jit_op("sglang.kernels.ops.gemm.tiny_gemm", "can_use_tiny_gemm")
+def can_use_tiny_gemm_kunlun(n: int, k: int) -> bool:
+    """Report CUDA JIT tiny_gemm unavailable on Kunlun so callers use native GEMM."""
+    del n, k
+    return False
+
+
+@register_jit_op("sglang.kernels.ops.gemm.tiny_gemm", "tiny_gemm_bf16")
+def tiny_gemm_bf16_kunlun(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    out: Optional[torch.Tensor] = None,
+    *,
+    out_dtype: Optional[torch.dtype] = None,
+) -> torch.Tensor:
+    """Run skinny BF16/FP32-weight linear on Kunlun without CUDA nvcc JIT."""
+    orig_dtype = x.dtype
+    if w.dtype == torch.float32:
+        y = F.linear(x.to(torch.float32), w)
+    elif w.dtype == torch.bfloat16:
+        xb = x if x.dtype == torch.bfloat16 else x.to(torch.bfloat16)
+        y = F.linear(xb, w)
+    else:
+        y = F.linear(x.to(w.dtype), w)
+    target_dtype = out.dtype if out is not None else (out_dtype or orig_dtype)
+    if y.dtype != target_dtype:
+        y = y.to(target_dtype)
+    if out is not None:
+        return out.copy_(y)
+    return y
+
+
+@register_jit_op("sglang.kernels.ops.memory.interleave_rows", "interleave_rows")
+def interleave_rows_kunlun(
+    x: torch.Tensor,
+    cp_size: int,
+    output_rows: int,
+    *,
+    to_rank_major: bool = False,
+) -> torch.Tensor:
+    """Reorder contiguous rows between interleaved CP rank and sequence order."""
+    assert x.device.type != "cpu" and x.is_contiguous() and x.ndim >= 2
+    assert cp_size > 0 and output_rows >= 0
+    rank_total = output_rows if to_rank_major else x.shape[0]
+    sequence_total = x.shape[0] if to_rank_major else output_rows
+    assert rank_total % cp_size == 0 and sequence_total <= rank_total
+    if output_rows == 0:
+        return x.new_empty((0, *x.shape[1:]))
+    rank_rows = rank_total // cp_size
+    if to_rank_major:
+        if x.shape[0] < rank_total:
+            padded = x.new_zeros((rank_total, *x.shape[1:]))
+            padded[: x.shape[0]] = x
+        else:
+            padded = x[:rank_total]
+        return (
+            padded.view(rank_rows, cp_size, *x.shape[1:])
+            .transpose(0, 1)
+            .contiguous()
+            .view(rank_total, *x.shape[1:])
+        )
+    return (
+        x.view(cp_size, rank_rows, *x.shape[1:])
+        .transpose(0, 1)
+        .reshape(rank_total, *x.shape[1:])[:output_rows]
+        .contiguous()
+    )
+
+
+@register_jit_op(
+    "sglang.kernels.ops.attention.dsv4.index_score_reduce", "reduce_head_scores"
+)
+def reduce_head_scores_kunlun(
+    scores: torch.Tensor, weights: torch.Tensor
+) -> torch.Tensor:
+    """Sum ReLU-gated indexer head scores in fp32 without Triton."""
+    return (scores.relu() * weights.unsqueeze(-1)).sum(dim=1).float()
+
+
+@register_jit_op("sglang.kernels.ops.attention.dsv4.c2_decode_pool", "c2_decode_pool")
+def c2_decode_pool_kunlun(
+    kv: torch.Tensor,
+    score: torch.Tensor,
+    pos: torch.Tensor,
+    raw_out_loc: torch.Tensor,
+    out_loc: torch.Tensor,
+    req: torch.Tensor,
+    state_kv: torch.Tensor,
+    state_score: torch.Tensor,
+    pad_row: int,
+    *,
+    ring_size: int = 0,
+):
+    """Ratio-2 decode pair pooling in PyTorch matching _c2_decode_pool_kernel."""
+    assert kv.is_contiguous() and score.is_contiguous()
+    assert kv.dtype == torch.float32 and score.dtype == torch.float32
+    odd = (pos % 2) == 1
+    is_pad = raw_out_loc == 0
+    if ring_size:
+        r = torch.where(
+            is_pad | (pos == 0),
+            torch.full_like(req, pad_row),
+            req * ring_size + (pos - 1) % ring_size,
+        )
+    else:
+        r = torch.where(is_pad, torch.full_like(req, pad_row), req)
+    p_kv = state_kv[r].clone()
+    p_score = state_score[r].clone()
+    if ring_size:
+        live = ~is_pad
+        if live.any():
+            write_row = req[live] * ring_size + pos[live] % ring_size
+            state_kv[write_row] = kv[live]
+            state_score[write_row] = score[live]
+    else:
+        odd_col = odd.unsqueeze(-1)
+        state_kv[r] = torch.where(odd_col, p_kv, kv)
+        state_score[r] = torch.where(odd_col, p_score, score)
+    m = torch.maximum(p_score, score)
+    e0 = torch.exp(p_score - m)
+    e1 = torch.exp(score - m)
+    denom = e0 + e1
+    pooled = p_kv * (e0 / denom) + kv * (e1 / denom)
+    group_pos = torch.where(odd, pos - 1, pos)
+    slots = torch.where(out_loc >= 0, out_loc, torch.zeros_like(out_loc))
+    return pooled, group_pos, slots
+
+
+@register_jit_op("sglang.kernels.ops.memory.page_pack", "pack_pairs")
+def pack_pairs_kunlun(
+    p2v: torch.Tensor,
+    *,
+    first: int,
+    end: int,
+    packed_end: int,
+    grow_up: bool,
+    sink: int = 0,
+):
+    """Compute physical page compaction pairs without Triton."""
+    from sglang.kernels.ops.memory.page_pack import _ranked_positions
+
+    span = end - first
+    split = packed_end - first
+    count = min(split, end - packed_end)
+    live = split if grow_up else end - packed_end
+    bound = p2v[first:end] >= 0
+    seen = torch.cumsum(bound, 0)
+    if span:
+        torch._assert_async(
+            seen[-1] == live, "the bound pages of a span differ from its live count"
+        )
+    if grow_up:
+        free, sources = ~bound[:split], bound[split:]
+        dst = _ranked_positions(free, first, count, descending=False, sink=sink)
+        src = _ranked_positions(
+            sources, packed_end, count, descending=True, sink=sink
+        )
+    else:
+        sources, free = bound[:split], ~bound[split:]
+        src = _ranked_positions(sources, first, count, descending=False, sink=sink)
+        dst = _ranked_positions(free, packed_end, count, descending=True, sink=sink)
+    return src, dst
+
+
+@register_jit_op("sglang.kernels.ops.memory.page_pack", "remap_packed_pages")
+def remap_packed_pages_kunlun(
+    src: torch.Tensor, dst: torch.Tensor, v2p: torch.Tensor, p2v: torch.Tensor
+) -> torch.Tensor:
+    """Rebind moved virtual pages in place without Triton."""
+    n = int(src.numel())
+    if n == 0:
+        return torch.empty(0, dtype=torch.int64, device=src.device)
+    moves = src != dst
+    v = torch.where(moves, p2v[src], -1)
+    rows = v.clamp(min=0)
+    v2p.index_put_((rows,), torch.where(moves, dst - v2p[rows], 0), accumulate=True)
+    p2v.index_put_((dst,), torch.where(moves, v - p2v[dst], 0), accumulate=True)
+    p2v.index_put_((src,), torch.where(moves, -1 - p2v[src], 0), accumulate=True)
+    return v
+
+
+@register_jit_op("sglang.kernels.ops.memory.virtual_slot", "alloc_bind_inplace")
+def alloc_bind_inplace_kunlun(
+    v_pages: torch.Tensor,
+    v2p: torch.Tensor,
+    p2v: torch.Tensor,
+    start_phys: int,
+) -> torch.Tensor:
+    """Bind N ascending physical pages to v_pages without Triton."""
+    n = int(v_pages.numel())
+    if n == 0:
+        return torch.empty(0, dtype=torch.int64, device=v_pages.device)
+    phys_pages = torch.arange(
+        start_phys, start_phys + n, dtype=torch.int64, device=v_pages.device
+    )
+    v = v_pages.to(torch.int64)
+    v2p[v] = phys_pages
+    p2v[phys_pages] = v
+    return phys_pages
+
+
+@register_jit_op("sglang.kernels.ops.memory.virtual_slot", "free_unbind_inplace")
+def free_unbind_inplace_kunlun(
+    v_pages: torch.Tensor,
+    v2p: torch.Tensor,
+    p2v: torch.Tensor,
+) -> torch.Tensor:
+    """Tombstone v_pages in v2p/p2v and return freed physical pages without Triton."""
+    n = int(v_pages.numel())
+    if n == 0:
+        return torch.empty(0, dtype=torch.int64, device=v_pages.device)
+    v = v_pages.to(torch.int64)
+    phys_pages = v2p[v].clone()
+    v2p.index_fill_(0, v, -1)
+    bound = phys_pages >= 0
+    rows = phys_pages.clamp(min=0)
+    p2v.index_put_((rows,), torch.where(bound, -1 - p2v[rows], 0), accumulate=True)
+    return phys_pages
+
+
+@register_jit_op("sglang.kernels.ops.memory.virtual_slot", "bind_inplace")
+def bind_inplace_kunlun(
+    v_pages: torch.Tensor,
+    p_pages: torch.Tensor,
+    v2p: torch.Tensor,
+    p2v: torch.Tensor,
+) -> None:
+    """Bind v_pages to caller-supplied p_pages in place without Triton."""
+    if v_pages.numel() == 0:
+        return
+    v = v_pages.to(torch.int64)
+    p = p_pages.to(torch.int64)
+    v2p[v] = p
+    p2v[p] = v
+
+
+@register_jit_op("sglang.kernels.ops.memory.virtual_slot", "translate_token_ids")
+def translate_token_ids_kunlun(
+    *,
+    loc: torch.Tensor,
+    v2p: torch.Tensor,
+    page_size: int,
+    dcp_size: int = 1,
+    dcp_rank: int = 0,
+    out: Optional[torch.Tensor] = None,
+    out_width: Optional[int] = None,
+) -> torch.Tensor:
+    """Translate virtual token ids to physical token ids without Triton."""
+    n = int(loc.numel())
+    if out is None:
+        out = torch.empty(loc.shape, dtype=torch.int64, device=loc.device)
+    width = n if out_width is None else int(out_width)
+    if width == 0:
+        return out
+    big = loc.to(torch.int64)
+    keep = big >= 0
+    if dcp_size > 1:
+        keep = keep & (big % dcp_size == dcp_rank)
+        big = torch.div(big, dcp_size, rounding_mode="floor")
+    page = torch.div(big, page_size, rounding_mode="floor")
+    keep = keep & (page < v2p.numel())
+    page = torch.where(keep, page, 0)
+    offset = big % page_size if page_size > 1 else 0
+    ids = (v2p[page] * page_size + offset).clamp_(min=0)
+    ids = torch.where(keep, ids, torch.zeros_like(ids))
+    if out_width is None:
+        out.copy_(ids)
+    else:
+        out[:n].copy_(ids)
+        if width > n:
+            out[n:width].zero_()
+    return out
+
+
+@register_jit_op("sglang.kernels.ops.memory.virtual_slot", "expand_page_mapping")
+def expand_page_mapping_kunlun(source, target, factor) -> None:
+    """Refresh expanded P-page map from owner-page map without Triton."""
+    offsets = torch.arange(target.numel() - 1, device=target.device)
+    pages = source[offsets // factor]
+    target[:-1].copy_(torch.where(pages > 0, pages * factor + offsets % factor, 0))
+    target[-1] = -1
+
+
+@register_jit_op(
+    "sglang.kernels.ops.kvcache.dsv41_window_layout", "build_window_layout"
+)
+def build_window_layout_kunlun(
+    req,
+    pos,
+    group,
+    first,
+    last,
+    *,
+    zero_row,
+    window,
+    capacity,
+    floor,
+    num_groups,
+    padded_rows,
+):
+    """Build DSV4.1 bounded-replay window layout in PyTorch without Triton."""
+    n = pos.numel()
+    req = req.to(torch.int64)
+    pos = pos.to(torch.int64)
+    device = pos.device
+    groups = n if num_groups is None else int(num_groups)
+    offset = torch.arange(n, device=device)
+    first_pos = pos - (offset - first)
+    history_rows = groups * window
+
+    write_loc = (history_rows + offset).to(torch.int32)
+    lookback = torch.arange(window, device=device)
+    seen_pos = pos[:, None] - lookback
+    old = seen_pos < first_pos[:, None]
+    old_loc = group[:, None] * window + (seen_pos - (first_pos[:, None] - window))
+    new_loc = history_rows + first[:, None] + seen_pos - first_pos[:, None]
+    valid = seen_pos >= 0
+    if floor is not None:
+        floor_i64 = floor.to(torch.int64)
+        valid = valid & (seen_pos >= floor_i64[:, None])
+    indices = torch.where(valid, torch.where(old, old_loc, new_loc), -1).to(torch.int32)
+    lengths = valid.sum(-1).to(torch.int32)
+
+    g_req = torch.zeros(groups, dtype=torch.int64, device=device).scatter_(0, group, req)
+    g_first = torch.zeros(groups, dtype=torch.int64, device=device).scatter_(
+        0, group, first_pos
+    )
+    g_live = torch.zeros(groups, dtype=torch.bool, device=device).scatter_(
+        0, group, torch.ones_like(group, dtype=torch.bool)
+    )
+    history_pos = (g_first[:, None] - window + lookback[None, :]).flatten()
+    history_valid = (history_pos >= 0) & g_live.repeat_interleave(window)
+    if floor is not None:
+        g_floor = torch.zeros(groups, dtype=torch.int64, device=device).scatter_(
+            0, group, floor.to(torch.int64)
+        )
+        history_valid = history_valid & (history_pos >= g_floor.repeat_interleave(window))
+    history_req = g_req.repeat_interleave(window)
+    history_loc = torch.arange(history_rows, device=device)
+    history_src = torch.where(
+        history_valid, history_req * capacity + history_pos % capacity, zero_row
+    )
+
+    commit_mask = (last - offset) < capacity
+    if padded_rows is not None and padded_rows > n:
+        padding = padded_rows - n
+        zeros = req.new_zeros(padding)
+        req, pos = torch.cat([req, zeros]), torch.cat([pos, zeros])
+        write_loc = torch.cat(
+            [
+                write_loc,
+                torch.arange(
+                    history_rows + n,
+                    history_rows + padded_rows,
+                    dtype=torch.int32,
+                    device=device,
+                ),
+            ]
+        )
+        indices = torch.cat([indices, indices.new_full((padding, window), -1)])
+        lengths = torch.cat([lengths, lengths.new_zeros(padding)])
+        commit_mask = torch.cat([commit_mask, commit_mask.new_zeros(padding)])
+        n = padded_rows
+    return dict(
+        req=req,
+        pos=pos,
+        write_loc=write_loc,
+        indices=indices,
+        lengths=lengths,
+        history_req=history_req,
+        history_pos=history_pos,
+        history_loc=history_loc,
+        history_valid=history_valid,
+        history_src=history_src,
+        commit_mask=commit_mask,
+        size=history_rows + n,
+    )
+
+
+@register_jit_op("sglang.kernels.ops.speculative.dspark.stage_commit", "stage_commit")
+def stage_commit_kunlun(
+    *,
+    cache_loc_dst: torch.Tensor,
+    positions_dst: torch.Tensor,
+    commit_lens_dst: torch.Tensor,
+    state_slot_dst: Optional[torch.Tensor],
+    cache_loc: torch.Tensor,
+    positions: torch.Tensor,
+    commit_lens: torch.Tensor,
+    state_slot: Optional[torch.Tensor],
+    rows: int,
+) -> None:
+    """Stage DSpark deferred draft KV metadata in PyTorch without Triton."""
+    bs = commit_lens.shape[0]
+    cache_loc_dst[:rows].copy_(cache_loc[:rows])
+    positions_dst[:rows].copy_(positions[:rows])
+    commit_lens_dst[:bs].copy_(commit_lens)
+    if commit_lens_dst.shape[0] > bs:
+        commit_lens_dst[bs:].zero_()
+    if state_slot is not None and state_slot_dst is not None:
+        state_slot_dst[:rows].copy_(state_slot[:rows])
+
+
+@register_jit_op(
+    "sglang.kernels.ops.speculative.dspark.static_accept_tail", "static_accept_tail"
+)
+def static_accept_tail_kunlun(**kwargs) -> None:
+    """Run DSpark static greedy accept tail through upstream PyTorch reference."""
+    from sglang.kernels.ops.speculative.dspark.static_accept_tail import (
+        static_accept_tail_torch,
+    )
+
+    static_accept_tail_torch(**kwargs)
+
 
 
 # ``logprob_processor``'s Triton streaming logsumexp cannot compile here, so

@@ -564,6 +564,16 @@ def disable_dspark_draft_cuda_graph_kunlun(original_fn, self, *args, **kwargs):
     return original_fn(self, *args, **kwargs)
 
 
+@plugin_hook(
+    "sglang.srt.models.dspark.DSparkDraftMixin._fused_kv_write_layout",
+    type=HookType.AROUND,
+)
+def disable_dspark_fused_kv_write_kunlun(original_fn, self, pool, *, project):
+    """Decline Triton fused_kv_norm_rope_write so DSpark uses PyTorch KV store."""
+    del original_fn, self, pool, project
+    return None
+
+
 
 @plugin_hook(
     "sglang.srt.models.ernie55_dspark.Ernie5_5_MoeForCausalLMDSpark.load_weights",

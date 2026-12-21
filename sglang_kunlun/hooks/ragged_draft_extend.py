@@ -82,10 +82,7 @@ def build_ragged_draft_extend_metadata_kunlun(
         and extend_seq_lens_cpu is not None
     )
     assert self.req_to_token_pool.req_to_token is self.req_to_token
-    swa_page_size = getattr(
-        self, "swa_page_size", getattr(self.token_to_kv_pool, "swa_page_size", 64)
-    )
-    assert swa_page_size % upstream.SWA_WINDOW == 0 and self.page_size % 128 == 0
+    assert self.swa_page_size % upstream.SWA_WINDOW == 0 and self.page_size % 128 == 0
 
     if max_seq_len_override is None:
         max_seq_len_override = getattr(forward_batch, "max_seq_len_override", None)

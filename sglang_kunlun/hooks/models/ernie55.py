@@ -278,6 +278,15 @@ def _ernie55_mega_init_weights(module):
     experts = module.experts
     if getattr(experts, "_mega_moe_layout", False):
         return
+    module._mega_beta = float(experts.moe_runner_config.gemm1_alpha)
+    module._mega_linear_beta = float(experts.moe_runner_config.gemm1_clamp_limit)
+    # dsv41's klx_megamoe hook (process_weights_after_loading AFTER-hook) already
+    # interleaved gate/up in place and prepared megamoe_l1/l2_weights with the
+    # w4-scaled fp32 scales; transform_weights_for_mega_moe would reject the
+    # already-packed weights. Reuse that layout.
+    if getattr(experts, "_megamoe_weights_built", False):
+        experts._mega_moe_layout = True
+        return
     l1, l2 = transform_weights_for_mega_moe(
         (experts.w13_weight_packed.data, experts.w13_weight_scale.data.squeeze(-1)),
         (experts.w2_weight_packed.data, experts.w2_weight_scale.data.squeeze(-1)),
@@ -285,33 +294,65 @@ def _ernie55_mega_init_weights(module):
     )
     experts.w13_weight_packed.data, experts.w13_weight_scale.data = l1
     experts.w2_weight_packed.data, experts.w2_weight_scale.data = l2
-    module._mega_beta = float(experts.moe_runner_config.gemm1_alpha)
-    module._mega_linear_beta = float(experts.moe_runner_config.gemm1_clamp_limit)
     experts._mega_moe_layout = True
 
 
+class _MegaExpertsShim:
+    """Stand-in for ``Ernie5_5Moe.experts`` that runs the Kunlun MegaMoE path.
+
+    1.0 removed the ``_run_experts`` extension point (and its ``_use_mega_moe``
+    flag); ``Ernie5_5Moe.forward`` now always calls ``self.experts(latent,
+    topk_output)``. Swapping that attribute for the duration of one forward
+    keeps 1.0's routing / fc2_latent_proj / shared-expert logic intact while
+    the routed experts run through hydrax ``int8_int4_mega_moe``.
+    """
+
+    def __init__(self, owner, inner):
+        self._owner = owner
+        self._inner = inner
+
+    def __call__(self, latent, topk_output):
+        return _ernie55_mega_experts(self._owner, latent, topk_output)
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
 @plugin_hook(
-    "sglang.srt.models.ernie55.Ernie5_5Moe._run_experts",
+    "sglang.srt.models.ernie55.Ernie5_5Moe.forward",
     type=HookType.AROUND,
 )
-def ernie55_forward_megamoe_experts_kunlun(original_fn, self, latent, topk_output):
-    """Kunlun MegaMoE expert path for ERNIE 5.5 (fills the base stub).
+def ernie55_forward_megamoe_experts_kunlun(original_fn, self, hidden_states):
+    """Kunlun MegaMoE expert path for ERNIE 5.5.
 
     W4A8: int8-per-token activations (``kunlun_ops.quant2d``) x int4 experts,
     fused all-to-all + grouped GEMM + SiTU + combine via hydrax
     ``int8_int4_mega_moe`` over an xshmem symmetric buffer. Expert weights are
     converted to the MegaMoE SiTU layout in place at load (gate/up interleave),
     so the kernel reads the FusedMoE's packed-int4 tensors directly. Runs in the
-    ``moe_latent_size`` space; the caller wraps the result
-    with ``fc2_latent_proj`` + ``latent_norm`` and adds the shared expert.
+    ``moe_latent_size`` space; 1.0's forward wraps the result with
+    ``fc2_latent_proj`` + ``latent_norm`` and adds the shared expert.
 
-    Upstream 0d4d571 renamed the extension point ``_forward_megamoe_experts``
-    to ``_run_experts`` and grew a native SM100 MXFP4 MegaMoE path inside it;
-    this hook keeps the Kunlun W4A8 implementation and delegates every non-
-    megamoe configuration to the original.
+    1.0 removed the ``_run_experts`` extension point, so this hook swaps
+    ``self.experts`` for one forward and delegates everything else to the
+    original.
     """
-    if not self._use_mega_moe:
-        return original_fn(self, latent, topk_output)
+    from sglang.srt.layers.moe.utils import get_moe_a2a_backend
+
+    if not get_moe_a2a_backend().is_megamoe():
+        return original_fn(self, hidden_states)
+    inner = self.experts
+    # object.__setattr__: nn.Module refuses a non-Module child, and the swap
+    # must not touch the module registry (it lasts one forward only).
+    object.__setattr__(self, "experts", _MegaExpertsShim(self, inner))
+    try:
+        return original_fn(self, hidden_states)
+    finally:
+        object.__setattr__(self, "experts", inner)
+
+
+def _ernie55_mega_experts(self, latent, topk_output):
+    """Run the routed experts through the Kunlun hydrax MegaMoE kernel."""
     import kunlun_ops
     import torch
     from hydrax.xaccelerator.mega_moe_fusion import (
@@ -400,8 +441,10 @@ def ernie55_forward_megamoe_experts_kunlun(original_fn, self, latent, topk_outpu
         x_sf=x_sf,
         topk_idx=topk_ids,
         topk_weights=topk_weights,
-        l1_weights=(experts.w13_weight_packed.data, experts.w13_weight_scale.data),
-        l2_weights=(experts.w2_weight_packed.data, experts.w2_weight_scale.data),
+        l1_weights=getattr(experts, "megamoe_l1_weights", None)
+        or (experts.w13_weight_packed.data, experts.w13_weight_scale.data),
+        l2_weights=getattr(experts, "megamoe_l2_weights", None)
+        or (experts.w2_weight_packed.data, experts.w2_weight_scale.data),
         sym_buffer=buf,
         activation="situ",
         situ_beta=self._mega_beta,

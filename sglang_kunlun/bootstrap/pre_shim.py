@@ -7,28 +7,10 @@ import logging
 logger = logging.getLogger(__name__)
 
 
-def _mute_xpytorch_absent_rewrite_targets() -> None:
-    """Skip absent training packages in xpytorch's import rewrite hook."""
-    import importlib.util
-    import sys
-
-    hook = sys.modules.get("xpytorch_import_hook")
-    skip_list = getattr(hook, "SKIP_LIST", None)
-    if skip_list is None:
-        return
-    register = getattr(hook, "SYMBOL_REWRITE_REGISTER", None)
-    targets = {"deepspeed", "megatron"}
-    targets.update(getattr(register, "reg", None) or ())
-    for name in sorted(targets):
-        if name not in skip_list and importlib.util.find_spec(name) is None:
-            skip_list.append(name)
-
-
 def _install_import_stub(names: tuple[str, ...]) -> None:
     """Replace ``names`` with empty stub modules in ``sys.modules``."""
     import sys
     import types
-    import importlib.machinery
 
     for name in list(sys.modules):
         for root in names:
@@ -39,7 +21,6 @@ def _install_import_stub(names: tuple[str, ...]) -> None:
     for name in names:
         stub = types.ModuleType(name)
         stub.__path__ = []  # namespace-like so submodule imports fail cleanly
-        stub.__spec__ = importlib.machinery.ModuleSpec(name, None, is_package=True)
         stub._kunlun_stub = True
         sys.modules[name] = stub
 
@@ -186,26 +167,9 @@ def _patch_torch_cuda_symm_mem_apis() -> None:
 
 
 def _patch_optional_tilelang_import() -> None:
-    """Convert missing TileLang shared-library failures into optional imports.
-
-    The wrapper replaces ``builtins.__import__`` process-wide, so every import
-    in every forward pays for it: measured 127 pass-throughs and 0.61 ms per
-    decode step. It is only ever needed when TileLang IS installed and its
-    shared library fails to load (an ``OSError``); a TileLang that is absent
-    raises ``ModuleNotFoundError``, which the wrapper re-raises unchanged. So
-    probe first and skip the global patch when there is nothing to convert.
-    """
+    """Convert missing TileLang shared-library failures into optional imports."""
     import builtins
     import functools
-    import importlib.util
-
-    try:
-        if importlib.util.find_spec("tilelang") is None:
-            return
-    except (ImportError, OSError, ValueError):
-        # A spec lookup that fails on its own means the package is present but
-        # broken -- exactly the case the wrapper exists for, so install it.
-        pass
 
     current_import = builtins.__import__
     if getattr(current_import, "_kunlun_optional_tilelang", False):
@@ -357,17 +321,6 @@ def _patch_flashinfer_optional_symbols() -> None:
     symbols = [
         ("flashinfer.prefill", "cudnn_batch_prefill_with_kv_cache"),
         ("flashinfer.gemm", "mm_M1_16_K7168_N256"),
-        # 0.5.23 added the mxint4 MoE scheme, whose module-level
-        # `if is_flashinfer_available():` block imports this. The image's
-        # flashinfer predates it, so the ImportError propagates out of
-        # `compressed_tensors_w4a4_mxint4_moe` and takes down every module that
-        # transitively imports the compressed-tensors scheme registry --
-        # measured with resolve_jit_targets.py: GONE=17, all of them this one
-        # cause, including `sglang.srt.layers.moe.topk.grouped_topk`,
-        # `sglang.srt.mem_cache.allocation.assign_req_to_token_pool` and
-        # `sglang.srt.speculative.dflash_utils.top_{k,p}_renorm_prob`, so the
-        # plugin's registrations on them installed on nothing.
-        ("flashinfer.fused_moe", "trtllm_mxint4_block_scale_moe"),
     ]
     for module_path, symbol_name in symbols:
         try:
@@ -569,7 +522,7 @@ def _provide_flash_mla_interface_if_unusable() -> None:
             importlib.import_module("flash_mla")
             return  # the real wheel works; let upstream use it
         except Exception as exc:
-            logger.debug(
+            logger.info(
                 "Kunlun: flash_mla wheel unusable (%s: %s); stubbing %s",
                 type(exc).__name__,
                 str(exc)[:120],
@@ -620,22 +573,7 @@ def _kunlun_pre_shim() -> None:
         return
 
     try:
-        _mute_xpytorch_absent_rewrite_targets()
-    except Exception:
-        pass
-
-    try:
         _patch_optional_tilelang_import()
-    except Exception:
-        pass
-
-    # 0.5.23's function-call registry imports Kimi-K3's structural tags
-    # unconditionally, and those need xgrammar >= 0.2 names. Backfill them
-    # before sglang's import reaches that module.
-    try:
-        from sglang_kunlun.bootstrap import xgrammar_structural_tag_shim
-
-        xgrammar_structural_tag_shim.install()
     except Exception:
         pass
 
@@ -663,19 +601,9 @@ def _kunlun_pre_shim() -> None:
     # （实测 D 节点在 tokenizer/HTTP 进程里 `ModuleNotFoundError: No module
     #  named 'deep_gemm'`，整个服务起不来）。这里补一刀兜底。
     try:
-        _shim_blake3_if_missing()
-    except Exception:
-        pass
-
-    try:
-        _shim_triton_jit_compat()
-    except Exception:
-        pass
-
-    try:
         _stub_deep_gemm_if_missing()
     except Exception:
-        logger.warning("Kunlun: failed to install deep_gemm fallback stub", exc_info=True)
+        logger.warning("Kunlun: deep_gemm 兜底 stub 安装失败", exc_info=True)
 
     try:
         _patch_torch_cuda_symm_mem_apis()
@@ -804,73 +732,8 @@ def _stub_deep_gemm_if_missing() -> None:
         return
     if importlib.util.find_spec("deep_gemm") is not None:
         return
-    logger.debug(
-        "Kunlun: deep_gemm not installed; installing empty stub for bare upstream imports."
+    logger.info(
+        "Kunlun: deep_gemm 未安装；安装空 stub 以通过上游 "
+        "`if is_cuda(): import deep_gemm` 这类裸 import。"
     )
     _install_import_stub(("deep_gemm",))
-
-
-def _shim_blake3_if_missing() -> None:
-    """Install a 256-bit hashlib.blake2b fallback when blake3 wheel is absent."""
-    import hashlib
-    import importlib.machinery
-    import importlib.util
-    import sys
-    import types
-
-    if "blake3" in sys.modules or importlib.util.find_spec("blake3") is not None:
-        return
-
-    class _Blake3Fallback:
-        def __init__(self, data: bytes = b"") -> None:
-            self._h = hashlib.blake2b(digest_size=32)
-            if data:
-                self._h.update(data)
-
-        def update(self, data: bytes):
-            self._h.update(data)
-            return self
-
-        def digest(self) -> bytes:
-            return self._h.digest()
-
-        def hexdigest(self) -> str:
-            return self._h.hexdigest()
-
-        def copy(self) -> "_Blake3Fallback":
-            clone = _Blake3Fallback()
-            clone._h = self._h.copy()
-            return clone
-
-    mod = types.ModuleType("blake3")
-    mod.__spec__ = importlib.machinery.ModuleSpec("blake3", None)
-    mod.blake3 = _Blake3Fallback  # type: ignore[attr-defined]
-    mod._kunlun_fallback = True  # type: ignore[attr-defined]
-    sys.modules["blake3"] = mod
-    logger.debug("Kunlun: blake3 wheel not installed; using 256-bit blake2b fallback.")
-
-
-def _shim_triton_jit_compat() -> None:
-    """Drop Triton 3.2+ decorator kwargs when running on Triton < 3.2."""
-    import inspect
-
-    import triton
-
-    orig_jit = getattr(triton, "jit", None)
-    if orig_jit is None or getattr(orig_jit, "_kunlun_compat", False):
-        return
-    try:
-        params = inspect.signature(orig_jit).parameters
-    except (TypeError, ValueError):
-        return
-    if "do_not_specialize_on_alignment" in params:
-        return
-
-    def _jit_compat(fn=None, **kwargs):
-        kwargs.pop("do_not_specialize_on_alignment", None)
-        if fn is not None:
-            return orig_jit(fn, **kwargs)
-        return orig_jit(**kwargs)
-
-    _jit_compat._kunlun_compat = True  # type: ignore[attr-defined]
-    triton.jit = _jit_compat

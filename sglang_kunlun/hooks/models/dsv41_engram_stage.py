@@ -9,6 +9,7 @@ from typing import List, Optional, Tuple
 import torch
 
 from sglang.srt.arg_groups.engram_config import EngramPlacement, EngramReplication
+from sglang.srt.environ import envs
 from sglang.srt.plugins.hook_registry import HookType, plugin_hook
 from sglang.srt.runtime_context import get_exec
 from sglang.srt.utils import log_info_on_rank0
@@ -43,7 +44,16 @@ def _stage_enabled() -> bool:
         "no",
     ):
         return False
-    return host_engram_replication() in ("shared", "per_node")
+    try:
+        cfg = get_exec().offload.engram_config
+    except Exception:
+        return False
+    if cfg is None:
+        return False
+    return (
+        cfg.placement == EngramPlacement.CPU
+        and cfg.replication == EngramReplication.PER_NODE
+    )
 
 
 class EngramHostStager:

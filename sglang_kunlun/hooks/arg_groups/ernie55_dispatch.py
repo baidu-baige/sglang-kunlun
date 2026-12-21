@@ -19,7 +19,7 @@ class _DispatchRelaxedView:
     Every other attribute resolves against the wrapped config.
     """
 
-    __slots__ = ("_inner",)
+    __slots__ = ("_inner", "moe_a2a_backend")
     enable_eplb = False
     ep_num_redundant_experts = 0
     init_expert_location = "trivial"
@@ -27,6 +27,13 @@ class _DispatchRelaxedView:
     def __init__(self, inner):
         """Wrap ``inner``; it is only read, never modified."""
         self._inner = inner
+        # 1.0 rejects ``--moe-a2a-backend megamoe`` here because the upstream
+        # MegaMoE kernel hardcodes SwiGLU while these experts use SiTU. The
+        # Kunlun hydray ``int8_int4_mega_moe`` path serves SiTU (see
+        # ``hooks/layers/moe``), so hide the choice from this check only.
+        self.moe_a2a_backend = (
+            "none" if inner.moe_a2a_backend == "megamoe" else inner.moe_a2a_backend
+        )
 
     def __getattr__(self, name):
         """Resolve everything else on the wrapped config."""
