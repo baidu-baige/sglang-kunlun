@@ -1245,14 +1245,10 @@ def _get_topk_ragged(
     token_nums, _, _ = q_fp8.shape
     device = q_fp8.device
 
-    # Check if we need to chunk to avoid OOM
-    # 0.5.23 moved this off the instance onto `mqa_logits_should_chunk`
-    # (`layers/attention/mqa_logits_utils.py:71`), with the free-memory budget
-    # behind a callable so the host sync only happens when the static gate
-    # passes -- the same behaviour the 0.5.19 method had inline.
+    # Keep the effective byte budget returned by SGLang for sizing query chunks.
     max_k = int(indexer_seq_lens_cpu.max().item())
     # Size MQA logits chunking by max_k to match the (q_offset, max_k) buffer layout.
-    need_chunk, _ = mqa_logits_should_chunk(
+    need_chunk, logits_budget_bytes = mqa_logits_should_chunk(
         num_rows=q_offset,
         num_cols=max_k,
         get_budget_bytes=lambda: indexer._get_mqa_logits_budget_bytes(device),
@@ -1322,10 +1318,8 @@ def _get_topk_ragged(
     # with the query chunk size, which handed each query chunk only a
     # ``max_rows``-wide slice of K. On a 24k-token prompt that limited the indexer
     # to the first ~3k tokens of the document and the answers silently degraded.
-    max_k = int(indexer_seq_lens_cpu.max().item())
     bytes_per_row = max_k * 4  # float32 logits
-    # Reserve 50% of free memory for logits
-    max_rows = max(1, int((free_mem * 0.5) // max(bytes_per_row, 1)))
+    max_rows = max(1, logits_budget_bytes // max(bytes_per_row, 1))
     max_rows = min(max_rows, q_offset)
 
     page_table_1 = metadata.get_page_table_1()

@@ -645,9 +645,14 @@ def ernie55_expert_location_model_config_kunlun(original_fn, model_config):
 # it.
 # ---------------------------------------------------------------------------
 def _ernie_mla_forward_bcg_impl(
-    original, self, positions, hidden_states, forward_batch, zero_allocator, out
+    original, self, positions, hidden_states, zero_allocator, out
 ):
-    out.copy_(original(self, positions, hidden_states, forward_batch, zero_allocator))
+    from sglang.srt.model_executor.runner_utils.forward_batch import get_forward_batch
+
+    # Eager callbacks retain their capture arguments, not the current request.
+    out.copy_(
+        original(self, positions, hidden_states, get_forward_batch(), zero_allocator)
+    )
 
 
 _ernie_mla_forward_eager = None
@@ -667,17 +672,16 @@ def _get_ernie_mla_forward_eager():
 def _bcg_mla_output_buffer(self, hidden_states):
     """The layer's output buffer, kept outside the graph pool.
 
-    Only the newest row count is retained: a long-lived process would otherwise
-    keep one activation-sized buffer per row count it ever saw, per layer.
+    Keep one owner per captured layout. Replay callbacks hold non-owning tensor
+    aliases, so capturing another bucket must not release the old storage.
     """
     cache = getattr(self, "_bcg_mla_out_cache", None)
     if cache is None:
         cache = self._bcg_mla_out_cache = {}
-    key = (int(hidden_states.shape[0]), hidden_states.dtype, str(hidden_states.device))
+    key = (tuple(hidden_states.shape), hidden_states.dtype, hidden_states.device)
     buf = cache.get(key)
     if buf is None:
         buf = torch.empty_like(hidden_states)
-        cache.clear()
         cache[key] = buf
     return buf
 
@@ -723,7 +727,6 @@ def ernie_mla_forward_bcg_kunlun(
             self,
             positions,
             hidden_states,
-            forward_batch,
             zero_allocator,
             out,
         )

@@ -360,10 +360,11 @@ def _compressor_runs_eager() -> bool:
     return getattr(parallel, "attn_dp_size", 1) > 1
 
 
-def _forward_core_compressor_impl(
-    original_fn, self, x, forward_batch, layer_id, compressor
-):
-    return original_fn(self, x, forward_batch, layer_id, compressor)
+def _forward_core_compressor_impl(original_fn, self, x, layer_id, compressor):
+    from sglang.srt.model_executor.runner_utils.forward_batch import get_forward_batch
+
+    # The compact plan and the compressor must use the same replay batch.
+    return original_fn(self, x, get_forward_batch(), layer_id, compressor)
 
 
 # The eager-break form of the compressor call (see the hook below).
@@ -405,9 +406,7 @@ def forward_core_compressor_kunlun(
     """
     if not _compressor_runs_eager():
         return original_fn(self, x, forward_batch, layer_id, compressor)
-    return _eager_forward_core_compressor(
-        original_fn, self, x, forward_batch, layer_id, compressor
-    )
+    return _eager_forward_core_compressor(original_fn, self, x, layer_id, compressor)
 
 
 @plugin_hook(

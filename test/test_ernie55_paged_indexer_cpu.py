@@ -28,6 +28,76 @@ def load_functions(path, names, **globals_):
     return SimpleNamespace(**namespace)
 
 
+class RaggedLogitsBudgetTest(unittest.TestCase):
+    def test_chunks_query_rows_within_budget_without_shortening_keys(self):
+        seq_len = torch.tensor([8], dtype=torch.int32)
+        cu_q = torch.tensor([[0, 5]], dtype=torch.int32)
+        cu_k = torch.tensor([[0, 8]], dtype=torch.int32)
+        page_table = torch.arange(8, dtype=torch.int32)[None]
+        causal_lengths = torch.arange(4, 9, dtype=torch.int32)
+        metadata = SimpleNamespace(
+            get_page_table_64=lambda: page_table[:, :1],
+            get_page_table_1=lambda: page_table,
+            get_indexer_seq_len_cpu=lambda: seq_len,
+            get_indexer_seq_len=lambda: seq_len,
+            get_indexer_kvcache_range=lambda: (
+                torch.zeros_like(causal_lengths), causal_lengths
+            ),
+            get_seqlens_expanded=lambda: causal_lengths,
+            topk_lengths=lambda lengths: lengths,
+            get_token_to_batch_idx=lambda: torch.zeros_like(causal_lengths),
+            get_cu_seqlens_q=lambda: cu_q,
+            get_cu_seqlens_q_cpu=lambda: cu_q,
+            get_cu_seqlens_k=lambda: cu_k,
+            get_cu_seqlens_k_cpu=lambda: cu_k,
+            topk_window=False,
+        )
+        pool = SimpleNamespace(
+            page_size=64,
+            get_index_k_scale_buffer=lambda **_: (
+                torch.zeros((8, 2), dtype=torch.int8), torch.ones((8, 1))
+            ),
+        )
+        indexer = SimpleNamespace(index_topk=1, _get_mqa_logits_budget_bytes=lambda _: 64)
+        shapes = []
+
+        def compute_logits(**kwargs):
+            shapes.append(tuple(kwargs["logits"].shape))
+            torch.testing.assert_close(kwargs["context_k_lens"][0], cu_k.reshape(-1))
+
+        def transform(**kwargs):
+            kwargs["dst_page_table"][:, 0].copy_(kwargs["lengths"])
+
+        backend = load_functions(
+            ATTENTION / "nsa/kunlun_dsa_indexer.py",
+            {"_get_topk_ragged", "chunk_cu_seqlens"},
+            ForwardBatch=SimpleNamespace,
+            TYPE_CHECKING=False,
+            _IS_HIP=False,
+            get_token_to_kv_pool=lambda: pool,
+            mqa_logits_should_chunk=lambda **kw: (True, kw["get_budget_bytes"]()),
+            kunlun_ops=SimpleNamespace(I8_mqa_logits=compute_logits),
+        )
+        batch = SimpleNamespace(
+            forward_mode=SimpleNamespace(is_extend_without_speculative=lambda: True),
+            seq_lens_cpu=seq_len,
+            extend_seq_lens_cpu=[5],
+        )
+        with (
+            patch.object(torch.ops.xspeedgate_ops, "topk_transform", transform, create=True),
+            patch.object(
+                torch.ops.xspeedgate_ops, "mask_for_I8_mqa_logits",
+                lambda **_: None, create=True,
+            ),
+        ):
+            output = backend._get_topk_ragged(
+                indexer, False, batch, 0, torch.zeros((5, 1, 2), dtype=torch.int8),
+                torch.ones((5, 1)), metadata,
+            )
+        self.assertEqual(shapes, [(2, 8), (2, 8), (1, 8)])
+        torch.testing.assert_close(output[:, 0], causal_lengths)
+
+
 class PagedTopKSelfcheckTest(unittest.TestCase):
     def test_same_call_repair_and_preserves_environment(self):
         for slots, expect_repair in (
