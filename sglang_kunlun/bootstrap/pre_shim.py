@@ -295,7 +295,12 @@ def _disable_xpu_unsupported_argv() -> None:
     # unconditional append broke unrelated commands — `python -m venv` in the
     # container died with "unrecognized arguments: --no-enable-tp-lm-head-all-to-all"
     # (2026-11-17, second regression of the same bug).
-    looks_like_sglang = (
+    # ``sglang_router`` ships in the same image and its argv[0] contains
+    # "sglang" too, but it is a standalone router process that rejects engine
+    # flags. Appending one kills every PD-disaggregation launch with
+    # "unrecognized arguments: --no-enable-tp-lm-head-all-to-all".
+    is_router = "sglang_router" in (sys.argv[0] or "")
+    looks_like_sglang = not is_router and (
         any(arg == "--model-path" or arg.startswith("--model-path=")
             for arg in argv)
         or "sglang" in (sys.argv[0] or "")
