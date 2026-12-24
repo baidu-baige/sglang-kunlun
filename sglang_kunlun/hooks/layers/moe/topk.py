@@ -611,7 +611,7 @@ def select_experts_kunlun(
             num_token_shards=num_token_shards,
         )
 
-    topk_ids, topk_weights, _ = _post_process_topk_ids(
+    topk_ids, topk_weights, recorder_topk_ids = _post_process_topk_ids(
         topk_ids=topk_ids,
         topk_weights=topk_weights,
         topk_config=topk_config,
@@ -621,6 +621,9 @@ def select_experts_kunlun(
         expert_location_dispatch_info=expert_location_dispatch_info,
     )
 
-    get_global_expert_distribution_recorder().on_select_experts(topk_ids=topk_ids)
+    if recorder_topk_ids is not None:
+        get_global_expert_distribution_recorder().on_select_experts(
+            topk_ids=recorder_topk_ids
+        )
 
     return StandardTopKOutput(topk_weights, topk_ids, router_logits)

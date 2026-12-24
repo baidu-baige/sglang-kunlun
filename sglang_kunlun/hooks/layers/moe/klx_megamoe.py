@@ -281,13 +281,42 @@ def build_megamoe_expert_weights(layer) -> bool:
         if layer.w2_weight_scale.data.dim() == 3
         else layer.w2_weight_scale.data
     )
+    l1_scale_fp32 = (w13_sf.to(torch.float32) * w4_scale).contiguous()
+    l2_scale_fp32 = (w2_sf.to(torch.float32) * w4_scale).contiguous()
+
+    # Keep ``megamoe_l1/l2_weights[1]`` backed by the exact same storage as
+    # ``layer.w13/w2_weight_scale.data`` so dynamic EPLB P2P expert migration
+    # (which transfers ``get_moe_weights()`` parameters in-place) updates the
+    # MegaMoE FP32 scales atomically alongside the packed INT4 weights.
+    if isinstance(getattr(layer, "w13_weight_scale", None), torch.nn.Parameter):
+        w13_orig_shape = layer.w13_weight_scale.data.shape
+        if (
+            layer.w13_weight_scale.data.dtype == torch.float32
+            and layer.w13_weight_scale.data.is_contiguous()
+        ):
+            layer.w13_weight_scale.data.copy_(l1_scale_fp32.view(w13_orig_shape))
+        else:
+            layer.w13_weight_scale.data = l1_scale_fp32.view(w13_orig_shape).contiguous()
+        l1_scale_fp32 = layer.w13_weight_scale.data.view(l1_scale_fp32.shape)
+
+    if isinstance(getattr(layer, "w2_weight_scale", None), torch.nn.Parameter):
+        w2_orig_shape = layer.w2_weight_scale.data.shape
+        if (
+            layer.w2_weight_scale.data.dtype == torch.float32
+            and layer.w2_weight_scale.data.is_contiguous()
+        ):
+            layer.w2_weight_scale.data.copy_(l2_scale_fp32.view(w2_orig_shape))
+        else:
+            layer.w2_weight_scale.data = l2_scale_fp32.view(w2_orig_shape).contiguous()
+        l2_scale_fp32 = layer.w2_weight_scale.data.view(l2_scale_fp32.shape)
+
     layer.megamoe_l1_weights = (
         w13.view(torch.int8),
-        (w13_sf.to(torch.float32) * w4_scale).contiguous(),
+        l1_scale_fp32,
     )
     layer.megamoe_l2_weights = (
         layer.w2_weight_packed.data.view(torch.int8),
-        (w2_sf.to(torch.float32) * w4_scale).contiguous(),
+        l2_scale_fp32,
     )
     layer._megamoe_weights_built = True
     layer._mega_moe_weights_built = True
