@@ -12,6 +12,7 @@ from torch import nn
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.plugins.hook_registry import HookType, plugin_hook
 from sglang.srt.utils import get_bool_env_var
+from sglang_kunlun.hooks.models.ernie55 import fused_postmix_rope
 from sglang_kunlun.kernels.kernel_ops import (
     dsv4_mqa_wo_a_einsum_kunlun,
     dsv4_mqa_wo_a_int8_kunlun,
@@ -562,26 +563,41 @@ def mqa_forward_global_head_layout_kunlun(
         if q_global is not None:
             o = o[:, tp_slice, :]
 
-    if upstream._is_npu:
-        # The 0.5.22 rope in-place helper is called ``fused_rope_inplace``
-        # (that is how ``deepseek_v4.py:1404`` calls it); the NPU branch is
-        # unreachable on Kunlun, but the name must point at a symbol that really
-        # exists.
-        upstream.fused_rope_inplace(
-            o[..., -self.qk_rope_head_dim :],
-            None,
-            self.freqs_cis,
-            positions,
-            inverse=True,
-        )
-    else:
-        upstream.fused_rope_inplace(
-            o[..., -self.qk_rope_head_dim :],
-            None,
-            self.freqs_cis,
-            positions=positions,
-            inverse=True,
-        )
+    # Reference order for ERNIE 5.5 HCA: inverse RoPE, then the VHA cross-head
+    # mix. The two commute (the rotation is the same for every head) but the
+    # rounding points differ, so both the fused and the fallback spelling apply
+    # the rope first.
+    has_postmix = getattr(self, "postmix", None) is not None
+    rope_fused = False
+    if has_postmix:
+        fused = fused_postmix_rope(self, o, positions)
+        if fused is not None:
+            o = fused
+            rope_fused = True
+
+    if not rope_fused:
+        if upstream._is_npu:
+            # The 0.5.22 rope in-place helper is called ``fused_rope_inplace``
+            # (that is how ``deepseek_v4.py:1404`` calls it); the NPU branch is
+            # unreachable on Kunlun, but the name must point at a symbol that
+            # really exists.
+            upstream.fused_rope_inplace(
+                o[..., -self.qk_rope_head_dim :],
+                None,
+                self.freqs_cis,
+                positions,
+                inverse=True,
+            )
+        else:
+            upstream.fused_rope_inplace(
+                o[..., -self.qk_rope_head_dim :],
+                None,
+                self.freqs_cis,
+                positions=positions,
+                inverse=True,
+            )
+        if has_postmix:
+            o = self.postmix(o)
 
     o = o.view(o.shape[0], self.n_local_groups, -1)
     wo_a = self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1)

@@ -276,6 +276,12 @@ def prepare_for_draft_extend_kunlun(
     if resolved_plan is not None:
         plan_kwargs["iteration_ids"] = resolved_plan
         plan_kwargs["write_cols"] = write_cols
+    # 0.5.23's iteration-ids KV plan; under a plain (non-unified) allocator it is
+    # an identity pass-through that just carries ``out_cache_loc`` (no translate /
+    # alloc kernel), so thread it through unchanged. If omitted, ``init_new``
+    # builds its own, so passing it is purely to honour the caller's plan.
+    if iteration_ids is not None:
+        plan_kwargs["iteration_ids"] = iteration_ids
     forward_batch = ForwardBatch.init_new(
         batch,
         draft_model_runner,
@@ -615,6 +621,18 @@ def correct_draft_input_hidden(worker, batch_result):
     return corrected
 
 
+def _is_ernie55_draft(self) -> bool:
+    """True when the draft worker's model is ERNIE 5.5 (NextN)."""
+    try:
+        runner = getattr(self, "draft_runner", None) or getattr(
+            self, "draft_model_runner", None
+        )
+        arch = runner.model_config.hf_config.architectures[0]
+        return "Ernie5_5" in arch
+    except Exception:
+        return False
+
+
 @plugin_hook(
     "sglang.srt.speculative.eagle_worker_v2.EagleDraftWorker._draft_extend_for_decode",
     type=HookType.REPLACE,
@@ -626,6 +644,26 @@ def draft_extend_for_decode_kunlun(
     _dh("g0")
     import sglang.srt.speculative.eagle_worker_v2 as upstream
 
+    # This REPLACE is DSV4-C128 production MTP machinery (online_c128_mtp,
+    # swa_page_size). ERNIE 5.5's NextN draft is HCA + MLA, not C128, so route it
+    # to the generic upstream draft-extend instead (matching bmu, which only
+    # force-enables attn init and never reimplemented draft-extend). The REPLACE
+    # wrapper stores the true upstream fn on ``__wrapped__``; the outer attn-init
+    # AROUND is still active here, so the draft forward keeps its init patch.
+    if _is_ernie55_draft(self):
+        import inspect
+
+        upstream_fn = inspect.unwrap(type(self)._draft_extend_for_decode)
+        # Forward only the keyword-only params the genuine upstream accepts:
+        # ``kv_loc_plan`` is a Kunlun-REPLACE-only param (not on upstream), so
+        # pass it only if upstream has it; ``iteration_ids`` is upstream's own.
+        params = inspect.signature(upstream_fn).parameters
+        extra = {}
+        if "iteration_ids" in params:
+            extra["iteration_ids"] = iteration_ids
+        if kv_loc_plan is not None and "kv_loc_plan" in params:
+            extra["kv_loc_plan"] = kv_loc_plan
+        return upstream_fn(self, batch, batch_result, **extra)
     if getattr(self, "draft_runtime", None) is not None:
         self.draft_runtime.note_draft_extend()
     resolved_plan = iteration_ids if iteration_ids is not None else kv_loc_plan

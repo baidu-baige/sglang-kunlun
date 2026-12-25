@@ -7,8 +7,10 @@ Kunlun compressed-attention operator.
 
 from __future__ import annotations
 
-from typing import List, Literal, Optional, Tuple
+from typing import Dict, List, Literal, Optional, Tuple
 
+import contextlib
+import contextvars
 import functools
 import inspect
 import logging
@@ -31,6 +33,7 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context
     is_in_breakable_cuda_graph,
 )
 from sglang.srt.plugins.hook_registry import HookType, plugin_hook
+from sglang.srt.utils import get_bool_env_var
 from sglang_kunlun.kernels import dsv4_mixed_kv
 from sglang_kunlun.kernels.kernel_ops import (
     _dsv4_topk_torch_fallback,
@@ -320,6 +323,60 @@ def _hybrid_trace_before(arguments, layer_id, context):
 def _hybrid_trace_after(record, arguments, rc):
     """No diagnostic synchronization or tensor inspection in production."""
     return None
+
+
+_PREFILL_KV_LENS_CACHE = {}
+
+
+def _seq_lens_i32(forward_batch, batch_size: int, device):
+    """Cast prefill seq_lens to int32 without a replay-time D2D copy.
+
+    torch_xmlir's eager copy kernel fails for a graph-pool ``seq_lens`` slice
+    during non-CP BCG replay (``copy_kernel.cpp`` runtime error), so the replay
+    path copies into a preallocated int32 buffer instead.
+
+    The buffer is refreshed **once per step**, not once per attention call:
+    ``seq_lens`` cannot change inside a forward, and this function runs for every
+    layer.  The runner bumps ``forward_batch._kunlun_seqlens_epoch`` in its
+    per-step replay prep, which is what makes the copy once-per-step; a batch
+    without an epoch copies on every call.
+    """
+    if not is_in_breakable_cuda_graph():
+        return forward_batch.seq_lens[:batch_size].to(torch.int32)
+    key = (str(forward_batch.seq_lens.device), int(batch_size))
+    epoch = getattr(forward_batch, _KUNLUN_SEQLENS_EPOCH_ATTR, None)
+    entry = _PREFILL_KV_LENS_CACHE.get(key)
+    if epoch is None:
+        # No per-step epoch on this batch (callers outside the ERNIE replay
+        # prep): caching under ``None`` would compare equal forever and hand
+        # back a stale mirror, so copy every time instead.
+        return forward_batch.seq_lens[:batch_size].to(torch.int32)
+    if entry is None or entry[1] != epoch:
+        buf = (
+            torch.empty(batch_size, dtype=torch.int32, device=device)
+            if entry is None
+            else entry[0]
+        )
+        buf.copy_(forward_batch.seq_lens[:batch_size])
+        if len(_PREFILL_KV_LENS_CACHE) >= _PREFILL_KV_LENS_CACHE_MAX and key not in _PREFILL_KV_LENS_CACHE:
+            # Bounded: one mirror per (device, batch size) is all the replay
+            # needs, and a long-lived process must not accumulate them.
+            _PREFILL_KV_LENS_CACHE.clear()
+        _PREFILL_KV_LENS_CACHE[key] = (buf, epoch)
+        return buf
+    return entry[0]
+
+
+_PREFILL_KV_LENS_CACHE_MAX = 16
+
+_KUNLUN_SEQLENS_EPOCH_ATTR = "_kunlun_seqlens_epoch"
+_KUNLUN_SEQLENS_EPOCH = [0]
+
+
+def bump_seqlens_epoch(forward_batch) -> None:
+    """Invalidate the per-step int32 seq_lens mirror (see ``_seq_lens_i32``)."""
+    _KUNLUN_SEQLENS_EPOCH[0] += 1
+    setattr(forward_batch, _KUNLUN_SEQLENS_EPOCH_ATTR, _KUNLUN_SEQLENS_EPOCH[0])
 
 
 _KUNLUN_HYBRID_SEQ_LENS_ATTR = "_kunlun_hybrid_seq_lens_i32"
@@ -1289,6 +1346,40 @@ def _as_packed_out(tensor: torch.Tensor, what: str):
     return tensor.contiguous(), tensor
 
 
+_ATTN_OUT_BUF = contextvars.ContextVar("kunlun_attn_out_buf", default=None)
+
+
+@contextlib.contextmanager
+def attention_output_buffer(buf: Optional[torch.Tensor]):
+    """Point the compressed-attention kernel at the caller's output buffer.
+
+    ``deepseek_v4_attention_with_output`` gives the backend no output buffer and
+    then copies the returned tensor home (``output[:T].view(ret.shape).copy_``).
+    Under BCG that body runs as an eager break, so the copy is a real 268 MB D2D
+    ``memcpy_1d`` per HCA layer (~0.29 ms x 43 layers per step) that eager
+    execution does not pay. The kernel writes every output element, so the
+    caller's buffer can be its destination and the copy disappears.
+    """
+    token = _ATTN_OUT_BUF.set(buf)
+    try:
+        yield
+    finally:
+        _ATTN_OUT_BUF.reset(token)
+
+
+def _take_attention_out_buffer(q_3d: torch.Tensor) -> Optional[torch.Tensor]:
+    """The caller's buffer reshaped to the kernel output, or None."""
+    buf = _ATTN_OUT_BUF.get()
+    if (
+        buf is None
+        or buf.dtype != q_3d.dtype
+        or not buf.is_contiguous()
+        or buf.numel() != q_3d.numel()
+    ):
+        return None
+    return buf.view(q_3d.shape)
+
+
 def _is_graph_extend_mode(forward_mode) -> bool:
     return forward_mode.is_target_verify() or forward_mode.is_draft_extend_v2()
 
@@ -1359,10 +1450,18 @@ def _verify_row_lod_enabled(forward_batch) -> bool:
 
 def _seq_lens_cpu_i32(forward_batch) -> torch.Tensor:
     seq_lens_cpu = forward_batch.seq_lens_cpu
-    if seq_lens_cpu is None:
-        seq_lens_cpu = forward_batch.seq_lens.to("cpu", non_blocking=False)
-        return seq_lens_cpu[: forward_batch.batch_size].to(torch.int32)
-
+    mode = forward_batch.forward_mode
+    bs = forward_batch.batch_size
+    # Graph-replay fb_views pad ``batch_size`` up to the capture bucket; the
+    # real rows are the first ``bs - num_padding`` (eager batches carry no
+    # ``num_padding`` attribute).  Everything below must address real rows
+    # only: the stash holds exactly the raw batch, and comparing against
+    # padded rows would false-positive the debug check.
+    real_bs = bs - getattr(forward_batch, "num_padding", 0)
+    in_decode_verify = (
+        (mode.is_decode_or_idle() or mode.is_target_verify())
+        and not torch.cuda.is_current_stream_capturing()
+    )
     # The pinned ``seq_lens_cpu`` mirror is not refreshed per CUDA-graph replay:
     # ``DecodeCudaGraphRunner`` fills its buffer once with ``seq_len_fill_value``
     # and only the eagle draft runners copy the live lengths in. Under DSPARK the
@@ -1373,25 +1472,210 @@ def _seq_lens_cpu_i32(forward_batch) -> torch.Tensor:
     # the batch object, because the C4 path asks per layer. Capture must not sync,
     # and the extend/prefill runners do refresh their mirror, so both are left on
     # the original path.
-    mode = forward_batch.forward_mode
-    if (
-        (mode.is_decode_or_idle() or mode.is_target_verify())
-        and not torch.cuda.is_current_stream_capturing()
-    ):
+    if in_decode_verify:
         cached = getattr(forward_batch, "_dsv4_host_seq_lens", None)
-        if cached is not None and cached.numel() == forward_batch.batch_size:
+        if cached is not None and cached.numel() == real_bs:
             return cached
-        live = (
-            forward_batch.seq_lens[: forward_batch.batch_size]
-            .to("cpu", non_blocking=False)
-            .to(torch.int32)
-        )
+        # Data source preference for this forward:
+        #   1. the stash -- the accept lengths the previous forward published,
+        #      copied to pinned host memory on the FutureMap's private stream
+        #      before this iteration's compute (see _resolve_lens_prefetch);
+        #   2. a scheduler-mirror snapshot (non-DSPARK paths only);
+        #   3. the synchronous device read (fallback; device-wide drain).
+        # The forward's own ``seq_lens_cpu`` mirror is deliberately NOT a
+        # source here: on the replay path it aliases the runner's process-pool
+        # buffer, which can hold a fill value or an admission-time value
+        # (observed: 256 while the device value was 4, first decode step) --
+        # the same staleness class as the historical accept-length-1.0 bug.
+        live = _consume_stashed_seq_lens(forward_batch, real_bs)
+        if live is None:
+            live = forward_batch.seq_lens[:real_bs].to(
+                "cpu", non_blocking=False
+            ).to(torch.int32)
+        if _ASYNC_LENS_D2H_VERIFY:
+            # Debug: compare the chosen source against a synchronous device
+            # re-read.  Reintroduces the device-wide drain -- debug only.
+            reference = forward_batch.seq_lens[:real_bs].to(
+                "cpu", non_blocking=False
+            ).to(torch.int32)
+            global _async_lens_verify_count
+            if not torch.equal(live.cpu(), reference.cpu()):
+                raise RuntimeError(
+                    "[ASYNC_LENS_D2H_VERIFY] seq_lens mismatch: host="
+                    f"{live.tolist()[:16]} device={reference.tolist()[:16]}"
+                )
+            _async_lens_verify_count += 1
+            if _async_lens_verify_count % 100 == 0:
+                logger.info(
+                    "[ASYNC_LENS_D2H_VERIFY] %d comparisons passed",
+                    _async_lens_verify_count,
+                )
         try:
             forward_batch._dsv4_host_seq_lens = live
         except Exception:  # noqa: BLE001 - slotted batch objects
             pass
         return live
-    return seq_lens_cpu[: forward_batch.batch_size].to(torch.int32)
+    # Prefill/extend: the prefill/extend runners refresh the mirror, so the
+    # host value is fresh here by contract.
+    if seq_lens_cpu is None:
+        # Backstop for the batch shapes that reach this branch without a
+        # mirror: DSPARK's DRAFT_EXTEND_V2 and draft-extend graph replay.
+        return forward_batch.seq_lens[:bs].to(
+            "cpu", non_blocking=False
+        ).to(torch.int32)
+    return seq_lens_cpu[:bs].to(torch.int32)
+
+
+# Decode/verify seq_lens read-back.
+#
+# Under DSPARK the host cannot derive these: accept lengths are produced by
+# the sampling / verify kernels on device, and every host-side copy that
+# exists lags.  The plain ``.to("cpu")`` in ``_seq_lens_cpu_i32`` is a
+# *device-wide* drain on XPU.  Instead, a BEFORE hook on
+# ``FutureMap.resolve_seq_lens_cpu`` -- which runs once per iteration,
+# before resolve/propose -- enqueues the same pinned copy upstream's
+# needs_cpu_seq_lens=True path uses: the map's private D2H stream waits on
+# the publish event, copies ``new_seq_lens_buf`` into
+# ``new_seq_lens_cpu_pinned`` and records our own event.  That copy overlaps
+# the iteration's compute.
+_LENS_STATE: Dict[int, dict] = {}
+# SGLANG_KUNLUN_ASYNC_LENS_D2H=0 restores the synchronous `.to("cpu")` for
+# every decode/verify call.
+_ASYNC_LENS_D2H = get_bool_env_var("SGLANG_KUNLUN_ASYNC_LENS_D2H", "true")
+# SGLANG_KUNLUN_ASYNC_LENS_D2H_VERIFY=1 re-reads the row synchronously and
+# compares the chosen source against the device tensor on every consume
+# (debug only: it reintroduces the device-wide drain).
+_ASYNC_LENS_D2H_VERIFY = get_bool_env_var("SGLANG_KUNLUN_ASYNC_LENS_D2H_VERIFY", "false")
+_async_lens_verify_count = 0
+_lens_warned = set()
+
+
+def _lens_warn_once(key: str, msg: str, *args) -> None:
+    if key not in _lens_warned:
+        _lens_warned.add(key)
+        logger.warning(msg, *args)
+
+
+def _lens_state_for(device_key: int) -> dict:
+    return _LENS_STATE.setdefault(
+        device_key,
+        {
+            "host": None,
+            "pinned": None,
+            "event": None,
+            "indices": None,
+            "stream": None,
+            "fresh": False,
+        },
+    )
+
+
+def _resolve_lens_prefetch(self, batch) -> None:
+    """BEFORE hook on ``FutureMap.resolve_seq_lens_cpu``: enqueue the pinned
+    D2H of the freshly published accept lengths on the map's private stream."""
+    if not _ASYNC_LENS_D2H:
+        return
+    if getattr(self, "needs_cpu_seq_lens", True):
+        return
+    seq_lens = getattr(batch, "seq_lens", None)
+    fi = getattr(getattr(batch, "spec_info", None), "future_indices", None)
+    if seq_lens is None or fi is None or fi.shape[0] == 0:
+        return
+    state = _lens_state_for(seq_lens.device.index or 0)
+    # This iteration must re-arm the stash below or fall back; never let the
+    # previous iteration's values keep looking fresh.
+    state["fresh"] = False
+    try:
+        pinned = getattr(self, "new_seq_lens_cpu_pinned", None)
+        publish_ready = getattr(self, "publish_ready", None)
+        indices = getattr(batch, "req_pool_indices_cpu", None)
+        n = int(fi.shape[0])
+        if (
+            pinned is None
+            or publish_ready is None
+            or indices is None
+            or indices.shape[0] < n
+        ):
+            return
+        dev_module = torch.get_device_module(seq_lens.device.type)
+        stream = getattr(self, "fwd_prepare_d2h_stream", None)
+        if stream is None:
+            stream = state.get("stream")
+            if stream is None:
+                stream = dev_module.Stream()
+                state["stream"] = stream
+        stream.wait_event(publish_ready)
+        with dev_module.stream(stream):
+            pinned.copy_(self.new_seq_lens_buf, non_blocking=True)
+            event = dev_module.Event()
+            event.record(stream)
+        state["indices"] = indices[:n].clone()
+        state["pinned"] = pinned
+        state["event"] = event
+        state["host"] = None
+        state["fresh"] = True
+    except (RuntimeError, AssertionError, TypeError, AttributeError, KeyError) as e:
+        _lens_warn_once("prefetch", "seq_lens prefetch failed: %s", e)
+
+
+def _stash_host_seq_lens(batch, bs: int) -> None:
+    """BEFORE hook on DSPARK ``propose``: record scheduler-mirror lens when
+    one exists (the non-DSPARK ``needs_cpu_seq_lens=True`` path)."""
+    if not _ASYNC_LENS_D2H:
+        return
+    try:
+        device_key = batch.seq_lens.device.index or 0
+        state = _lens_state_for(device_key)
+        mirror = batch.seq_lens_cpu
+        if mirror is not None and mirror.shape[0] >= bs:
+            state["host"] = mirror[:bs].clone()
+            state["pinned"] = None
+            state["event"] = None
+            state["indices"] = None
+            state["fresh"] = True
+            return
+        if state.get("pinned") is not None and state.get("fresh"):
+            return
+        state["fresh"] = False
+        _lens_warn_once(
+            "stash",
+            "seq_lens stash miss: no host source (device_key=%s bs=%d); "
+            "decode lens take the synchronous device read",
+            device_key,
+            bs,
+        )
+    except (RuntimeError, AssertionError, TypeError, AttributeError) as e:
+        _lens_warn_once("stash_err", "host seq_lens stash failed: %s", e)
+
+
+def _consume_stashed_seq_lens(forward_batch, bs: int) -> Optional[torch.Tensor]:
+    """Return the stashed int32 lens, or None when no fresh source exists."""
+    if not _ASYNC_LENS_D2H:
+        return None
+    device_key = forward_batch.seq_lens.device.index or 0
+    state = _LENS_STATE.get(device_key)
+    if state is None or not state.get("fresh"):
+        _lens_warn_once(
+            "consume",
+            "seq_lens stash miss (device_key=%s bs=%d): falling back to the "
+            "synchronous device read",
+            device_key,
+            bs,
+        )
+        return None
+    pinned = state.get("pinned")
+    if pinned is not None:
+        event = state.get("event")
+        if event is not None:
+            event.synchronize()
+        indices = state.get("indices")
+        if indices is None or indices.shape[0] < bs:
+            return None
+        return pinned[indices[:bs]].to(torch.int32)
+    host = state.get("host")
+    if host is None or host.shape[0] < bs:
+        return None
+    return host[:bs].to(torch.int32)
 
 
 def _dsa_prefill_cp_enabled() -> bool:
@@ -2792,6 +3076,7 @@ class KunlunDeepseekV4AttnBackend(DeepseekV4AttnBackend):
         req_pool_indices_repeated: torch.Tensor,
         seq_lens_casual: torch.Tensor,
         max_seq_len: int,
+        widen: bool = True,
     ) -> torch.Tensor:
         """Build the per-row page table through the Kunlun ``page_table_positions`` op.
 
@@ -3082,8 +3367,17 @@ class KunlunDeepseekV4AttnBackend(DeepseekV4AttnBackend):
                 out_loc=out_loc,
                 block_size=dspark_block_size,
             )
+        # The draft block is SWA-only and never reads this table; upstream passes
+        # max_seq_len=page_size for a fixed 1-page placeholder. Widening it to the
+        # live lens makes replay ([T, 2]) disagree with the captured width
+        # ([T, 1]) once a context passes page_size, and the decode graph's
+        # metadata copy_ then fails.
         page_table = self._build_page_table(
-            req_to_token, req_pool_indices_repeated, seq_lens_casual, max_seq_len
+            req_to_token,
+            req_pool_indices_repeated,
+            seq_lens_casual,
+            max_seq_len,
+            widen=False,
         )
         metadata = KunlunDSV4AttnMetadata(
             page_size=self.page_size,
@@ -3172,7 +3466,7 @@ class KunlunDeepseekV4AttnBackend(DeepseekV4AttnBackend):
                 aux = q_lod_cpu, q_lod, kv_lens_cpu, kv_lens
                 self._attention_decode_aux[batch_size] = aux
             q_lod_cpu, q_lod, kv_lens_cpu, kv_lens = aux
-            kv_lens.copy_(forward_batch.seq_lens[:batch_size].to(torch.int32))
+            kv_lens.copy_(_seq_lens_i32(forward_batch, batch_size, device))
             if os.environ.get("DSV4_KUNLUN_DECODE_HOST_KVLEN", "1") == "1":
                 # ``kv_lens_cpu`` previously kept its ``ones`` initial value (only
                 # the device side was backfilled), so
@@ -3464,7 +3758,17 @@ class KunlunDeepseekV4AttnBackend(DeepseekV4AttnBackend):
         # TEMP DEBUG: confirm the Kunlun backend forward is really on the call chain.
         if self.mtp_enabled and forward_batch.forward_mode.is_idle():
             return q.new_empty(q.shape[0], q.shape[1], layer.v_head_dim)
-        assert k is v, "DeepseekV4 shares k and v"
+        # A breakable-graph eager break slices k and v separately before the
+        # call, so `is` fails even though they are one storage. Compare the
+        # data pointer instead; the DSV4 path only reads k.
+        if not (
+            v is None
+            or k is v
+            or (k.data_ptr() == v.data_ptr() and k.shape == v.shape)
+        ):
+            # Not an ``assert``: ``python -O`` strips those, and a call that
+            # splits k/v would then silently attend over the wrong KV.
+            raise ValueError("DeepseekV4 shares k and v")
         if save_kv_cache:
             self.store_cache(layer.layer_id, k, forward_batch)
 
@@ -3705,8 +4009,44 @@ class KunlunDeepseekV4AttnBackend(DeepseekV4AttnBackend):
             ).contiguous()
             effective_ratio = compress_ratio
 
-        out = torch.empty_like(q_3d)
-        max_logits = torch.empty(
+        # Re-express the window/c128 KV in logical (request, position) order so
+        # the vendor compressed_attention kernel sees the same slot layout
+        # regardless of how pages were allocated. Extend prefill only; graph
+        # capture, the SWA-only draft block and CP use their own paths.
+        if (
+            effective_ratio in (1, 128)
+            and forward_batch.forward_mode.is_extend()
+            and not _is_graph_extend_mode(forward_batch.forward_mode)
+            and not self.is_dspark_draft
+            and not cp_prefill
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            win_cache, win_indices, extra_cache, extra_indices = (
+                _logical_compressed_attention_layout(
+                    self.__dict__.setdefault("_ca_logical_state", {}),
+                    forward_batch,
+                    layer.layer_id,
+                    self._match_queries(core.positions_casual, q_3d.shape[0], 0),
+                    q_lod_cpu,
+                    win_cache,
+                    win_indices,
+                    extra_cache,
+                    extra_indices,
+                )
+            )
+
+        # Explicit shape (not ``zeros_like``): ``zeros_like`` keeps the input's
+        # strides, so a strided ``q_3d`` would hand the vendor op a strided
+        # output. When the caller passed its own buffer (see
+        # ``attention_output_buffer``) both this zero-fill and the copy back
+        # into that buffer vanish; otherwise allocate, which also keeps the
+        # kernel's output contiguous and in place.
+        out = _take_attention_out_buffer(q_3d)
+        if out is None:
+            out = torch.zeros(
+                q_3d.shape, dtype=q_3d.dtype, device=q_3d.device
+            )
+        max_logits = torch.zeros(
             (q_3d.shape[0], q_3d.shape[1]),
             dtype=torch.float32,
             device=q_3d.device,
@@ -4645,3 +4985,126 @@ class KunlunDeepseekV4MultiStepBackend(DeepseekV4MultiStepBackend):
 # 0.5.23 上的活代码是 `dsv41_torch_indexer.dense_fp4_indexer_layout_guard`——
 # AROUND `v41_indexer.has_dense_fp4_indexer`，由 `DSV4_LOW_RATIO_INDEX_KCACHE`
 # 决定，不经过这个已删除的 env。
+
+
+def _propose_stash_hook(_self, *args, **kwargs):
+    """BEFORE hook on DSPARK ``propose``: snapshot the scheduler mirror when
+    the non-DSPARK ``needs_cpu_seq_lens=True`` path populated it."""
+    batch = kwargs.get("batch")
+    bs = kwargs.get("bs")
+    if batch is not None and bs is not None:
+        _stash_host_seq_lens(batch, int(bs))
+    return None
+
+
+plugin_hook(
+    "sglang.srt.speculative.dspark_components.dspark_draft."
+    "DraftBlockProposer.propose",
+    type=HookType.BEFORE,
+)(_propose_stash_hook)
+
+
+def _resolve_prefetch_hook(self, *args, **kwargs):
+    """BEFORE hook on ``FutureMap.resolve_seq_lens_cpu(batch)``: prefetch the
+    just-published accept lengths to pinned host memory."""
+    batch = args[0] if args else kwargs.get("batch")
+    if batch is not None:
+        _resolve_lens_prefetch(self, batch)
+    return None
+
+
+plugin_hook(
+    "sglang.srt.managers.overlap_utils.FutureMap.resolve_seq_lens_cpu",
+    type=HookType.BEFORE,
+)(_resolve_prefetch_hook)
+
+
+def _logical_compressed_attention_layout(
+    state,
+    forward_batch,
+    layer_id,
+    positions,
+    q_lod_cpu,
+    win_cache,
+    win_indices,
+    extra_cache,
+    extra_indices,
+):
+    """Re-express the compressed_attention inputs in logical KV order.
+
+    The vendor kernel's result depends on the physical slot values it is given,
+    not only on the rows they point to: two runs whose window/c128 rows are
+    bit-identical but sit on different pages differ in the last ulp. Gathering
+    the rows a forward can reach into a compact buffer ordered by (request,
+    position) makes the kernel see the same layout regardless of allocation.
+    Row 0 of each buffer stays the original slot 0, which the kernel treats as
+    the invalid lane; window lane j of a row is position ``pos - j``.
+
+    The plan is built from the first layer of a forward and reused by the
+    rest, so every layer must share the same window/c128 slot mapping, and all
+    rows of a request must share one c128 index list (ratio 128, not the
+    per-row top-k of ratio 4).
+    """
+    rows, width = win_indices.shape
+    plan = state.get("plan")
+    if (
+        plan is None
+        or state.get("forward_batch") is not forward_batch
+        or layer_id <= state.get("last_layer", -1)
+        or plan["shape"] != (rows, width, tuple(extra_indices.shape))
+    ):
+        dev = win_indices.device
+        lod = q_lod_cpu.to(torch.int64)
+        lens = (lod[1:] - lod[:-1]).to(dev)
+        nreq = lens.numel()
+        starts = lod[:-1].to(dev)
+        row_req = torch.repeat_interleave(torch.arange(nreq, device=dev), lens)
+        pos = positions[:rows].to(torch.int64)
+        win = win_indices.to(torch.int64)
+        p_first = pos[starts]
+        hist = torch.clamp(p_first, max=width - 1)
+        seg = hist + lens
+        base = torch.cumsum(seg, 0) - seg + 1
+        total = int(seg.sum().item()) + 1
+        lo = p_first - hist
+        b_r = base[row_req]
+        lo_r = lo[row_req]
+        src = torch.zeros(total, dtype=torch.int64, device=dev)
+        src[b_r + pos - lo_r] = win[:, 0]
+        lane = torch.arange(1, width, device=dev).unsqueeze(0)
+        hmask = lane <= hist.unsqueeze(1)
+        hidx = base.unsqueeze(1) + hist.unsqueeze(1) - lane
+        src[hidx[hmask]] = win[starts][:, 1:][hmask]
+        j = torch.arange(width, device=dev).unsqueeze(0)
+        rel = pos.unsqueeze(1) - j - lo_r.unsqueeze(1)
+        logical = torch.where(rel >= 0, b_r.unsqueeze(1) + rel, torch.zeros_like(rel))
+        logical = torch.where(win == 0, torch.zeros_like(logical), logical)
+        plan = {
+            "shape": (rows, width, tuple(extra_indices.shape)),
+            "win_src": src,
+            "win_idx": logical.to(win_indices.dtype).contiguous(),
+        }
+        topk = extra_indices.shape[1]
+        if extra_cache.shape[0] > 0 and topk > 0:
+            ext = extra_indices.to(torch.int64)
+            last = lod[1:].to(dev) - 1
+            esrc = torch.cat(
+                (torch.zeros(1, dtype=torch.int64, device=dev), ext[last].reshape(-1))
+            )
+            elog = (
+                1
+                + row_req.unsqueeze(1) * topk
+                + torch.arange(topk, device=dev).unsqueeze(0)
+            )
+            elog = torch.where(ext == 0, torch.zeros_like(elog), elog)
+            plan["extra_src"] = esrc
+            plan["extra_idx"] = elog.to(extra_indices.dtype).contiguous()
+        state["plan"] = plan
+        state["forward_batch"] = forward_batch
+    state["last_layer"] = layer_id
+    win_cache = win_cache.index_select(0, plan["win_src"])
+    win_indices = plan["win_idx"]
+    if "extra_src" in plan:
+        extra_cache = extra_cache.index_select(0, plan["extra_src"])
+        extra_indices = plan["extra_idx"]
+    return win_cache, win_indices, extra_cache, extra_indices

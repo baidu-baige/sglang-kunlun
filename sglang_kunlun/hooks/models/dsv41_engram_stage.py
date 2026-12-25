@@ -9,6 +9,7 @@ from typing import List, Optional, Tuple
 import torch
 
 from sglang.srt.arg_groups.engram_config import EngramPlacement, EngramReplication
+from sglang.srt.environ import envs
 from sglang.srt.plugins.hook_registry import HookType, plugin_hook
 from sglang.srt.runtime_context import get_exec
 from sglang.srt.utils import log_info_on_rank0
@@ -21,6 +22,18 @@ _DECODE_RUNNER = (
 MODE_DECODE = 0
 MODE_VERIFY = 1
 MM_PAD_SHIFT_VALUE = 1_000_000
+
+
+def host_engram_replication() -> Optional[str]:
+    """Return the configured CPU table layout for either SGLang API."""
+    legacy = getattr(envs, "SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE", None)
+    if legacy is not None:
+        return envs.SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT.get() if legacy.get() else None
+
+    from sglang.srt.runtime_context import get_exec
+
+    config = get_exec().offload.engram_config
+    return config.replication if config is not None and config.placement == "cpu" else None
 
 
 def _stage_enabled() -> bool:
@@ -67,6 +80,16 @@ class EngramHostStager:
         self._dev_rows_alt: List[torch.Tensor] = []
         self._dev_scales_alt: List[torch.Tensor] = []
         self._row_gen: List[int] = []
+        # Packed host layout (`SGLANG_KUNLUN_ENGRAM_PACKED`): each row is
+        # `[dim int8 | one bf16 scale]` interleaved, so one `index_select` per
+        # chunk replaces the weight+scale pair.  Same ping-pong contract.
+        self._packed = False
+        self._packed_stride = 0
+        self._packed_tables: List[torch.Tensor] = []
+        self._pin_packed: List[torch.Tensor] = []
+        self._pin_packed_alt: List[torch.Tensor] = []
+        self._dev_packed: List[torch.Tensor] = []
+        self._dev_packed_alt: List[torch.Tensor] = []
         self._device_dequant = os.environ.get(
             "SGLANG_KUNLUN_ENGRAM_STAGE_DEVICE_DEQUANT", "1"
         ).strip().lower() not in ("0", "false", "no")
@@ -142,6 +165,17 @@ class EngramHostStager:
         pingpong = os.environ.get(
             "SGLANG_KUNLUN_ENGRAM_STAGE_PINGPONG", "1"
         ).strip().lower() not in ("0", "false", "no")
+        # Packed tables stage with one random stream per row; all engram layers
+        # must agree on the layout and stride or every layer keeps the old path.
+        strides = [
+            int(getattr(embed, "_packed_stride", 0)) for _, embed in self._layers
+        ]
+        self._packed = bool(strides) and strides[0] > 0 and len(set(strides)) == 1
+        if self._packed and strides[0] != self._dim + 2:
+            self._packed = False
+        self._packed_stride = strides[0] if self._packed else 0
+        if self._packed:
+            self._packed_tables = [embed._packed_rows for _, embed in self._layers]
         for _ in self._layers:
             self._stage.append(
                 torch.zeros(rows, self._dim, dtype=torch.bfloat16, device=device)
@@ -179,6 +213,24 @@ class EngramHostStager:
                 self._pin_scales_alt.append(self._pin_scales[-1])
                 self._dev_rows_alt.append(self._dev_rows[-1])
                 self._dev_scales_alt.append(self._dev_scales[-1])
+            if self._packed:
+                stride = self._packed_stride
+                self._pin_packed.append(
+                    torch.zeros(rows, stride, dtype=torch.int8).pin_memory()
+                )
+                self._pin_packed_alt.append(
+                    self._pin_packed[-1]
+                    if not pingpong
+                    else torch.zeros(rows, stride, dtype=torch.int8).pin_memory()
+                )
+                self._dev_packed.append(
+                    torch.zeros(rows, stride, dtype=torch.int8, device=device)
+                )
+                self._dev_packed_alt.append(
+                    self._dev_packed[-1]
+                    if not pingpong
+                    else torch.zeros(rows, stride, dtype=torch.int8, device=device)
+                )
             self._row_gen.append(0)
         self._max_rows = rows
         self._ready = True
@@ -240,6 +292,9 @@ class EngramHostStager:
         rows = ids_host.shape[0] * self._cols
         if rows == 0 or rows > self._max_rows:
             return False
+        if self._device_dequant and self._stage_all_on_device(ids_host, rows):
+            self._prepared_tokens = num_tokens
+            return True
         for slot, (hidx, embed) in enumerate(self._layers):
             flat = ids_host[:, hidx, :].reshape(-1)
             if self._device_dequant and self._stage_on_device(slot, embed, flat):
@@ -299,6 +354,139 @@ class EngramHostStager:
             dev_rows.to(torch.bfloat16), dev_scales, out=self._stage[slot][:n]
         )
         return True
+
+    def _stage_all_on_device(self, ids_host: torch.Tensor, rows: int) -> bool:
+        """Fill every engram layer's stage from one gather submission.
+
+        Both layers' chunks are submitted up front, but they are consumed in
+        layer order: once layer 1's chunks are in, its H2D + dequant are issued
+        immediately while the workers keep gathering layer 2.  Packed tables
+        gather each chunk with one ``index_select`` instead of the weight+scale
+        pair.
+
+        Returns:
+            True when every stage slot was filled.  False means no buffer was
+            touched and the caller must fall back to the per-layer path.
+        """
+        # Validate first: a False return must leave the ping-pong state alone.
+        for _, embed in self._layers:
+            scale = getattr(embed, "weight_scale", None)
+            weight = embed.weight.data
+            if scale is None:
+                return False
+            if weight.dtype is not torch.int8 or scale.dtype is not torch.bfloat16:
+                return False
+            if weight.device.type != "cpu" or scale.device.type != "cpu":
+                return False
+        if rows > self._max_rows:
+            return False
+        packed = self._packed
+        if packed and any(
+            getattr(embed, "_packed_stride", 0) != self._packed_stride
+            for _, embed in self._layers
+        ):
+            return False
+
+        gens: List[int] = []
+        pins = []
+        layer_jobs = []
+        threads = self._gather_threads if rows >= 256 * self._gather_threads else 1
+        bounds = [
+            (i * rows // threads, (i + 1) * rows // threads)
+            for i in range(threads)
+        ]
+        for slot, (hidx, embed) in enumerate(self._layers):
+            flat = ids_host[:, hidx, :].reshape(-1)
+            idx = flat.clamp_(0, embed.weight.shape[0] - 1)
+            gen = self._row_gen[slot]
+            self._row_gen[slot] = gen ^ 1
+            gens.append(gen)
+            if packed:
+                buf = (self._pin_packed if gen == 0 else self._pin_packed_alt)[
+                    slot
+                ][:rows]
+                pins.append((idx, buf))
+            else:
+                buf_w = (self._pin_rows if gen == 0 else self._pin_rows_alt)[slot][
+                    :rows
+                ]
+                buf_s = (
+                    self._pin_scales if gen == 0 else self._pin_scales_alt
+                )[slot][:rows]
+                pins.append((idx, buf_w, buf_s))
+            layer_jobs.append([(slot, lo, hi) for lo, hi in bounds])
+
+        def run(job):
+            """Gather one chunk of one layer into its pinned generation."""
+            slot, lo, hi = job
+            if packed:
+                idx, buf = pins[slot]
+                torch.index_select(
+                    self._packed_tables[slot], 0, idx[lo:hi], out=buf[lo:hi]
+                )
+            else:
+                idx, buf_w, buf_s = pins[slot]
+                part = idx[lo:hi]
+                weight = self._layers[slot][1].weight.data
+                scale = self._layers[slot][1].weight_scale.data
+                torch.index_select(weight, 0, part, out=buf_w[lo:hi])
+                torch.index_select(scale, 0, part, out=buf_s[lo:hi])
+
+        if threads > 1:
+            from sglang_kunlun.hooks.models.dsv41_engram_int8 import _gather_pool
+
+            pool = _gather_pool(threads)
+            futures = [
+                pool.submit(run, job) for jobs in layer_jobs for job in jobs
+            ]
+            offset = 0
+            for slot, jobs in enumerate(layer_jobs):
+                for fut in futures[offset : offset + len(jobs)]:
+                    fut.result()
+                offset += len(jobs)
+                self._issue_layer_h2d(slot, gens[slot], rows, pins)
+        else:
+            for slot, jobs in enumerate(layer_jobs):
+                for job in jobs:
+                    run(job)
+                self._issue_layer_h2d(slot, gens[slot], rows, pins)
+        return True
+
+    def _issue_layer_h2d(self, slot: int, gen: int, rows: int, pins) -> None:
+        """Async H2D of one layer's pinned generation + device dequant.
+
+        Issued on the current stream; stream order puts it before the graph
+        replay, and issuing it before the next layer's gather finishes lets the
+        DMA fly under that gather.
+        """
+        n = rows
+        if self._packed:
+            buf = (self._pin_packed if gen == 0 else self._pin_packed_alt)[slot][:n]
+            dev = (self._dev_packed if gen == 0 else self._dev_packed_alt)[slot][:n]
+            dev.copy_(buf, non_blocking=True)
+            scales = dev.view(torch.bfloat16)[
+                :, self._dim // 2 : self._dim // 2 + 1
+            ]
+            torch.mul(
+                dev[:, : self._dim].to(torch.bfloat16),
+                scales,
+                out=self._stage[slot][:n],
+            )
+        else:
+            idx, buf_w, buf_s = pins[slot]
+            dev_rows = (self._dev_rows if gen == 0 else self._dev_rows_alt)[slot][
+                :n
+            ]
+            dev_scales = (
+                self._dev_scales if gen == 0 else self._dev_scales_alt
+            )[slot][:n]
+            dev_rows.copy_(buf_w, non_blocking=True)
+            dev_scales.copy_(buf_s, non_blocking=True)
+            torch.mul(
+                dev_rows.to(torch.bfloat16),
+                dev_scales,
+                out=self._stage[slot][:n],
+            )
 
     def _hash_without_commit(
         self, forward_batch, kmode: int, block: int

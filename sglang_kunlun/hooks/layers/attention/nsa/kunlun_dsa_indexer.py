@@ -32,7 +32,33 @@ import torch
 import kunlun_ops
 from einops import rearrange
 
+from sglang.srt.environ import envs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
+
+_TOPK_CHUNK_ROWS = int(os.environ.get("ERNIE55_INDEXER_TOPK_CHUNK_ROWS") or "0")
+_SCALE_CHUNK_ROWS = int(os.environ.get("ERNIE55_GATHER_SCALE_CHUNK") or "8")
+_DIRECT_TOPK = os.environ.get("ERNIE55_INDEXER_DIRECT_TOPK", "1") == "1"
+
+# Feed the paged-mqa-logits op the index-K pool in place instead of a contiguous
+# copy. On by default; ERNIE55_INDEXER_DIRECT_K=0 falls back to the copy. See
+# the comment at the direct_key gate in _get_topk_paged.
+_INDEXER_DIRECT_K = os.environ.get("ERNIE55_INDEXER_DIRECT_K", "1") != "0"
+_DIRECT_K_LOGGED = False
+# Apply the int8-q 1/127 to the per-head weights instead of the context-wide
+# k_scale. On by default; ERNIE55_FOLD_Q127_INTO_WEIGHTS=0 restores the old form.
+_FOLD_Q127 = os.environ.get("ERNIE55_FOLD_Q127_INTO_WEIGHTS", "1") != "0"
+
+
+def paged_topk_chunk_rows() -> int:
+    """Return the configured row limit when fused paged TopK is enabled."""
+    if _TOPK_CHUNK_ROWS < 0:
+        raise ValueError("ERNIE55_INDEXER_TOPK_CHUNK_ROWS must be non-negative")
+    if not envs.SGLANG_DSA_FUSE_TOPK.get():
+        return 0
+    if os.environ.get("ERNIE55_FUSED_PAGED_TOPK", "1") == "0":
+        return 0
+    return _TOPK_CHUNK_ROWS
+
 
 # Experimental DSA prefix attention-sink: number of leading positions to pin
 # into the selected top-k, and the additive logit boost that guarantees it.
@@ -294,7 +320,12 @@ def rotate_activation(x: torch.Tensor) -> torch.Tensor:
     # longer needs the fp16->bf16->fp16 round trip this function used to pay on
     # every indexer call of every layer of every step. `SGLANG_KUNLUN_HADAMARD_FP16=0`
     # restores the bf16 butterfly kernel for an A/B.
-    if os.environ.get("SGLANG_KUNLUN_HADAMARD_FP16", "1") not in ("", "0"):
+    # ERNIE 5.5 accuracy parity: the validated 0.5.23 baseline ran the
+    # XSpeedGate hadamard kernel for both half dtypes (it registers fp16 and
+    # bf16), and the DSA indexer logits/topk selection was validated against
+    # exactly that rounding. The dsv41 matmul path below computes the same
+    # transform with different fp16 accumulation order; keep it opt-in.
+    if os.environ.get("SGLANG_KUNLUN_HADAMARD_MATMUL", "0") == "1":
         import kunlun_ops
 
         # One matrix per (device, dtype, size), reused for every layer and step.
@@ -315,9 +346,9 @@ def rotate_activation(x: torch.Tensor) -> torch.Tensor:
         kunlun_ops.matmul(x2d, matrix, out, False, True, 1.0, 0.0)
         return out.reshape(shape)
 
-    out_dtype = x.dtype
-    x = x.to(torch.bfloat16)
-    return xspeedgate_hadamard_transform(x, hidden_size**-0.5).to(out_dtype)
+    # Default: the baseline's XSpeedGate kernel, native dtype, no casts.
+    assert x.dtype in (torch.bfloat16, torch.float16), x.dtype
+    return xspeedgate_hadamard_transform(x, hidden_size**-0.5)
 
 
 def chunk_cu_seqlens(
@@ -445,6 +476,27 @@ def _require_continuous_index_k(pool, where: str) -> None:
         "onto get_index_k_scale_buffer()/IndexKeyCache.get_k_and_scale() "
         "before using DSA ragged prefill or CP prefill on this build."
     )
+
+
+def _index_k_continuous(pool, layer_id, seq_len, page_indices):
+    """Gather unpooled INT8 index-K and raw FP32 absmax bytes per token."""
+    if getattr(pool, "use_fp4_indexer", False) or getattr(pool, "index_kpool", 1) != 1:
+        raise NotImplementedError("Native gather requires unpooled INT8 index keys")
+    head = pool.index_head_dim
+    if head // pool.quant_block_size != 1:
+        raise NotImplementedError("Native gather requires one FP32 absmax per token")
+    size = pool.index_page_size
+    buf = pool.get_index_k_with_scale_buffer(layer_id).view(torch.int8)
+    if buf.shape[1] != size * (head + 4):
+        raise NotImplementedError("Index-K page layout differs from validated contract")
+    pages = page_indices[: (seq_len + size - 1) // size].to(torch.int64).contiguous()
+    key = torch.empty((seq_len, head), dtype=torch.int8, device=buf.device)
+    scale = torch.empty((seq_len, 4), dtype=torch.int8, device=buf.device)
+    # Keep scale as raw FP32 bytes; downstream applies its existing scaling.
+    torch.ops.xspeedgate_ops.gather_index_k_scale_prefix_into(
+        buf, pages, seq_len, key, scale, size
+    )
+    return key, scale
 
 
 def _align_rows_to_q(tensor, extend_lens: List[int], q_offset: int):
@@ -613,6 +665,11 @@ def _get_topk_paged(
     kv_cache_fp8 = get_token_to_kv_pool().get_index_k_with_scale_buffer(
         layer_id=layer_id
     )
+    # sglang 1.0's index-K pool allocates uint8; every consumer here (the
+    # paged-mqa op, gather_paged_scale) wants int8 (Char). Reinterpret, do not
+    # convert -- the bytes are already int8 codes.
+    if kv_cache_fp8.dtype == torch.uint8:
+        kv_cache_fp8 = kv_cache_fp8.view(torch.int8)
 
     block_kv = 64
     num_heads_kv = 1
@@ -709,6 +766,12 @@ def _get_topk_paged(
     # strided-K path that the ``.contiguous()`` above used to defeat. Prefill,
     # which enters through the ragged host function, runs
     # ``<.., false, false, true, false>`` on both versions.
+    # The ernie chunked-TopK dispatch below consumes the *raw* per-draft-token
+    # rows (q_fp8 has one row per draft token); the dsv41 draft fold below
+    # rewrites block_tables/seqlens to per-request rows, so keep both.
+    raw_block_tables = block_tables
+    raw_seqlens_32 = seqlens_32
+    raw_seqlens_32_cpu = seqlens_32_cpu
     bs = int(getattr(forward_batch, "batch_size", 0) or 0)
     num_draft = (block_tables.shape[0] // bs) if bs else 1
     # Eager metadata stores one extend width per request (``[K] * bs``),
@@ -771,17 +834,95 @@ def _get_topk_paged(
     # consumer-side measurement says the strided layout is fine.
     k_fp8 = kv_cache_fp8[:, : page_size * head_dim].view(
         kv_cache_fp8.shape[0], block_kv, num_heads_kv, head_dim
-    ).to(torch.int8)
-    
-    k_scale = torch.ops.xspeedgate_ops.gather_paged_scale(
-        kv_cache=kv_cache_fp8,
-        block_tables=block_tables,
-        page_size=page_size,
-        head_dim=head_dim,
-        max_seq_len=max_seq_len,
-        scale_offset=page_size * head_dim,
-        context_lens=seqlens_32,
     )
+    if k_fp8.dtype != torch.int8:
+        k_fp8 = k_fp8.to(torch.int8)
+    # Otherwise the view stays strided on purpose: ERNIE55_INDEXER_DIRECT_K=1
+    # (default) hands the strided page axis straight to the op (index_k below);
+    # =0 restores the contiguous copy.
+    
+    # The deployed native API accepts a strided page axis; avoid copying the
+    # whole index-K pool on every decode. Keep the packed fallback outside the
+    # independently validated INT8-query / packed-inner-dim contract.
+    #
+    # KUNLUN_PERF(ERNIE55 1121): this used to also require ForwardMode.DECODE, but the
+    # DSPARK verify step runs as TARGET_VERIFY (ForwardMode.is_decode() is strictly
+    # == DECODE), so the main decode path always took the copy: k_fp8.contiguous() on
+    # [42232, 64, 1, 128] int8 = 346 MB, once per DSA layer per step. In the decode trace
+    # that is 4.83 ms/step and the top entry of the memory-movement bucket
+    # (strided_slice_copy2d, 206 calls/step, 99% in-graph). The op's contract is the
+    # strided page axis and the int8 dtypes, and k_fp8 is built the same way in every
+    # mode, so the mode had no bearing on it. ERNIE55_INDEXER_DIRECT_K=0 restores the copy.
+    direct_key = (
+        _INDEXER_DIRECT_K
+        and q_fp8.dtype == torch.int8
+        and k_fp8.dtype == torch.int8
+        and k_fp8.stride(3) == 1
+        and k_fp8.stride(2) == head_dim
+        and k_fp8.stride(1) == num_heads_kv * head_dim
+    )
+    global _DIRECT_K_LOGGED
+    if not _DIRECT_K_LOGGED:
+        _DIRECT_K_LOGGED = True
+        print(
+            "[ERNIE55] indexer direct_k=%s mode=%s strides=%s"
+            % (direct_key, forward_batch.forward_mode, tuple(k_fp8.stride())),
+            flush=True,
+        )
+    index_k = k_fp8 if direct_key else k_fp8.contiguous()
+    page_table_1 = metadata.get_page_table_1()
+    configured_rows = paged_topk_chunk_rows()
+    if (
+        configured_rows > 0
+        and metadata.attn_metadata.aligned_graph_topk
+        and page_table_1 is not None
+        and page_table_1.shape == (q_offset, max_seq_len)
+        and q_offset > 0
+        and q_fp8.shape[1] == 1
+        and metadata.topk_transform_method.name == "PAGED"
+        and not metadata.force_unfused_topk
+    ):
+        return _get_topk_paged_chunked(
+            indexer.index_topk, q_fp8, weights, raw_seqlens_32_cpu, raw_seqlens_32,
+            raw_block_tables, page_table_1, metadata, index_k,
+            kv_cache_fp8, page_size, head_dim, configured_rows,
+        )
+
+    # KUNLUN_PERF: gather_paged_scale takes a slow path when a single call carries
+    # more than 8 rows (101.7 us -> 22543.9 us per call under graph replay); that is
+    # the concurrency cliff at 8 -> 9 requests per rank. The op is per-row, so issuing
+    # it in 8-row chunks is bit-exact. Disable with ERNIE55_GATHER_SCALE_CHUNK=0.
+    _gs_chunk = _SCALE_CHUNK_ROWS
+    _gs_rows = block_tables.shape[0]
+    if _gs_chunk > 0 and _gs_rows > _gs_chunk:
+        k_scale = None
+        for start in range(0, _gs_rows, _gs_chunk):
+            end = min(start + _gs_chunk, _gs_rows)
+            part = torch.ops.xspeedgate_ops.gather_paged_scale(
+                kv_cache=kv_cache_fp8,
+                block_tables=block_tables[start:end],
+                page_size=page_size,
+                head_dim=head_dim,
+                max_seq_len=max_seq_len,
+                scale_offset=page_size * head_dim,
+                context_lens=seqlens_32[start:end],
+            )
+            # Release each chunk after copying it on the same stream.
+            # Retaining every chunk until cat duplicates the full scale buffer.
+            if k_scale is None:
+                k_scale = part.new_empty((_gs_rows, *part.shape[1:]))
+            k_scale[start:end].copy_(part)
+            del part
+    else:
+        k_scale = torch.ops.xspeedgate_ops.gather_paged_scale(
+            kv_cache=kv_cache_fp8,
+            block_tables=block_tables,
+            page_size=page_size,
+            head_dim=head_dim,
+            max_seq_len=max_seq_len,
+            scale_offset=page_size * head_dim,
+            context_lens=seqlens_32,
+        )
 
     # The int8 K-side 1/127 correction. 0.5.8 folded it into the gather kernel
     # (``nsa_indexer.py:232-241`` passes
@@ -886,8 +1027,14 @@ def _get_topk_paged(
                 f"provenance={getattr(forward_batch, '_kunlun_draft_meta_provenance', None)})"
             )
 
-    topk_result = _paged_topk_transform(
-        logits, indexer.index_topk, metadata, page_table_index
+    # ke_offset must have one row per score row (q_offset = bs*D draft
+    # tokens); the dsv41 draft fold above rewrote seqlens_32 to per-request
+    # rows, so hand the pre-fold lengths here.
+    topk_result = metadata.topk_transform(
+        logits,
+        indexer.index_topk,
+        ke_offset=raw_seqlens_32 if metadata.topk_window else None,
+        batch_idx_list=page_table_index,
     )
     # Restore possible padding exist in the hidden states.
     if q_offset < q_rows:
@@ -901,6 +1048,87 @@ def _get_topk_paged(
         topk_result = torch.cat([topk_result, padding], dim=0)
     del logits
     return topk_result
+
+
+def _get_topk_paged_chunked(
+    topk, q, weights, lengths_cpu, lengths, block_tables, page_table,
+    metadata, index_k, kv_cache, page_size, head_dim, configured_rows,
+):
+    """Process aligned paged indexer rows without full-batch scale or logits."""
+    # gather_paged_scale wants int8 (Char); the pool hands back uint8 bytes.
+    if kv_cache.dtype == torch.uint8:
+        kv_cache = kv_cache.view(torch.int8)
+    rows, width = page_table.shape
+    chunk_rows = min(rows, configured_rows)
+    workspace = metadata.graph_scores_workspace
+    score_shape = (chunk_rows, q.shape[1], width)
+    if workspace is None:
+        scores = torch.empty(score_shape, dtype=torch.float32, device=q.device)
+    else:
+        if (
+            workspace.device != q.device
+            or workspace.dtype != torch.float32
+            or workspace.shape[0] < chunk_rows
+            or workspace.shape[1:] != score_shape[1:]
+        ):
+            raise RuntimeError(
+                f"VERIFY Scores workspace {tuple(workspace.shape)} "
+                f"({workspace.dtype}, {workspace.device}) cannot serve "
+                f"{score_shape} (float32, {q.device})"
+            )
+        scores = workspace[:chunk_rows]
+    selected = torch.full((q.shape[0], topk), -1, dtype=torch.int32, device=q.device)
+    if q.dtype == torch.int8 and _FOLD_Q127:
+        weights = weights / 127
+    # The chunked entry point already checks the aligned table and score shape.
+    aligned_layout = True
+    eligible_lengths = metadata.paged_topk_lengths(
+        metadata.topk_lengths(lengths), aligned_layout
+    ).to(torch.int32)
+    scale_chunk = _SCALE_CHUNK_ROWS if _SCALE_CHUNK_ROWS > 0 else chunk_rows
+    for start in range(0, rows, chunk_rows):
+        end = min(start + chunk_rows, rows)
+        row_slice = slice(start, end)
+        chunk_scores = scores[:end - start]
+        # Consume each scale tile immediately and keep the scores for one TopK.
+        for scale_start in range(start, end, scale_chunk):
+            scale_end = min(scale_start + scale_chunk, end)
+            scale_rows = slice(scale_start, scale_end)
+            scale = torch.ops.xspeedgate_ops.gather_paged_scale(
+                kv_cache=kv_cache,
+                block_tables=block_tables[scale_rows],
+                page_size=page_size,
+                head_dim=head_dim,
+                max_seq_len=width,
+                scale_offset=page_size * head_dim,
+                context_lens=lengths[scale_rows],
+            )
+            if q.dtype == torch.int8 and not _FOLD_Q127:
+                scale /= 127
+            kunlun_ops.I8_paged_mqa_logits(
+                q=q[scale_rows],
+                fused_kv_cache=[index_k, scale.contiguous()],
+                weights=weights[scale_rows],
+                context_lens=[lengths_cpu[scale_rows], lengths[scale_rows]],
+                block_table=block_tables[scale_rows],
+                max_context_len=width,
+                clean_logits=False,
+                out=chunk_scores[scale_start - start:scale_end - start],
+                use_xfa_boost=False,
+            )
+            del scale
+        flat_scores = chunk_scores.view(end - start, width)
+        if _PREFIX_SINK > 0:
+            flat_scores[:, :min(_PREFIX_SINK, width)] += _PREFIX_SINK_BOOST
+        destination = selected[row_slice]
+        result = metadata.run_paged_topk(
+            flat_scores, eligible_lengths[row_slice], page_table[row_slice],
+            topk, None, aligned_layout=aligned_layout,
+            out=destination if _DIRECT_TOPK else None,
+        )
+        if not _DIRECT_TOPK:
+            destination.copy_(result)
+    return selected
 
 
 def _get_topk_ragged(
@@ -994,7 +1222,8 @@ def _get_topk_ragged(
     if q_fp8.dtype is torch.int8:
         k_scale /= 127
     ks, ke = metadata.get_indexer_kvcache_range()
-    seq_lens_expanded = metadata.get_seqlens_expanded()
+    causal_lengths = metadata.get_seqlens_expanded()
+    seq_lens_expanded = metadata.topk_lengths(causal_lengths)
     token_to_batch_idx = metadata.get_token_to_batch_idx()
     q_offset = ks.shape[0]
     k_offset = k_fp8.shape[0]
@@ -1016,14 +1245,10 @@ def _get_topk_ragged(
     token_nums, _, _ = q_fp8.shape
     device = q_fp8.device
 
-    # Check if we need to chunk to avoid OOM
-    # 0.5.23 moved this off the instance onto `mqa_logits_should_chunk`
-    # (`layers/attention/mqa_logits_utils.py:71`), with the free-memory budget
-    # behind a callable so the host sync only happens when the static gate
-    # passes -- the same behaviour the 0.5.19 method had inline.
+    # Keep the effective byte budget returned by SGLang for sizing query chunks.
     max_k = int(indexer_seq_lens_cpu.max().item())
     # Size MQA logits chunking by max_k to match the (q_offset, max_k) buffer layout.
-    need_chunk, _ = mqa_logits_should_chunk(
+    need_chunk, logits_budget_bytes = mqa_logits_should_chunk(
         num_rows=q_offset,
         num_cols=max_k,
         get_budget_bytes=lambda: indexer._get_mqa_logits_budget_bytes(device),
@@ -1050,10 +1275,10 @@ def _get_topk_ragged(
         )
 
         # Mask logits outside causal range [0, ke_local) per token.
-        # In max_k layout each batch's K starts from column 0, so
-        # ks_local = 0 for all tokens and ke_local = seq_lens_expanded.
+        # The mask kernel requires a nonempty causal interval. Only top-k
+        # selection uses the shortened prefix, which can have length zero.
         ks_local = torch.zeros(q_offset, dtype=ks.dtype, device=ks.device)
-        ke_local = seq_lens_expanded.to(dtype=ks.dtype)
+        ke_local = causal_lengths.to(dtype=ks.dtype)
         torch.ops.xspeedgate_ops.mask_for_I8_mqa_logits(
             seq_len_kv=max_k,
             cu_seqlen_ks=ks_local.contiguous(),
@@ -1066,6 +1291,8 @@ def _get_topk_ragged(
         page_table_1 = metadata.get_page_table_1()
         cu_seqlens_q_topk = metadata.attn_metadata.cu_seqlens_q
         dst_page_table = logits.new_empty((logits.size(0), indexer.index_topk), dtype=torch.int32)
+        if metadata.topk_window:
+            dst_page_table.fill_(-1)
         torch.ops.xspeedgate_ops.topk_transform(
             score=logits.contiguous(),
             lengths=seq_lens_expanded.contiguous(),
@@ -1073,6 +1300,7 @@ def _get_topk_ragged(
             dst_page_table=dst_page_table,
             topk=indexer.index_topk,
             cu_seqlens_q=cu_seqlens_q_topk.contiguous(),
+            enable_spf=True,
         )
         topk_result[:q_offset] = dst_page_table
 
@@ -1090,10 +1318,8 @@ def _get_topk_ragged(
     # with the query chunk size, which handed each query chunk only a
     # ``max_rows``-wide slice of K. On a 24k-token prompt that limited the indexer
     # to the first ~3k tokens of the document and the answers silently degraded.
-    max_k = int(indexer_seq_lens_cpu.max().item())
     bytes_per_row = max_k * 4  # float32 logits
-    # Reserve 50% of free memory for logits
-    max_rows = max(1, int((free_mem * 0.5) // max(bytes_per_row, 1)))
+    max_rows = max(1, logits_budget_bytes // max(bytes_per_row, 1))
     max_rows = min(max_rows, q_offset)
 
     page_table_1 = metadata.get_page_table_1()
@@ -1101,6 +1327,11 @@ def _get_topk_ragged(
     cu_k_cpu = context_k_lens_cpu.reshape(-1)
     cu_k_xpu = context_k_lens_xpu.reshape(-1)
 
+    # Chunk on the host only. Running ``chunk_cu_seqlens`` over the device
+    # mirror as well recomputed identical values (the two tensors are a
+    # ``.cpu()`` pair) while forcing ~19 ``.item()`` syncs per step -- measured
+    # 124 ms/step of host block on a 64k prefill. What the kernels need from the
+    # device is just ``new_cu_seqlens``, a tens-of-bytes H2D.
     q_interval_cpu = chunk_cu_seqlens(context_q_lens_cpu, chunk_size=max_rows)
     for i in range(len(q_interval_cpu)):
         chunk_q_cpu, _, chunk_range = q_interval_cpu[i]
@@ -1141,7 +1372,7 @@ def _get_topk_ragged(
         # is [0, seq_lens_expanded) for every row.
         lengths_chunk = seq_lens_expanded[start:end]
         ks_local = torch.zeros(end - start, dtype=ks.dtype, device=ks.device)
-        ke_local = lengths_chunk.to(dtype=ks.dtype)
+        ke_local = causal_lengths[start:end].to(dtype=ks.dtype)
         torch.ops.xspeedgate_ops.mask_for_I8_mqa_logits(
             seq_len_kv=chunk_max_k,
             cu_seqlen_ks=ks_local.contiguous(),
@@ -1152,6 +1383,8 @@ def _get_topk_ragged(
         dst_page_table = logits_chunk.new_empty(
             (logits_chunk.size(0), indexer.index_topk), dtype=torch.int32
         )
+        if metadata.topk_window:
+            dst_page_table.fill_(-1)
         torch.ops.xspeedgate_ops.topk_transform(
             score=logits_chunk.contiguous(),
             lengths=lengths_chunk.contiguous(),
@@ -1159,6 +1392,7 @@ def _get_topk_ragged(
             dst_page_table=dst_page_table,
             topk=indexer.index_topk,
             cu_seqlens_q=chunk_q_xpu.to(device=device, dtype=torch.int32).contiguous(),
+            enable_spf=True,
         )
         topk_result[start:end] = dst_page_table
         del logits_chunk
@@ -1645,7 +1879,7 @@ def _forward_cuda_k_only(
     # the topk kernel on dummy logits: on 0.5.14 the Kunlun topk_transform
     # requires the score width to fit inside the page-1 table, which
     # `[tokens, index_topk]` dummy logits violate for short sequences.
-    seq_lens_expanded = metadata.get_seqlens_expanded()
+    seq_lens_expanded = metadata.topk_lengths(metadata.get_seqlens_expanded())
     page_table_1 = metadata.get_page_table_1()
     token_to_batch_idx = metadata.get_token_to_batch_idx()
     topk = indexer.index_topk
@@ -1686,6 +1920,10 @@ def forward_cuda(
     use_cuda_graph: bool = True,
 ) -> Optional[torch.Tensor]:
     """forward_cuda"""
+    # Accepted and ignored: it only gates upstream's piecewise cuda-graph
+    # branch, which this backend refuses below. The parameter has to exist
+    # because the prefill-CP interleave path passes it by keyword.
+    del use_cuda_graph
     # TODO: try to remove this patch
 
     from sglang.kernels.ops.quantization.act_quant_triton import act_quant
@@ -1731,10 +1969,26 @@ def forward_cuda(
 
     # Determine if should skip topk based on sequence length
     # We can only skip the logits computation if cuda graph is not involved
+    # Length the top-k actually searches over: the per-row causal length. Under
+    # a breakable prefill graph ``forward_batch.seq_lens_cpu`` is the replay
+    # bucket's per-chunk length (<= the capture bucket, e.g. 2048), not the
+    # request's cumulative length, so testing it here made every chunk of a long
+    # request look "short" and take the k-only shortcut below. That shortcut
+    # returns each token's own cache slots -- i.e. only the tokens inside this
+    # chunk -- and silently cut the MLA layers off from all earlier context
+    # (measured: 14675-token prompt PPL 3.66 eager vs 4.63 BCG; top-k positions
+    # capped at chunk_len-1). Prefer the expanded causal lengths, which carry the
+    # real cumulative length in both modes.
     skip_logits_computation = False
     if forward_batch.forward_mode.is_extend_without_speculative():
-        if forward_batch.seq_lens_cpu is not None:
+        max_kv_len = None
+        if metadata is not None:
+            expanded_cpu = metadata.get_seqlens_expanded_cpu()
+            if expanded_cpu is not None and expanded_cpu.numel():
+                max_kv_len = int(expanded_cpu.max().item())
+        if max_kv_len is None and forward_batch.seq_lens_cpu is not None:
             max_kv_len = forward_batch.seq_lens_cpu.max().item()
+        if max_kv_len is not None:
             skip_logits_computation = max_kv_len <= indexer.index_topk
 
     # Optimization: fast path when skipping topk computation

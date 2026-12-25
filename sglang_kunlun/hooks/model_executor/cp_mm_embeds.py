@@ -30,6 +30,7 @@ exactly the engram layer.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 
@@ -46,6 +47,45 @@ _warned = False
 _remap_warned = False
 
 
+@contextlib.contextmanager
+def _ernie55_cp_body_contract(model, body):
+    """Reshape ERNIE 5.5's model-body output to the base CP tail's contract.
+
+    `EagerRunner._execute_extend_cp` follows the DeepSeek-V4 body contract: with
+    aux capture on it unpacks ``(hidden_states, aux_hidden_states)``; off it
+    unpacks ``(hidden_states, hidden_states_before_norm)``. ``Ernie5_5Model``
+    instead returns a flat 3-tuple ``(hidden_states, pre_hc_head,
+    aux_hidden_states)``, so the base unpack raises ``too many values to
+    unpack``. Patch the body forward for the duration of the CP call so the base
+    tail sees the 2-tuple it expects; leave ``Ernie5_5_MoeForCausalLM.forward``
+    (which consumes the raw 3-tuple) untouched.
+    """
+    orig_forward = body.forward
+
+    def _wrapped(*args, **kwargs):
+        """" """
+        out = orig_forward(*args, **kwargs)
+        if not (isinstance(out, tuple) and len(out) == 3):
+            # PPProxyTensors on a non-last PP stage: pass through unchanged.
+            return out
+        hidden_states, pre_hc_head, aux_hidden_states = out
+        if getattr(model, "capture_aux_hidden_states", False):
+            # Mirror Ernie5_5_MoeForCausalLM.forward with aux on: drop pre_hc_head
+            # so the base passes aux_hidden_states straight to the logits step.
+            return hidden_states, aux_hidden_states
+        # Base reads the 2-tuple as (hidden_states, hidden_states_before_norm).
+        return hidden_states, pre_hc_head
+
+    object.__setattr__(body, "forward", _wrapped)
+    try:
+        yield
+    finally:
+        try:
+            object.__delattr__(body, "forward")
+        except AttributeError:
+            object.__setattr__(body, "forward", orig_forward)
+
+
 def _has_mm_items(forward_batch) -> bool:
     """Return whether the batch contains at least one multimodal input."""
     mm_inputs = getattr(forward_batch, "mm_inputs", None)
@@ -59,12 +99,77 @@ def _has_mm_items(forward_batch) -> bool:
     type=HookType.AROUND,
 )
 def cp_extend_with_mm_embeds(original_fn, self, forward_batch, kwargs):
-    """Prepare MM inputs and publish batch MM presence for CP extend."""
-    token = BATCH_HAS_MM.set(_has_mm_items(forward_batch))
-    try:
-        return _cp_extend_with_mm_embeds(original_fn, self, forward_batch, kwargs)
-    finally:
-        BATCH_HAS_MM.reset(token)
+    """Adapt the base CP-extend path for the Kunlun-run model.
+
+    ERNIE 5.5's model body returns a flat 3-tuple; reshape it to the DSV4
+    2-tuple contract the base tail expects, then delegate to the multimodal
+    (DSV4) handling below.
+    """
+    model = self.model_runner.model
+    body = getattr(model, "model", None)
+    if body is not None and hasattr(body, "dspark_layers_to_capture"):
+        with _ernie55_cp_body_contract(model, body):
+            return _cp_extend_mm_dispatch(original_fn, self, forward_batch, kwargs)
+    return _cp_extend_mm_dispatch(original_fn, self, forward_batch, kwargs)
+
+
+def _cp_extend_mm_dispatch(original_fn, self, forward_batch, kwargs):
+    """Prepare MM inputs before the CP runner bypasses the model's forward.
+
+    Args:
+        original_fn: Wrapped EagerRunner CP execution method.
+        self: EagerRunner instance.
+        forward_batch: Batch whose scheduler IDs must survive execution.
+        kwargs: Model keyword arguments, including optional input_embeds.
+
+    Returns:
+        The wrapped runner's output; incompatible MM inputs raise ValueError.
+    """
+    global _warned
+
+    model = self.model_runner.model
+    # baa9befa exposes this boundary explicitly. Reuse its validation and ID
+    # remapping, rather than bypassing validation when embeddings were supplied.
+    prepare_inputs = getattr(model, "prepare_language_model_inputs", None)
+    if prepare_inputs is not None:
+        ids = forward_batch.input_ids
+        model_ids, embeds = prepare_inputs(
+            ids, forward_batch, kwargs.get("input_embeds")
+        )
+        kwargs = dict(kwargs, input_embeds=embeds)
+        forward_batch.input_ids = model_ids
+        try:
+            return original_fn(self, forward_batch, kwargs)
+        finally:
+            forward_batch.input_ids = ids
+
+    if os.environ.get("DSV4_CP_MM_EMBEDS", "1") != "1":
+        return original_fn(self, forward_batch, kwargs)
+    if kwargs.get("input_embeds") is not None or not _has_mm_items(forward_batch):
+        return original_fn(self, forward_batch, kwargs)
+
+    prepare = getattr(model, "_prepare_mm_embeddings", None)
+    if prepare is None:
+        if not _warned:
+            _warned = True
+            logger.warning(
+                "[kunlun] CP extend 收到图片请求，但 %s 没有 _prepare_mm_embeddings，"
+                "图片特征仍会被丢掉",
+                type(model).__name__,
+            )
+        return original_fn(self, forward_batch, kwargs)
+
+    # Same order as upstream ForCausalLM.forward: first merge image features using the
+    # **original** ids (mm positions are hash values), and only then rewrite the ids --
+    # `embed_mm_inputs` relies on the hash values to locate the mm ranges.
+    kwargs["input_embeds"] = prepare(forward_batch.input_ids, forward_batch)
+    if not _warned:
+        _warned = True
+        logger.info(
+            "[kunlun] CP extend：已为图片请求补上 mm input_embeds"
+            "（上游 _execute_extend_cp 只做 token 查表，图片特征会被丢掉）"
+        )
+    return _with_mm_ids_remapped(original_fn, self, forward_batch, kwargs, model)
 
 
 @plugin_hook(

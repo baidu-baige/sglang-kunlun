@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import importlib
 import inspect
 import json
@@ -1388,14 +1389,23 @@ def _dsv4_augment_prefill_plan_w(
     ).reshape(-1, 2)
 
     rows = plan_w.contiguous().view(torch.int32).reshape(num_rows, 2)
-    combined = torch.cat([rows, extra.to(torch.int32)], dim=0)
-    keep = combined[:, 0] >= 0
-    total = int(combined.shape[0])
-    # Pack valid rows to the front in original order; dump all invalid rows into the last row (guaranteed beyond num_rows, and necessarily free at this point)
-    dest = torch.cumsum(keep.to(torch.int64), 0) - 1
+    extra = extra.to(torch.int32)
+    n_extra = int(extra.shape[0])
+    total = num_rows + n_extra
+    # The vendor table already has its valid rows packed at the front, so only
+    # the appended rows need a scatter -- and only ``n_extra`` of them. Scattering
+    # the whole ``[num_rows + n_extra, 2]`` table instead (the previous form)
+    # costs a cumsum + cast + scatter over ~4.2k rows, which the XPU index_copy
+    # runs at ~0.5 us/row: 2.2 ms + 2.4 ms per step of pure metadata shuffling.
+    packed = torch.full((total, 2), -1, dtype=torch.int32, device=rows.device)
+    packed[:num_rows].copy_(rows)
+    n_valid = (rows[:, 0] >= 0).sum()
+    keep = extra[:, 0] >= 0
+    dest = n_valid + torch.cumsum(keep.to(torch.int64), 0) - 1
+    # Invalid rows are dumped into the last row, which is beyond ``num_rows``
+    # and therefore never returned.
     dest = torch.where(keep, dest, torch.full_like(dest, total - 1))
-    packed = torch.full((total, 2), -1, dtype=torch.int32, device=combined.device)
-    packed.index_copy_(0, dest, combined)
+    packed.index_copy_(0, dest, extra)
     return packed[:num_rows].contiguous().view(torch.uint8).reshape(num_rows, 8)
 
 
@@ -1838,6 +1848,47 @@ def dsv4_compress_norm_rope_store_v2_kunlun(
         else freq_cis
     ).float()
 
+    # The Kunlun compressed-KV pool is a plain bf16 half cache, 512 bf16 per
+    # token (1024 B), while upstream ``compressor_v2`` only sets
+    # ``bf16_store=True`` on the unified-KV path and leaves it False here,
+    # carrying the layout in ``kv_layout`` instead. With it False the operator
+    # writes the V4 fp8+scale byte layout, and ``get_extra_key_buffer`` reads
+    # the same bytes back as bf16: one buffer, two layouts. Derive the store
+    # width from the page geometry instead.
+    #
+    # The slot of a plain half cache is as wide as the latent the call carries:
+    # one bf16 per lane of ``kv``, which is ``qk_nope_head_dim +
+    # qk_rope_head_dim`` (see ``_kunlun_paged_kv_bytes_per_token`` in
+    # hooks/mem_cache/common.py). Scaling by ``element_size`` lets a uint8 byte
+    # pool and a typed bf16/fp16 pool both report bytes -- comparing raw
+    # ``shape`` would read a typed pool as half its byte width and drop it back
+    # onto the fp8 path. The packed V4 layout is 584 B/token, so it stays False.
+    # dtype gate: force bf16-store ONLY when the KV pool is bf16. Under
+    # --kv-cache-dtype fp16 the pool is an fp16 half cache (oot_pool_seams
+    # overrides it) yet the latent ``kv`` handed in is still bf16, so ``kv.dtype``
+    # cannot tell them apart. 
+    _pool_is_fp16 = False
+    try:
+        from sglang.srt.runtime_context import get_server_args
+
+        _kvdt = str(getattr(get_server_args(), "kv_cache_dtype", "") or "").lower()
+        _pool_is_fp16 = _kvdt in ("fp16", "float16", "half")
+    except Exception:
+        _kvdt = "<unavailable>"
+        _pool_is_fp16 = False
+    _store_bf16 = bf16_store
+    if (
+        not _store_bf16
+        and not _pool_is_fp16
+        and page_size > 0
+        and kvcache.numel()
+        and kv.ndim >= 2
+    ):
+        _elems_per_page = kvcache.numel() // kvcache.shape[0]
+        _bytes_per_token = (_elems_per_page // page_size) * kvcache.element_size()
+        if _bytes_per_token == kv.shape[-1] * 2:
+            _store_bf16 = True
+
     torch.ops.xspeedgate_ops.dsv4_compress_norm_rope_store_v2(
         kv,
         plan_raw,
@@ -1849,7 +1900,7 @@ def dsv4_compress_norm_rope_store_v2_kunlun(
         plan.is_decode,
         plan.compress_ratio,
         page_size,
-        False if int8_mixed_cache else bf16_store,
+        False if int8_mixed_cache else _store_bf16,
         int8_mixed_cache,
     )
 
@@ -4011,10 +4062,91 @@ _DSV4_MATMUL_FP32_OUT_INPUTS = frozenset(
         (torch.float32, torch.float32),
     )
 )
-# fp16 has no fp32-output kernel ("matmul unimplemented"). Its fp16-output
-# kernel still accumulates in fp32, so only the result is rounded, and both
-# input casts are still skipped.
+# kunlun_ops.matmul gained (fp16, fp16) -> fp32 in 0.1.284. Older wheels raise
+# "matmul unimplemented" for it and only offer the fp16-output kernel, which
+# accumulates in fp32 but rounds the result -- about 2.4e-4 of relative error on
+# the ERNIE 5.5 router logits. Probe once rather than pin a version: the dispatch
+# check is host-side and raises before any kernel launch, so a negative probe
+# leaves no device state behind.
 _DSV4_MATMUL_FP16_OUT_INPUTS = frozenset(((torch.float16, torch.float16),))
+# There is no mixed fp16 x bf16 kernel in either wheel, so an fp16 activation
+# against a bf16 weight converts the weight once instead of promoting both sides
+# to fp32 on every forward. Only that direction: bf16 -> fp16 keeps everything
+# that matters (fp16 has 3 more mantissa bits), while fp16 -> bf16 would throw
+# bits away, so a bf16 activation against an fp16 weight stays on the exact fp32
+# fallback.
+_DSV4_MATMUL_WEIGHT_CAST_ATTR = "_sglang_kunlun_matmul_weight_cast"
+
+
+@functools.cache
+def _dsv4_kunlun_fp16_fp32_out_supported() -> bool:
+    """Whether kunlun_ops.matmul runs fp16 x fp16 into a correct fp32 result.
+
+    Resolved by running the smallest real GEMM there is -- there is no
+    capability-query API -- on the first call, which happens during warmup, well
+    before CUDA-graph capture. Cached for the process so every rank agrees.
+
+    The dispatch only reads the dtype triple, so 1x1 answers for every shape: on
+    0.1.284 it succeeds from 1x1x1 up to the router's real 2048x4096x1024, and
+    on 0.1.278 it fails for all of them alike. An unsupported combination raises
+    host-side before anything launches, so a negative probe leaves no device
+    state behind.
+
+    The result is checked rather than just the absence of an exception: sibling
+    entry points in this library accept a dtype triple and then return garbage
+    (matmul_v2 bf16 x fp16 -> bf16 is off by 1e3 relative), so a zeroed output
+    against a ones input also catches a kernel that writes nothing.
+    """
+    import kunlun_ops
+
+    try:
+        ones = torch.ones(1, 1, dtype=torch.float16, device="cuda")
+        out = torch.zeros(1, 1, dtype=torch.float32, device="cuda")
+        kunlun_ops.matmul(ones, ones, out, False, True)
+        supported = out.item() == 1.0
+    except Exception:
+        supported = False
+    if not supported:
+        logger.info(
+            "kunlun_ops.matmul has no usable fp16 x fp16 -> fp32 kernel; router "
+            "logits will be rounded through fp16 (upgrade to 0.1.284+)"
+        )
+    return supported
+
+
+def _dsv4_kunlun_match_weight_dtype(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    """Return a bf16 ``y`` as fp16 for an fp16 ``x``, converted once and cached.
+
+    ERNIE 5.5 keeps ``mlp.gate_weight`` in bf16 while fp16 serving feeds the
+    router fp16 activations, and there is no fp16 x bf16 kernel, so without this
+    the router takes the ``linear(x.float(), y.float())`` fallback and
+    re-materialises the whole ``[2E, hidden]`` weight in fp32 on *every* forward
+    -- at [1024, 4096] a 17.8 us, 25 MB bandwidth-bound cast per layer per step.
+
+    The cache is keyed on layout only: in-place loader writes
+    (``param.data.copy_()``) are unobservable, exactly as in upstream's HPC
+    bf16xfp32 weight split. It fills on the first forward, which runs during
+    warmup before CUDA-graph capture, so a captured graph replays one stable
+    address and never re-runs the conversion.
+
+    Normally a no-op: ``ernie55_gate_weight_dtype_kunlun`` already holds the
+    router weight in the serving dtype. This is the fallback for any other
+    caller, and for a weight that hook did not reach.
+    """
+    if x.dtype is not torch.float16 or y.dtype is not torch.bfloat16:
+        return y
+    cache_key = (y.data_ptr(), tuple(y.shape), tuple(y.stride()), y.dtype, x.dtype)
+    cache = getattr(y, _DSV4_MATMUL_WEIGHT_CAST_ATTR, None)
+    if cache is not None and cache[0] == cache_key:
+        return cache[1]
+    with torch.no_grad():
+        cast = y.detach().to(x.dtype)
+    try:
+        setattr(y, _DSV4_MATMUL_WEIGHT_CAST_ATTR, (cache_key, cast))
+    except AttributeError:
+        # A tensor that rejects attributes still gets the kernel, just no cache.
+        pass
+    return cast
 
 
 def _dsv4_kunlun_matmul_out_dtype(
@@ -4025,6 +4157,8 @@ def _dsv4_kunlun_matmul_out_dtype(
     if inputs in _DSV4_MATMUL_FP32_OUT_INPUTS:
         return torch.float32
     if inputs in _DSV4_MATMUL_FP16_OUT_INPUTS:
+        if x.is_cuda and _dsv4_kunlun_fp16_fp32_out_supported():
+            return torch.float32
         return torch.float16
     return None
 
@@ -4049,6 +4183,7 @@ def dsv4_linear_bf16_fp32_kunlun(
     parameter turns that call into a TypeError.
     """
     del hpc_kernel_min_m
+    y = _dsv4_kunlun_match_weight_dtype(x, y)
     out_dtype = _dsv4_kunlun_matmul_out_dtype(x, y)
     if out_dtype is None:
         result = torch.nn.functional.linear(x.float(), y.float())
@@ -6962,8 +7097,27 @@ def _dsv4_cos_sin_cache(freqs_cis: torch.Tensor) -> torch.Tensor:
     )
     cached = _DSV4_FREQS_REAL_CACHE.get(key)
     if cached is None:
-        if freqs_cis.is_complex():
-            with torch.inference_mode(False):
+        # The op reads this as ``cat((real, imag), dim=-1)``: the real parts of
+        # every frequency first, then the imaginary parts. Build exactly that.
+        #
+        # ``torch.cat`` on ``torch.real``/``torch.imag`` views bumps the version
+        # counter of an *inference* tensor (the DSPARK draft runs under
+        # inference_mode) and raises "Cannot set version_counter for inference
+        # tensor", so write into a fresh tensor we own instead -- only its counter
+        # moves. Do NOT use ``view_as_real(...).flatten(-2, -1)``: that is the
+        # *interleaved* layout (r0, i0, r1, i1, ...), not the concatenated halves
+        # (r0, r1, ..., i0, i1, ...). Feeding the interleaved form to the op pairs
+        # every rotation with the wrong cos/sin, which left greedy decoding
+        # fluent for the first few high-confidence tokens and then collapsed into
+        # repeated punctuation.
+        #
+        # ``view_as_real`` is a view op, and while ``inference_mode`` is *active* any
+        # such view is rejected ("Cannot set version_counter for inference tensor")
+        # even when its input is a normal tensor -- copying the input is not enough.
+        # Build the cache with inference mode suspended; that also keeps the cached
+        # tensor a normal one, so reusing it outside inference_mode stays legal.
+        with torch.inference_mode(False), torch.no_grad():
+            if freqs_cis.is_complex():
                 parts = torch.view_as_real(_plain_copy(freqs_cis))
                 half = parts.shape[-2]
                 cached = torch.empty(
@@ -6973,8 +7127,9 @@ def _dsv4_cos_sin_cache(freqs_cis: torch.Tensor) -> torch.Tensor:
                 )
                 cached[..., :half].copy_(parts[..., 0])
                 cached[..., half:].copy_(parts[..., 1])
-        else:
-            cached = _plain_copy(freqs_cis)
+            else:
+                # Already real-valued: the real/imag split is an identity.
+                cached = _plain_copy(freqs_cis)
         _DSV4_FREQS_REAL_CACHE[key] = cached
     return cached
 
@@ -7151,11 +7306,29 @@ def dsv4_fused_q_norm_rope_kunlun(
     if eps is None:
         normalized = q_input
     else:
-        normalized = torch.empty_like(q_input)
+        # Norm straight into ``q_output`` when it is a distinct, contiguous tensor
+        # of the same shape: the extra buffer plus the copy below cost 21 ms/step.
+        if (
+            q_output.shape == q_input.shape
+            and q_output.dtype == q_input.dtype
+            and q_output.is_contiguous()
+            and q_output.data_ptr() != q_input.data_ptr()
+        ):
+            normalized = q_output
+        else:
+            normalized = torch.empty_like(q_input)
+        # ``kunlun_ops.rmsnorm`` only accepts a 2D ``[rows, hidden]`` tensor, but
+        # the per-head q-norm feeds q as ``[tokens, n_local_heads, head_dim]``
+        # (ERNIE 5.5 gated-q via ``_gated_q_norm_rope``, and DSV4 proper with
+        # ``q_head_norm=True``). Flatten the leading dims so the norm runs per
+        # ``(token, head)`` over ``head_dim`` -- the same contract as the CUDA
+        # warp-per-(token, head) kernel. 2D inputs pass through unchanged.
+        q_input_2d = q_input.reshape(-1, q_input.shape[-1])
+        normalized_2d = normalized.view(-1, normalized.shape[-1])
         kunlun_ops.rmsnorm(
-            q_input,
+            q_input_2d,
             None,
-            normalized,
+            normalized_2d,
             eps,
             False,
             True,
@@ -7176,7 +7349,8 @@ def dsv4_fused_q_norm_rope_kunlun(
         }
         dsv4_fused_q_norm_rope_kunlun._accuracy_dumped = True
 
-    q_output.copy_(normalized)
+    if normalized is not q_output:
+        q_output.copy_(normalized)
     rope_dim = freqs_cis.shape[-1] * 2
     rope = q_output[..., -rope_dim:]
     rope_input = rope.contiguous()
@@ -7211,70 +7385,11 @@ def dsv4_fused_q_norm_rope_kunlun(
         dsv4_fused_q_norm_rope_kunlun._rope_dumped = True
 
 
-def _dsv4_fused_k_norm_rope_mixed_op():
-    return getattr(
-        torch.ops.xspeedgate_ops, "dsv4_fused_k_norm_rope_mixed", None
-    )
-
-
-def _dsv4_fused_k_norm_rope_mixed_kunlun(
-    kv: torch.Tensor,
-    kv_weight: torch.Tensor,
-    freqs_cis: torch.Tensor,
-    positions: torch.Tensor,
-    out_loc: torch.Tensor,
-    kvcache: torch.Tensor,
-    eps: float,
-    page_size: int,
-) -> bool:
-    """Try the single-launch 604 B mixed-INT8 K store; False -> 3-step fallback.
-
-    xspeedgate 1.8.1 adds ``dsv4_fused_k_norm_rope_mixed``, fusing the
-    RMSNorm(512) -> GPT-J RoPE(64) -> symmetric INT8 quantize -> paged scatter
-    that the 604 B/token ``--kv-cache-dtype int8`` branch otherwise assembles
-    from ``kunlun_ops.rmsnorm`` +
-    ``flashinfer_rotary_embedding`` + ``kunlun_ops.quantize_mla_kv_cache_split_v2``.
-    The op is defined bit-for-bit against that fp16 pipeline and skips
-    ``out_loc < 0`` / out-of-range rows natively (no dummy slot-0 write).
-
-    Returns False when the installed wheel predates the op, the env switch
-    ``SGLANG_KUNLUN_FUSED_K_NORM_ROPE_MIXED=0`` is set, or the inputs are
-    outside its ABI (fp16 kv/weight, contiguous cache and tables).
-    """
-    if os.environ.get("SGLANG_KUNLUN_FUSED_K_NORM_ROPE_MIXED", "1") == "0":
-        return False
-    op = _dsv4_fused_k_norm_rope_mixed_op()
-    if op is None:
-        return False
-    if (
-        kv.dtype != torch.float16
-        or kv_weight.dtype != torch.float16
-        or positions.dtype not in (torch.int32, torch.int64)
-        or out_loc.dtype not in (torch.int32, torch.int64)
-        or not kvcache.is_contiguous()
-    ):
-        return False
-    kv_rows = kv.reshape(-1, kv.shape[-1])
-    if kv_rows.shape[-1] != (
-        dsv4_mixed_kv.NOPE_DIM + dsv4_mixed_kv.ROPE_DIM
-    ):
-        return False
-    op(
-        kv_rows.contiguous(),
-        kv_weight.reshape(-1).contiguous(),
-        _dsv4_freqs_cis_interleaved(freqs_cis),
-        positions.reshape(-1).contiguous(),
-        out_loc.reshape(-1).contiguous(),
-        kvcache,
-        float(eps),
-        int(page_size),
-    )
-    return True
-
-
 @register_jit_op(
     "sglang.kernels.ops.attention.dsv4.norm_rope", "fused_k_norm_rope_flashmla"
 )
+
+
 def dsv4_fused_k_norm_rope_flashmla_kunlun(
     kv: torch.Tensor,
     kv_weight: torch.Tensor,
@@ -7665,6 +7780,25 @@ def fused_eh_norm(
 # --------------------------------------------------------------------------- #
 
 
+@functools.cache
+def _dsa_page_table_chunk_config() -> tuple[int, int, int]:
+    """Load the deployment's live-column threshold and two element budgets."""
+    threshold, short_budget, long_budget = (
+        int(os.environ.get(name, default))
+        for name, default in (
+            ("ERNIE55_PAGE_TABLE_SHORT_MAX_COLS", "131072"),
+            ("ERNIE55_PAGE_TABLE_SHORT_BUDGET_MIB_ELEMENTS", "24"),
+            ("ERNIE55_PAGE_TABLE_LONG_BUDGET_MIB_ELEMENTS", "4"),
+        )
+    )
+    if threshold <= 0 or short_budget <= 0 or long_budget <= 0:
+        raise ValueError(
+            "ERNIE55 page-table chunk settings must be positive: "
+            f"threshold={threshold}, short_budget={short_budget}, long_budget={long_budget}"
+        )
+    return threshold, short_budget * 1024**2, long_budget * 1024**2
+
+
 def _dsa_write_page_tables(
     req_to_token: torch.Tensor,
     req_pool_indices: torch.Tensor,
@@ -7711,19 +7845,32 @@ def _dsa_write_page_tables(
 
     device = req_to_token.device
     req_idx = req_pool_indices.index_select(0, req_row).long()
-    vals = req_to_token.index_select(0, req_idx)[:, :max_cols].to(torch.int32)
     cols = torch.arange(max_cols, device=device, dtype=torch.int32)
-    live = cols.unsqueeze(0) < kv_lens.unsqueeze(1)
-
+    source = req_to_token[:, :max_cols]
+    chunk_rows = rows
     if page_table_1 is not None:
-        view = page_table_1[:rows, :max_cols]
-        view.copy_(torch.where(live, vals, view))
+        # The temporary footprint depends on the live source rectangle, not on
+        # whether the destination has alignment padding. Retain the measured
+        # short/long policy until a DSA workspace budget is available.
+        threshold, short_budget, long_budget = _dsa_page_table_chunk_config()
+        element_budget = short_budget if max_cols <= threshold else long_budget
+        chunk_rows = min(rows, max(1, element_budget // max_cols))
 
-    if real_page_size > 1 and real_page_table is not None:
-        sub_vals = vals[:, ::real_page_size] // real_page_size
-        sub_live = live[:, ::real_page_size]
-        view = real_page_table[:rows, : sub_vals.shape[1]]
-        view.copy_(torch.where(sub_live, sub_vals, view))
+    for start in range(0, rows, chunk_rows):
+        end = min(start + chunk_rows, rows)
+        chunk = slice(start, end)
+        vals = source.index_select(0, req_idx[chunk]).to(torch.int32)
+        live = cols.unsqueeze(0) < kv_lens[chunk].unsqueeze(1)
+
+        if page_table_1 is not None:
+            view = page_table_1[chunk, :max_cols]
+            view.copy_(torch.where(live, vals, view))
+
+        if real_page_size > 1 and real_page_table is not None:
+            sub_vals = vals[:, ::real_page_size] // real_page_size
+            sub_live = live[:, ::real_page_size]
+            view = real_page_table[chunk, :sub_vals.shape[1]]
+            view.copy_(torch.where(sub_live, sub_vals, view))
 
 
 def _dsa_store_lens_and_cu(
@@ -9502,3 +9649,26 @@ def static_accept_tail_kunlun(**kwargs) -> None:
 
     static_accept_tail_torch(**kwargs)
 
+
+
+# ``logprob_processor``'s Triton streaming logsumexp cannot compile here, so
+# every ``return_logprob`` request died with ``'_CudaTarget' object has no
+# attribute 'arch'``. torch's reduction is numerically the same (both subtract
+# the row max).
+@register_triton_op("sglang.srt.layers.logsumexp", "_row_logsumexp_kernel")
+def row_logsumexp_kernel_torch(
+    x: torch.Tensor,
+    out_max: torch.Tensor,
+    out_log_sum: torch.Tensor,
+    row_stride: int,
+    col_stride: int,
+    num_cols: int,
+    BLOCK_N: int = 0,
+    **_,
+) -> None:
+    """Write ``(row max, log sum exp(x - max))`` the way the Triton kernel does."""
+    rows = out_max.shape[0]
+    view = x.as_strided((rows, num_cols), (row_stride, col_stride)).float()
+    m = view.amax(dim=-1)
+    out_max.copy_(m)
+    out_log_sum.copy_(torch.log(torch.exp(view - m[:, None]).sum(dim=-1)))

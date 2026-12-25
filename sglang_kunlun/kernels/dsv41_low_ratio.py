@@ -416,7 +416,10 @@ def _engram_hash_ids_op_args(
     offsets, num_real, req_slots, block, row, starts,
     image_token_id=None, mm_pad_shift=0,
 ):
-    """0519 ABI normalization, with metadata guards and lossless position cast."""
+    """0519 ABI normalization, with metadata guards, value clamps and a
+    lossless position cast.  Values are clamped (not validated) so the eager
+    path needs no device->host sync; see the clamp comment below.
+    """
     if not hasattr(torch.ops.xspeedgate_ops, "engram_hash_ids"):
         return None
     if not input_ids.is_cuda or input_ids.ndim != 1 or positions.ndim != 1:
@@ -494,27 +497,37 @@ def _engram_hash_ids_op_args(
     # must never become a capture-time assumption about future input/history.
     if torch.cuda.is_current_stream_capturing() or total == 0:
         return None
-    real = total if num_real is None else num_real
-    live_rows = real if mode == 0 else (real + block - 1) // block
-    if mode == 2:
-        live_rows = rows
     # Compact only this batch's history. Padded requests are not read by vendor.
     # Keep rows for the full batch so mode=2 row indices retain their meaning.
-    slots = None if req_slots is None else req_slots[:rows].to(torch.int64).contiguous()
+    slots = None if req_slots is None else (
+        req_slots[:rows].to(torch.int64).clamp(0, history.shape[0] - 1).contiguous()
+    )
     hist = history[:rows] if slots is None else history.index_select(0, slots)
-
-    def valid_ids(value):
-        valid = (value >= 0) & (value < token_map.numel())
-        if image_token_id is not None:
-            valid = valid | (value >= mm_pad_shift)
-        return valid.all()
-
-    if not bool(valid_ids(input_ids[:real]) & valid_ids(hist[:live_rows])):
-        return None
+    # Defensive clamps instead of a host-visible validity check.  The old
+    # ``bool((ids in range).all() & ...)`` forced one D2H sync per eager call;
+    # that verdict only chose between the vendor op and the torch fallback, and
+    # the fallback hashes ``tok.clamp(0, numel - 1)`` anyway -- so clamping up
+    # front yields the same hash ids for every input while removing the sync.
+    # The clamps must stay out of place: ``.to()``/``.contiguous()`` return the
+    # caller's own tensors when dtype/layout already match (``input_ids`` is
+    # the live batch buffer), so an in-place clamp would corrupt the batch.
+    vocab = token_map.numel()
     # Widen rather than truncate: multimodal placeholders may exceed int32.
     dtype = torch.promote_types(input_ids.dtype, history.dtype)
     ids = input_ids.to(dtype).contiguous()
     hist = hist.to(dtype).contiguous()
+    if image_token_id is not None:
+        # The kernel maps ids >= mm_pad_shift to image_token_id internally;
+        # keep those values and clamp only what it would read out of range.
+        def _keep_or_clamp(value):
+            keep = (value >= 0) & ((value < vocab) | (value >= mm_pad_shift))
+            return value.masked_fill(~keep, vocab - 1)
+
+        ids = _keep_or_clamp(ids)
+        hist = _keep_or_clamp(hist)
+    else:
+        ids = ids.clamp(0, vocab - 1)
+        hist = hist.clamp(0, vocab - 1)
     # Only comparisons against shifts 0..n-1 observe positions. Saturation is
     # equivalent even for int64 extrema, unlike the unconditional 0519 cast.
     pos = positions.clamp(-1, n - 1).to(torch.int32).contiguous()
@@ -1001,6 +1014,7 @@ def engram_gather_kunlun(
     row_hi: int = 2**62,
     sort_ids: bool = False,
     mxfp4: bool = False,
+    row_stride: int = 0,
 ) -> torch.Tensor:
     """Gather fp8/mxfp4/int8 rows over a host pointer and dequantize."""
     del sort_ids
@@ -1014,21 +1028,27 @@ def engram_gather_kunlun(
     s_t = np.zeros((n, 1 if int8_layout else nblocks), dtype=np.float32)
     u8 = ctypes.c_ubyte
     row_bytes = dim // 2 if mxfp4 else dim
+    # `row_stride` is the distance in bytes between consecutive rows; 0 keeps
+    # the legacy contiguous layouts (`dim` for payload, 2/nblocks for scales)
+    # and any other value addresses the interleaved packed layout, where both
+    # pointers advance by the same stride.
+    w_stride = row_stride or row_bytes
+    s_stride = row_stride or (2 if int8_layout else nblocks)
     for i, rid in enumerate(ids_cpu):
         if rid < row_lo or rid >= row_hi:
             continue
         local = rid - row_lo
         if int8_layout:
             w_t[i] = np.frombuffer(
-                (u8 * dim).from_address(weight_ptr + local * dim), dtype=np.int8
+                (u8 * dim).from_address(weight_ptr + local * w_stride), dtype=np.int8
             ).astype(np.float32)
             sbits = np.frombuffer(
-                (u8 * 2).from_address(scale_ptr + local * 2), dtype=np.uint16
+                (u8 * 2).from_address(scale_ptr + local * s_stride), dtype=np.uint16
             )
             s_t[i, 0] = (sbits.astype(np.uint32) << 16).view(np.float32)[0]
             continue
         wb = np.frombuffer(
-            (u8 * row_bytes).from_address(weight_ptr + local * row_bytes),
+            (u8 * row_bytes).from_address(weight_ptr + local * w_stride),
             dtype=np.uint8,
         )
         if mxfp4:
@@ -1037,7 +1057,7 @@ def engram_gather_kunlun(
             bits = np.where(mag >= 2, mag * 4 + 48, mag * 48).astype(np.uint8)
             wb = bits | (((nib & 0x8) << 4).astype(np.uint8))
         sb = np.frombuffer(
-            (u8 * nblocks).from_address(scale_ptr + local * nblocks), dtype=np.uint8
+            (u8 * nblocks).from_address(scale_ptr + local * s_stride), dtype=np.uint8
         )
         w_t[i] = _e4m3fn_to_fp32(wb)
         # e8m0: 2**(e - 127); byte 0 encodes 2**-127, exactly as the kernel.
@@ -1444,6 +1464,20 @@ def _fused_store_latent_unsupported(
     return None
 
 
+
+_WRITER_IDENTITY_MAPS = {}
+
+def _writer_identity_mapping(device, capacity):
+    key = (str(device), capacity)
+    mapping = _WRITER_IDENTITY_MAPS.get(key)
+    if mapping is None:
+        if capacity >= 2**31:
+            raise ValueError("identity mapping requires capacity < 2**31")
+        mapping = torch.arange(capacity + 1, device=device, dtype=torch.int32)
+        mapping[-1:].zero_()
+        _WRITER_IDENTITY_MAPS[key] = mapping
+    return mapping
+
 @register_jit_op(
     "sglang.kernels.ops.attention.dsv4.attn", "fused_store_cache"
 )
@@ -1501,14 +1535,13 @@ def fused_store_cache_kunlun(
             "fused_store_cache", "kunlun_ops:quantize_mla_kv_cache_split_v2"
         )
         flat = cache.view(torch.int8).reshape(-1, dsv4_mixed_kv.STRIDE)
-        loc_i32 = (
-            indices.clamp(min=0, max=flat.shape[0] - 1)
-            .to(torch.int32)
-            .contiguous()
-        )
+        # quantize_mla_kv_cache_split_v2 accepts int32/int64 loc and skips
+        # loc < 0 or >= total_tokens in-kernel.  Upstream already maps negative
+        # out_loc to 0, so clamp + int32 cast only added two launches.
+        loc = indices if indices.is_contiguous() else indices.contiguous()
         kunlun_ops.quantize_mla_kv_cache_split_v2(
             input.to(dsv4_mixed_kv.ROPE_DTYPE).contiguous(),
-            loc_i32,
+            loc,
             flat,
             dsv4_mixed_kv.NOPE_DIM,
             dsv4_mixed_kv.ROPE_DIM,
@@ -1543,6 +1576,44 @@ def fused_store_cache_kunlun(
             torch.ops.xspeedgate_ops.fused_store_latent_cache(
                 input.contiguous(), cache, indices.contiguous(), page_size
             )
+            return
+        # The page pool is already a plain 512-element half cache. Reuse the
+        # byte-preserving writer when the BF16-to-FP16 fused writer above does
+        # not cover this dtype pair. Keep the original cache-dtype conversion.
+        if (
+            dim == 512
+            and input.ndim == 2
+            and input.dtype in (torch.float16, torch.bfloat16, torch.float32)
+            and indices.ndim == 1
+            and indices.dtype in (torch.int32, torch.int64)
+            and indices.numel() == input.shape[0]
+            and cache.ndim == 2
+            and cache.is_contiguous()
+            and input.device == indices.device == cache.device
+            and input.is_cuda
+            and hasattr(torch.ops.xspeedgate_ops, "set_k_and_s_v4")
+        ):
+            # Slot 0 is reserved for dummy writes. Never wrap an invalid
+            # location into live KV: saturate to [0, capacity], then map the
+            # upper sentinel to 0. Valid locations remain unchanged.
+            capacity = num_pages * page_size
+            loc = indices.reshape(-1).clamp(min=0, max=capacity).contiguous()
+            values = input.to(cache.dtype).contiguous()
+            if capacity < 2**31 and hasattr(
+                torch.ops.xspeedgate_ops, "set_k_and_s_v4_with_mapping"
+            ):
+                mapping = _writer_identity_mapping(cache.device, capacity)
+                torch.ops.xspeedgate_ops.set_k_and_s_v4_with_mapping(
+                    cache.view(torch.uint8), loc, mapping, values, page_size
+                )
+                note_op_path("fused_store_cache", "xspeedgate:set_k_and_s_v4_with_mapping")
+            else:
+                # Safe compatibility path for wheels without the mapping op.
+                loc = loc.to(torch.int64).remainder(capacity)
+                torch.ops.xspeedgate_ops.set_k_and_s_v4(
+                    cache.view(torch.uint8), loc, values, page_size
+                )
+                note_op_path("fused_store_cache", "xspeedgate:set_k_and_s_v4")
             return
         note_op_path("fused_store_cache", f"torch half-cache ({reason})")
         loc = indices.to(torch.int64).reshape(-1)
@@ -1769,9 +1840,46 @@ def c2_prefill_norm_rope_store_kunlun(
     layout=None,
     out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Raise on ratio-2 extend variant as XSpeedGate only supports decode/verify."""
-    raise NotImplementedError(
-        "c2_prefill_norm_rope_store has no XSpeedGate implementation"
+    """Ratio-2 extend: pair-pool + RMSNorm + RoPE + store + ring writeback."""
+    op = _xsg_low_ratio_op("c2_prefill_norm_rope_store")
+    layout_int = _low_ratio_layout_int(layout, k_cache, page_size)
+    note_op_path("c2_prefill_norm_rope_store", "xspeedgate")
+    kv_input = kv_input if kv_input.is_contiguous() else kv_input.contiguous()
+    kv_state = kv_state if kv_state.is_contiguous() else kv_state.contiguous()
+    positions = positions if positions.is_contiguous() else positions.contiguous()
+    req = req if req.is_contiguous() else req.contiguous()
+    raw_out_loc = (
+        raw_out_loc if raw_out_loc.is_contiguous() else raw_out_loc.contiguous()
+    )
+    freqs_cis = (
+        freqs_cis if freqs_cis.is_contiguous() else freqs_cis.contiguous()
+    )
+    extend_start_loc = (
+        extend_start_loc
+        if extend_start_loc.is_contiguous()
+        else extend_start_loc.contiguous()
+    )
+    extend_seq_lens = (
+        extend_seq_lens
+        if extend_seq_lens.is_contiguous()
+        else extend_seq_lens.contiguous()
+    )
+    return op(
+        kv_input,
+        kv_state,
+        _bf16_fp16_contig(norm_weight),
+        positions,
+        req,
+        raw_out_loc,
+        float(eps),
+        freqs_cis,
+        k_cache,
+        extend_start_loc,
+        extend_seq_lens,
+        int(page_size),
+        int(ring_size),
+        layout_int,
+        out,
     )
 
 

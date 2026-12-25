@@ -97,6 +97,16 @@ def _use_fused_vocab_embedding(self, input_) -> bool:
     return True
 
 
+@plugin_hook(
+    "sglang.kernels.ops.sampling.argmax_jit.can_argmax",
+    type=HookType.REPLACE,
+)
+def _disable_jit_argmax_kunlun(logits):
+    """Force greedy sampling onto the Torch ``argmax`` fallback on Kunlun.
+    """
+    return False
+
+
 from . import linear  # noqa: F401,E402
 from . import logits_processor  # noqa: F401,E402
 from . import mhc  # noqa: F401

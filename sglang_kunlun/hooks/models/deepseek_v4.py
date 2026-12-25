@@ -167,41 +167,48 @@ def mqa_forward_prepare_kunlun(
         kv, _ = self.wkv(x_linear)
 
     q_lora = self.q_norm(q_lora)
-    q, _ = self.wq_b(q_lora)
-    q = q.view(-1, self.n_local_heads, self.head_dim)
-    # Per-head weightless RMSNorm on Q is V4-specific. Upstream controls it with
-    # `config.q_head_norm` (the `fused_q_norm_rope` branch of `_compute_q_b`);
-    # V4 is True, **V4.1 is False**. The reference implementation shipped with
-    # the checkpoint also only normalizes the low-rank q_lora and never touches
-    # per-head Q. Doing it unconditionally normalizes every layer's Q one extra
-    # time (layer 0 measured |Q|max 31.4 → 11.1), leaving all outputs wrong
-    # while the magnitude looks normal.
-    if getattr(self, "q_head_norm", True):
-        import kunlun_ops
-
-        q_normalized = torch.empty_like(q)
-        kunlun_ops.rmsnorm(
-            q,
-            None,
-            q_normalized,
-            self.eps,
-            False,
-            True,
-            None,
-            None,
-            None,
-        )
-        q = q_normalized
-    kv = self.kv_norm(kv)
 
     from sglang.srt.models.deepseek_v4 import fused_rope_inplace
 
-    fused_rope_inplace(
-        q[..., -self.qk_rope_head_dim :],
-        kv[..., -self.qk_rope_head_dim :].unsqueeze(1),
-        self.freqs_cis,
-        positions,
-    )
+    if getattr(self, "q_up_local_size", None) is not None:
+        q = self._compute_q_b(q_lora, positions)
+        kv = self.kv_norm(kv)
+        fused_rope_inplace(
+            kv[..., -self.qk_rope_head_dim :].unsqueeze(1),
+            None,
+            self.freqs_cis,
+            positions,
+        )
+    else:
+        q, _ = self.wq_b(q_lora)
+        q = q.view(-1, self.n_local_heads, self.head_dim)
+        # Per-head weightless RMSNorm on Q is V4-specific. Upstream controls it
+        # with `config.q_head_norm` (the `fused_q_norm_rope` branch of
+        # `_compute_q_b`); V4 is True, **V4.1 is False**.
+        if getattr(self, "q_head_norm", True):
+            import kunlun_ops
+
+            q_normalized = torch.empty_like(q)
+            kunlun_ops.rmsnorm(
+                q,
+                None,
+                q_normalized,
+                self.eps,
+                False,
+                True,
+                None,
+                None,
+                None,
+            )
+            q = q_normalized
+        kv = self.kv_norm(kv)
+
+        fused_rope_inplace(
+            q[..., -self.qk_rope_head_dim :],
+            kv[..., -self.qk_rope_head_dim :].unsqueeze(1),
+            self.freqs_cis,
+            positions,
+        )
     _store_kv_to_swa_cache_direct(self, kv, forward_batch, attn_backend)
 
     # V4.1 low ratios own a different source pipeline: `DeepseekV41Compressor` /
@@ -755,3 +762,117 @@ def get_image_feature_unwrap_shm_kunlun(original_fn, self, items):
         if getattr(item, "feature", None) is not None:
             item.feature = unwrap(item.feature)
     return original_fn(self, items)
+
+
+def _attention_with_output_kunlun(
+    query, key_value, output, layer_id, compress_ratio, attn_sink, save_kv_cache
+) -> None:
+    """``deepseek_v4_attention_with_output`` with the kernel owning ``output``.
+
+    Upstream runs the attention backend into a fresh tensor and then copies it
+    into the caller's ``output`` buffer. Under BCG this body is an eager break
+    between captured segments, so that copy is a real 268 MB D2D ``memcpy_1d``
+    per HCA layer (~0.29 ms x 43 layers per step) that eager execution never
+    pays, and the backend also zero-fills the fresh tensor. The compressed
+    attention kernel writes every output element, so hand ``output[:T]`` to it
+    instead (``attention_output_buffer``) and skip both.
+    """
+    from sglang.srt.model_executor.forward_context import get_attn_backend
+    from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
+        get_tc_piecewise_forward_context,
+    )
+    from sglang_kunlun.hooks.layers.attention.kunlun_deepseek_v4_backend import (
+        attention_output_buffer,
+    )
+
+    context = get_tc_piecewise_forward_context()
+    forward_batch = context.forward_batch
+    attention_layer = context.attention_layers[layer_id]
+    real_num_tokens = forward_batch.global_num_token_non_padded_cpu
+
+    if real_num_tokens == 0:
+        output.zero_()
+        return
+
+    query = query[:real_num_tokens]
+    key_value = key_value[:real_num_tokens]
+
+    original_out_cache_loc = forward_batch.out_cache_loc
+    forward_batch.out_cache_loc = original_out_cache_loc[:real_num_tokens]
+
+    attn_backend = get_attn_backend()
+    try:
+        with attention_output_buffer(output[:real_num_tokens]):
+            ret = attn_backend.forward(
+                q=query,
+                k=key_value,
+                v=key_value,
+                layer=attention_layer,
+                forward_batch=forward_batch,
+                compress_ratio=compress_ratio,
+                attn_sink=attn_sink,
+                save_kv_cache=save_kv_cache,
+            )
+    finally:
+        forward_batch.out_cache_loc = original_out_cache_loc
+
+    out_slice = output[:real_num_tokens]
+    assert out_slice.numel() == ret.numel(), (
+        f"Output tensor element mismatch: {out_slice.numel()} != {ret.numel()}"
+    )
+    if ret.data_ptr() != out_slice.data_ptr():
+        out_slice.view(ret.shape).copy_(ret)
+    output[real_num_tokens:].zero_()
+
+
+def _install_attention_output_inplace() -> None:
+    """Point the split attention op at the kernel-written output buffer."""
+    import inspect
+    import logging
+
+    import sglang.srt.models.deepseek_v4 as _dsv4
+    from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.breakable_cuda_graph import (
+        eager_on_graph,
+    )
+
+    original = getattr(_dsv4, "deepseek_v4_attention_with_output", None)
+    if original is None:
+        return
+    # The replacement mirrors upstream's body; a stack bump that changes the
+    # signature must not silently keep a stale copy of the contract.
+    expected = [
+        "query",
+        "key_value",
+        "output",
+        "layer_id",
+        "compress_ratio",
+        "attn_sink",
+        "save_kv_cache",
+    ]
+    try:
+        params = list(inspect.signature(original).parameters)
+    except (TypeError, ValueError):
+        params = []
+    if params != expected:
+        # Full equality, not a prefix match: an upstream parameter appended
+        # after ours would be passed by the caller and raise TypeError inside
+        # this replacement.
+        logging.getLogger(__name__).warning(
+            "[bcg] deepseek_v4_attention_with_output signature %s differs from "
+            "the in-place output contract %s; keeping the upstream copy",
+            params,
+            expected,
+        )
+        return
+    _dsv4.deepseek_v4_attention_with_output = _attention_with_output_kunlun
+    # The HCA attention body cannot be captured on XPU, so the breakable-graph
+    # entry point is always the eager break.
+    _dsv4.bcg_deepseek_v4_attention_with_output = eager_on_graph(True)(
+        _attention_with_output_kunlun
+    )
+    logging.getLogger(__name__).warning(
+        "[bcg] HCA attention writes into the caller's output buffer"
+    )
+
+
+_install_attention_output_inplace()
