@@ -27,10 +27,8 @@ from __future__ import annotations
 from contextlib import nullcontext
 from typing import Optional
 
-import numpy as np
 import torch
 import torch.nn.functional as F
-
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.mem_cache.memory_pool import (
@@ -52,52 +50,32 @@ class KunlunMHATokenToKVPool(MHATokenToKVPool):
                 if self.enable_custom_mem_pool
                 else nullcontext()
             ):
-                if self.head_dim == self.v_head_dim:
-                    self.k_buffer = [
-                        torch.zeros(
-                            (self.size + self.page_size, self.head_num, self.head_dim),
-                            dtype=self.store_dtype,
-                            device=self.device,
-                        )
-                        for _ in range(self.layer_num)
-                    ]
-                    self.v_buffer = [
-                        torch.zeros(
-                            (self.size + self.page_size, self.head_num, self.v_head_dim),
-                            dtype=self.store_dtype,
-                            device=self.device,
-                        )
-                        for _ in range(self.layer_num)
-                    ]
-                else:
-                    num_pages = self.size // self.page_size
-                    num_blocks_total = num_pages + 1
-                    shape = (num_blocks_total, self.head_num, self.page_size, self.head_dim)
-                    self.k_buffer = [
-                        torch.zeros(shape, dtype=self.store_dtype, device=self.device)
-                        for _ in range(self.layer_num)
-                    ]
-                    self.v_buffer = [
-                        torch.zeros(shape, dtype=self.store_dtype, device=self.device)
-                        for _ in range(self.layer_num)
-                    ]
+                # reshape_and_cache and paged attention both expect
+                # [block, head, offset, dim]. Block 0 holds padding slots.
+                num_blocks = (self.size + self.page_size - 1) // self.page_size + 1
+                shape = (num_blocks, self.head_num, self.page_size, self.head_dim)
+                self.k_buffer = [
+                    torch.zeros(shape, dtype=self.store_dtype, device=self.device)
+                    for _ in range(self.layer_num)
+                ]
+                self.v_buffer = [
+                    torch.zeros(shape, dtype=self.store_dtype, device=self.device)
+                    for _ in range(self.layer_num)
+                ]
+        buffers = self.k_buffer + self.v_buffer
         self.data_ptrs = torch.tensor(
-            [x.data_ptr() for x in self.k_buffer] + [x.data_ptr() for x in self.v_buffer],
-            dtype=torch.uint64,
-            device=self.device,
+            [buf.data_ptr() for buf in buffers], dtype=torch.uint64, device=self.device
         )
+        self.k_data_ptrs = self.data_ptrs[: self.layer_num]
+        self.v_data_ptrs = self.data_ptrs[self.layer_num :]
         self.data_strides = torch.tensor(
-            [
-                np.prod(x.shape[1:]) * x.dtype.itemsize
-                for x in self.k_buffer + self.v_buffer
-            ],
-            device=self.device,
+            [buf[0].nbytes for buf in buffers], dtype=torch.int64, device=self.device
         )
 
     def set_kv_buffer(
         self,
         layer: RadixAttention,
-        loc_info, # KVWriteLoc
+        loc_info,  # KVWriteLoc
         cache_k: torch.Tensor,
         cache_v: torch.Tensor,
         k_scale: Optional[float] = None,
@@ -144,79 +122,47 @@ class KunlunMHATokenToKVPool(MHATokenToKVPool):
         reshape_and_cache(k_bhd, v_bhd, k4, v4, loc.to(torch.int32), None, None, 0)
 
     def get_contiguous_buf_infos(self):
-        """Return contiguous buffer pointers, byte lengths, and item sizes."""
-        kv_data_ptrs = [
-            self._get_key_buffer(i).data_ptr()
-            for i in range(self.start_layer, self.start_layer + self.layer_num)
-        ] + [
-            self._get_value_buffer(i).data_ptr()
-            for i in range(self.start_layer, self.start_layer + self.layer_num)
-        ]
-        kv_data_lens = [
-            self._get_key_buffer(i).nbytes
-            for i in range(self.start_layer, self.start_layer + self.layer_num)
-        ] + [
-            self._get_value_buffer(i).nbytes
-            for i in range(self.start_layer, self.start_layer + self.layer_num)
-        ]
-        kv_item_lens = [
-            self._get_key_buffer(i)[0].nbytes
-            for i in range(self.start_layer, self.start_layer + self.layer_num)
-        ] + [
-            self._get_value_buffer(i)[0].nbytes
-            for i in range(self.start_layer, self.start_layer + self.layer_num)
-        ]
-        return kv_data_ptrs, kv_data_lens, kv_item_lens
+        """PD transfers whole pages, including every head and page offset."""
+        buffers = self.k_buffer + self.v_buffer
+        return (
+            [buf.data_ptr() for buf in buffers],
+            [buf.nbytes for buf in buffers],
+            [buf[0].nbytes for buf in buffers],
+        )
 
-    def get_cpu_copy(self, indices):
-        """Copy KV cache pages from GPU to CPU in chunks."""
+    def _slot_indices(self, slots):
+        # Flattening [block, head, offset, dim] would mix heads and tokens.
+        slots = torch.as_tensor(slots, device=self.device, dtype=torch.long).reshape(-1)
+        return slots // self.page_size, slice(None), slots % self.page_size
+
+    def get_cpu_copy(self, indices, mamba_indices=None):
+        """Gather token rows in the allocator's layer-major, chunked format."""
         torch.cuda.synchronize()
-        is_4d = self.head_dim != self.v_head_dim
-        kv_cache_cpu = []
+        kv_cache_cpu = [[] for _ in range(self.layer_num)]
         chunk_size = self.cpu_offloading_chunk_size
-        for layer_id in range(self.layer_num):
-            kv_cache_cpu.append([])
-            k_buf = self.k_buffer[layer_id]
-            v_buf = self.v_buffer[layer_id]
-            if is_4d:
-                k_flat = k_buf.reshape(-1, self.head_num, self.head_dim)
-                v_flat = v_buf.reshape(-1, self.head_num, self.head_dim)
-            else:
-                k_flat = k_buf
-                v_flat = v_buf
-            for i in range(0, len(indices), chunk_size):
-                chunk_indices = indices[i : i + chunk_size]
-                k_cpu = k_flat[chunk_indices].to("cpu", non_blocking=True)
-                v_cpu = v_flat[chunk_indices].to("cpu", non_blocking=True)
-                kv_cache_cpu[-1].append([k_cpu, v_cpu])
+        for start in range(0, len(indices), chunk_size):
+            index = self._slot_indices(indices[start : start + chunk_size])
+            for layer, (k, v) in enumerate(zip(self.k_buffer, self.v_buffer)):
+                kv_cache_cpu[layer].append(
+                    [
+                        k[index].to("cpu", non_blocking=True),
+                        v[index].to("cpu", non_blocking=True),
+                    ]
+                )
         torch.cuda.synchronize()
         return kv_cache_cpu
 
-    def load_cpu_copy(self, kv_cache_cpu, indices):
-        """Load KV cache pages from CPU back to GPU in chunks."""
+    def load_cpu_copy(self, kv_cache_cpu, indices, mamba_indices=None):
+        """Scatter token rows into their physical pages, preserving other slots."""
         torch.cuda.synchronize()
-        is_4d = self.head_dim != self.v_head_dim
         chunk_size = self.cpu_offloading_chunk_size
-        for layer_id in range(self.layer_num):
-            k_buf = self.k_buffer[layer_id]
-            v_buf = self.v_buffer[layer_id]
-            if is_4d:
-                k_flat = k_buf.reshape(-1, self.head_num, self.head_dim)
-                v_flat = v_buf.reshape(-1, self.head_num, self.head_dim)
-            else:
-                k_flat = k_buf
-                v_flat = v_buf
-            for i in range(0, len(indices), chunk_size):
-                chunk_indices = indices[i : i + chunk_size]
-                k_cpu, v_cpu = (
-                    kv_cache_cpu[layer_id][i // chunk_size][0],
-                    kv_cache_cpu[layer_id][i // chunk_size][1],
-                )
-                assert k_cpu.shape[0] == v_cpu.shape[0] == len(chunk_indices)
-                k_chunk = k_cpu.to(k_flat.device, non_blocking=True)
-                v_chunk = v_cpu.to(v_flat.device, non_blocking=True)
-                k_flat[chunk_indices] = k_chunk
-                v_flat[chunk_indices] = v_chunk
+        for start in range(0, len(indices), chunk_size):
+            index = self._slot_indices(indices[start : start + chunk_size])
+            for layer, (k, v) in enumerate(zip(self.k_buffer, self.v_buffer)):
+                k_cpu, v_cpu = kv_cache_cpu[layer][start // chunk_size]
+                assert k_cpu.shape[0] == v_cpu.shape[0] == index[0].numel()
+                k[index] = k_cpu.to(k.device, non_blocking=True)
+                v[index] = v_cpu.to(v.device, non_blocking=True)
         torch.cuda.synchronize()
 
 
@@ -238,8 +184,12 @@ class KunlunMLATokenToKVPool(MLATokenToKVPool):
         set_mla_kv_buffer_triton(
             self.kv_buffer[layer_id],
             loc,
-            cache_k_nope.contiguous().view(cache_k_nope.shape[0], cache_k_nope.shape[-1]),
-            cache_k_rope.contiguous().view(cache_k_rope.shape[0], cache_k_rope.shape[-1]),
+            cache_k_nope.contiguous().view(
+                cache_k_nope.shape[0], cache_k_nope.shape[-1]
+            ),
+            cache_k_rope.contiguous().view(
+                cache_k_rope.shape[0], cache_k_rope.shape[-1]
+            ),
         )
 
     def get_mla_kv_buffer(
@@ -273,4 +223,5 @@ class KunlunMLATokenToKVPool(MLATokenToKVPool):
 
 class KunlunNSATokenToKVPool(DSATokenToKVPool):
     """Kunlun DSA/NSA KV pool with int8 index buffer dtype."""
+
     index_k_with_scale_buffer_dtype = torch.int8
