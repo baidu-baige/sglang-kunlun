@@ -183,8 +183,129 @@ async def _skip_hisparse_pd_warmup(original_fn, *args, **kwargs):
     return await original_fn(*args, **kwargs)
 
 
+# ---------------------------------------------------------------------------
+# Tail-graph startup warmup
+#
+# The prefill late-layer tail graph captures lazily on its first eligible
+# prefill (after RowBucketGraphRunner's warm gate).  The normal PD warmup only
+# sends a 4-token request, so the graph capture otherwise lands on the first
+# real 32K request.  When tail graph is enabled, add one full-prefill-size
+# synthetic request to the PD warmup so the buckets are captured before the
+# server is marked ready.  Set SGLANG_KUNLUN_PREFILL_TAIL_GRAPH_WARMUP=0 to
+# restore the old lazy-capture behavior.
+# ---------------------------------------------------------------------------
+def _tail_graph_warmup_enabled() -> bool:
+    import os
+
+    tail_enabled = os.environ.get("SGLANG_KUNLUN_PREFILL_TAIL_GRAPH", "1")
+    if tail_enabled.strip().lower() in ("0", "false", "no", "off"):
+        return False
+    warmup_enabled = os.environ.get("SGLANG_KUNLUN_PREFILL_TAIL_GRAPH_WARMUP", "1")
+    if warmup_enabled.strip().lower() in ("0", "false", "no", "off"):
+        return False
+    try:
+        from sglang.srt.runtime_context import get_disagg, get_exec, get_parallel
+
+        if get_disagg().disaggregation_mode != "prefill":
+            return False
+        if not get_exec().features.enable_decoder_swa_bounded_replay:
+            return False
+        if get_parallel().attn_cp_size <= 1:
+            # The CP tail hook is the optimization this warmup targets.
+            return False
+    except Exception:
+        return False
+    return True
+
+
+def _tail_graph_warmup_tokens() -> int:
+    try:
+        from sglang.srt.runtime_context import get_schedule
+
+        schedule = get_schedule()
+        tokens = getattr(schedule, "max_prefill_tokens", None)
+        if tokens is None:
+            tokens = getattr(schedule, "chunked_prefill_size", None)
+        tokens = int(tokens or 32768)
+        return max(1, tokens)
+    except Exception:
+        return 32768
+
+
+async def _send_tail_graph_warmup_requests(url, headers, ssl_verify, timeout):
+    import ssl
+
+    import aiohttp
+
+    from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST
+    from sglang.srt.runtime_context import get_parallel
+
+    ssl_context = (
+        ssl_verify
+        if isinstance(ssl_verify, bool)
+        else ssl.create_default_context(cafile=ssl_verify)
+    )
+    num_tokens = _tail_graph_warmup_tokens()
+    # Four cycling valid text token ids; the content is irrelevant to shape and
+    # graph capture, only the request length matters.
+    input_ids = ([10, 11, 12, 13] * ((num_tokens + 3) // 4))[:num_tokens]
+    logger.warning(
+        "sglang-kunlun: sending %d-token prefill warmup request to capture tail graph",
+        num_tokens,
+    )
+
+    async def send_one(session, dp_rank):
+        payload = {
+            "sampling_params": {
+                "temperature": 0.0,
+                "max_new_tokens": 1,
+                "ignore_eos": True,
+            },
+            "bootstrap_host": FAKE_BOOTSTRAP_HOST,
+            "bootstrap_room": dp_rank,
+            "input_ids": input_ids,
+            "routed_dp_rank": dp_rank,
+        }
+        async with session.post(
+            url + "/generate", json=payload, ssl=ssl_context
+        ) as response:
+            await response.read()
+            return response.status
+
+    async with aiohttp.ClientSession(
+        timeout=aiohttp.ClientTimeout(total=timeout), headers=headers
+    ) as session:
+        for dp_rank in range(get_parallel().num_dp_ranks):
+            status = await send_one(session, dp_rank)
+            if status != 200:
+                logger.warning(
+                    "sglang-kunlun: tail graph warmup request failed: "
+                    "dp_rank=%s status=%s",
+                    dp_rank,
+                    status,
+                )
+
+
+@plugin_hook(
+    "sglang.srt.entrypoints.http_server._send_disaggregation_warmup_requests",
+    type=HookType.AROUND,
+)
+async def _warmup_tail_graph_kunlun(
+    original_fn, url, headers, ssl_verify, timeout
+):
+    status_codes = await original_fn(url, headers, ssl_verify, timeout)
+    if _tail_graph_warmup_enabled():
+        try:
+            await _send_tail_graph_warmup_requests(url, headers, ssl_verify, timeout)
+        except Exception:
+            logger.exception("sglang-kunlun: tail graph warmup request failed")
+    return status_codes
+
+
 # Imported here so their hooks register with the rest of the package. Must stay
 # at the bottom: ``mooncake.conn`` reads ``ALIGNMENT_2M`` from this module.
+# The DSPARK draft seed across the PD boundary lives in its own module; importing
+# it here registers its hooks with the rest of the disaggregation package.
 from sglang_kunlun.hooks.disaggregation import dspark_hidden_states  # noqa: E402,F401
 from sglang_kunlun.hooks.disaggregation import fake_send_noop  # noqa: E402,F401
 from sglang_kunlun.hooks.disaggregation import mooncake  # noqa: E402,F401
