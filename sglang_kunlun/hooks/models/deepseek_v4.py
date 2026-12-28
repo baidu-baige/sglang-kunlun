@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextvars
 from typing import Optional
 
 import torch
@@ -18,6 +19,14 @@ from .mtp_input_correction import strip_correction_blocks
 # Escape hatch for a router-precision bisect: restores the fp32 router GEMM that
 # ``moe_gate_forward_kunlun`` used to run for every non-DSV4 model.
 _MOE_GATE_FORCE_FP32 = get_bool_env_var("KUNLUN_MOE_GATE_FP32")
+
+# While set, the CP decoder tail graph body runs ``_forward_prepare``'s local KV
+# store branch: ``is_cp_active_kunlun`` (hooks/layers/cp/bcg.py) reads this and
+# reports CP inactive for the duration of the wrapped call, so upstream's
+# ``use_cp`` branch yields to ``in_replay_tail_graph()``'s eager local store.
+_tail_local_store_cp = contextvars.ContextVar(
+    "kunlun_tail_local_store_cp", default=False
+)
 
 
 def _store_kv_to_swa_cache_direct(self, kv, forward_batch, attn_backend) -> None:
@@ -123,6 +132,33 @@ def mqa_forward_prepare_kunlun(
     from sglang.srt.layers.cp.utils import is_cp_active
 
     use_cp = is_cp_active(forward_batch)
+
+    if use_cp:
+        from sglang.srt.models.deepseek_v4_replay_tail import in_replay_tail_graph
+
+        if in_replay_tail_graph():
+            # The decoder tail graph stores this rank's local KV rows.  Run
+            # upstream ``_forward_prepare`` with CP reported inactive for this
+            # call only, so its ``use_cp`` branch yields to the
+            # ``in_replay_tail_graph()`` eager local store instead of the
+            # globally-ordered fused store (whose KV rows do not match the
+            # tail body's local rows).
+            token = _tail_local_store_cp.set(True)
+            try:
+                return original_fn(
+                    self,
+                    x,
+                    positions,
+                    forward_batch,
+                    attn_backend,
+                    q_out,
+                    x_quant=x_quant,
+                    q_rope_out=q_rope_out,
+                    k_nope_out=k_nope_out,
+                    k_rope_out=k_rope_out,
+                )
+            finally:
+                _tail_local_store_cp.reset(token)
 
     if (
         not (
@@ -755,3 +791,41 @@ def get_image_feature_unwrap_shm_kunlun(original_fn, self, items):
         if getattr(item, "feature", None) is not None:
             item.feature = unwrap(item.feature)
     return original_fn(self, items)
+
+
+@plugin_hook(
+    "sglang.srt.models.deepseek_v4.deepseek_v4_engram_hash_ids",
+    type=HookType.REPLACE,
+)
+def deepseek_v4_engram_hash_ids_kunlun(hasher, input_ids, out) -> None:
+    """Hash only the live rows of a graph-padded batch, then zero the padding.
+
+    A prefill-graph capture batch is padded to the bucket; hashing the padding
+    rows commits history on the wrong last token.  Hash the live prefix and
+    zero the bucket padding rows the CP slice and captured layers will see.
+    """
+    from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph.context_manager import (
+        get_tc_piecewise_forward_context,
+    )
+
+    forward_batch = get_tc_piecewise_forward_context().forward_batch
+    lens_cpu = getattr(forward_batch, "extend_seq_lens_cpu", None)
+    live = (
+        int(sum(int(n) for n in lens_cpu))
+        if lens_cpu is not None
+        else int(input_ids.shape[0])
+    )
+    if 0 < live < int(input_ids.shape[0]):
+        from dataclasses import replace
+
+        out_loc = getattr(forward_batch, "out_cache_loc", None)
+        live_batch = replace(
+            forward_batch,
+            positions=forward_batch.positions[:live],
+            out_cache_loc=None if out_loc is None else out_loc[:live],
+            extend_num_tokens=live,
+        )
+        out[:live].copy_(hasher(input_ids[:live], live_batch))
+        out[live:].zero_()
+    else:
+        out.copy_(hasher(input_ids, forward_batch))

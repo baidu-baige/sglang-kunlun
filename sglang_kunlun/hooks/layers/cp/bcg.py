@@ -34,6 +34,7 @@ interleave strategy this platform runs.
 from __future__ import annotations
 
 import logging
+import os
 
 import torch
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
@@ -45,6 +46,12 @@ from sglang.srt.plugins.hook_registry import HookType, plugin_hook
 logger = logging.getLogger(__name__)
 
 _KUNLUN_PREFILL_CP_STRATEGY = "interleave"
+# Set SGLANG_KUNLUN_PREFILL_BCG=0 to disable Kunlun CP breakable graph.
+# The default remains enabled for backward compatibility.
+_KUNLUN_PREFILL_BCG_ENABLED = os.environ.get(
+    "SGLANG_KUNLUN_PREFILL_BCG", "1"
+).strip().lower() not in ("0", "false", "no", "off")
+_BCG_DEBUG = os.environ.get("SGLANG_KUNLUN_DEBUG_BCG", "0") == "1"
 # Two prefill backends reach this platform's CP path. ``kunlun_compressed`` is
 # the DSV4 backend the 0.5.22 work was validated on; ``nsa``/``dsa`` is the
 # upstream DeepseekSparseAttnBackend that ``--attention-backend nsa`` resolves
@@ -304,7 +311,16 @@ def is_cp_active_kunlun(original, forward_batch) -> bool:
     Ragged drafts and verify/decode draft extends retain their own row layouts.
     Eagle's ordinary prefill extend carries full target hidden states, which
     cp_shard_model_inputs shards together with embeddings and positions.
+
+    While ``_tail_local_store_cp`` is set (see hooks/models/deepseek_v4.py), the
+    CP decoder tail graph body runs ``_forward_prepare``'s local KV store: report
+    CP inactive for that call so upstream's ``use_cp`` branch yields to the
+    ``in_replay_tail_graph()`` eager local store.
     """
+    from sglang_kunlun.hooks.models.deepseek_v4 import _tail_local_store_cp
+
+    if _tail_local_store_cp.get():
+        return False
     if getattr(forward_batch, "_kunlun_ragged_draft_extend", False):
         return False
     forward_mode = getattr(forward_batch, "forward_mode", None)
@@ -323,6 +339,48 @@ def is_cp_active_kunlun(original, forward_batch) -> bool:
         ):
             return False
     return original(forward_batch)
+
+
+def _bcg_resolved_backend(server_args):
+    """Return the resolved server attrs and prefill attention backend."""
+    resolved = server_args._resolved() if hasattr(server_args, "_resolved") else None
+    if resolved is None:
+        from sglang.srt.arg_groups.overrides import (
+            attention_backends_of,
+            resolved_view,
+        )
+
+        resolved = resolved_view(server_args)
+        prefill_attention_backend, _ = attention_backends_of(resolved)
+    else:
+        prefill_attention_backend, _ = server_args._resolved_attention_backends()
+    return resolved, prefill_attention_backend
+
+
+def _bcg_debug_support(upstream_result, server_args, resolved, prefill_attention_backend, accepted):
+    """Log every condition that decides whether Kunlun CP-BCG is accepted."""
+    cp_enabled = bool(getattr(resolved, "enable_prefill_cp", False))
+    cp_strategy = getattr(resolved, "cp_strategy", None)
+    tp_size = getattr(resolved, "tp_size", getattr(server_args, "tp_size", None))
+    attn_cp_size = getattr(resolved, "attn_cp_size", None)
+    backend_ok = prefill_attention_backend in _KUNLUN_PREFILL_ATTENTION_BACKENDS
+    checks = {
+        "enable_prefill_cp": cp_enabled,
+        "cp_strategy_is_interleave": cp_strategy == _KUNLUN_PREFILL_CP_STRATEGY,
+        "attn_cp_size_equals_tp_size": attn_cp_size == tp_size,
+        "attention_backend_supported": backend_ok,
+    }
+    logger.info(
+        "[bcg-debug] supports_prefill_cp_bcg: bcg_env_enabled=%s upstream=%s accepted=%s "
+        "enable_prefill_cp=%s cp_strategy=%s expected_cp_strategy=%s "
+        "attn_cp_size=%s tp_size=%s prefill_attention_backend=%s checks=%s",
+        _KUNLUN_PREFILL_BCG_ENABLED, upstream_result, accepted, cp_enabled,
+        cp_strategy, _KUNLUN_PREFILL_CP_STRATEGY, attn_cp_size, tp_size,
+        prefill_attention_backend, checks,
+    )
+    if _KUNLUN_PREFILL_BCG_ENABLED and not accepted:
+        failed = [name for name, ok in checks.items() if not ok]
+        logger.warning("[bcg-debug] Kunlun CP-BCG rejected; failed checks=%s", failed)
 
 
 @plugin_hook(
@@ -354,6 +412,19 @@ def execute_prefill_cp_bcg_kunlun(
     cp_input = runner.prefill_cp_bcg_input
     assert cp_input is not None
     model = runner.model_runner.model
+    if _BCG_DEBUG:
+        postprocess_cp_output = getattr(model, "postprocess_cp_output", None)
+        logger.info(
+            "[bcg-debug] execute_prefill_cp_bcg: model=%s static_num_tokens=%s "
+            "raw_num_tokens=%s cp_input=%s postprocess_cp_output=%s last_rank=%s",
+            type(model).__name__, static_num_tokens, raw_num_tokens,
+            type(cp_input).__name__, callable(postprocess_cp_output),
+            getattr(getattr(model, "pp_group", None), "is_last_rank", None),
+        )
+        if not callable(postprocess_cp_output):
+            logger.warning(
+                "[bcg-debug] model has no postprocess_cp_output; fallback tuple/gather path will run"
+            )
     with runner._prefill_forward_context(
         static_forward_batch,
         num_tokens=static_num_tokens,
@@ -365,6 +436,16 @@ def execute_prefill_cp_bcg_kunlun(
             **kwargs,
         )
         local_output = _slice_output_rows(local_output, cp_input.live_local_tokens)
+
+        if not model.pp_group.is_last_rank:
+            return _slice_output_rows(local_output, cp_input.eager_local_tokens)
+
+        # Let the model's own CP postprocessor gather the output layout and
+        # handle DSpark aux hidden states, bounded-replay tail rows and
+        # logits metadata the same way the eager CP runner does.
+        postprocess_cp_output = getattr(model, "postprocess_cp_output", None)
+        if postprocess_cp_output is not None:
+            return postprocess_cp_output(local_output, static_forward_batch)
 
         capture_aux_hidden_states = getattr(model, "capture_aux_hidden_states", False)
         aux_hidden_states = None
@@ -470,23 +551,24 @@ def select_replay_bucket_for_batch_kunlun(
 )
 def supports_prefill_cp_bcg_kunlun(result, server_args, *args, **kwargs):
     """Accept CP-BCG for Kunlun interleave CP on either Kunlun prefill backend."""
+    if not _KUNLUN_PREFILL_BCG_ENABLED:
+        if _BCG_DEBUG:
+            logger.warning("[bcg-debug] SGLANG_KUNLUN_PREFILL_BCG disabled; vetoing BCG (upstream=%s)", result)
+        logger.info("Kunlun prefill BCG disabled by SGLANG_KUNLUN_PREFILL_BCG")
+        return False
     if result:
+        if _BCG_DEBUG:
+            try:
+                resolved, prefill_attention_backend = _bcg_resolved_backend(server_args)
+                _bcg_debug_support(result, server_args, resolved, prefill_attention_backend, True)
+            except Exception:
+                logger.exception("[bcg-debug] failed to inspect accepted upstream BCG config")
         return result
 
-    resolved = server_args._resolved() if hasattr(server_args, "_resolved") else None
-    if resolved is None:
-        # 0.5.19: resolved fields live in the resolution stash, projected by
-        # resolved_view; the attention backends come from the same helper the
-        # core's own supports_prefill_cp_bcg uses.
-        from sglang.srt.arg_groups.overrides import (
-            attention_backends_of,
-            resolved_view,
-        )
-
-        resolved = resolved_view(server_args)
-        prefill_attention_backend, _ = attention_backends_of(resolved)
-    else:
-        prefill_attention_backend, _ = server_args._resolved_attention_backends()
+    # 0.5.19: resolved fields live in the resolution stash, projected by
+    # resolved_view; the attention backends come from the same helper the
+    # core's own supports_prefill_cp_bcg uses.
+    resolved, prefill_attention_backend = _bcg_resolved_backend(server_args)
     # 0.5.19 keeps the resolved CP decisions in the stash, so the raw
     # ServerAttrs fields can still read False after `--enable-dsa-prefill-...`
     # was resolved into enable_prefill_cp=True; read everything from the view.
@@ -496,6 +578,8 @@ def supports_prefill_cp_bcg_kunlun(result, server_args, *args, **kwargs):
         and getattr(resolved, "cp_strategy", None) == _KUNLUN_PREFILL_CP_STRATEGY
         and prefill_attention_backend in _KUNLUN_PREFILL_ATTENTION_BACKENDS
     )
+    if _BCG_DEBUG:
+        _bcg_debug_support(result, server_args, resolved, prefill_attention_backend, supported)
     if supported:
         logger.warning(
             "Enabling breakable prefill CUDA graph for Kunlun CP: "
@@ -506,3 +590,88 @@ def supports_prefill_cp_bcg_kunlun(result, server_args, *args, **kwargs):
             prefill_attention_backend,
         )
     return supported
+
+
+@plugin_hook(
+    "sglang.srt.layers.cp.bcg.bcg.PrefillCPBCGInput.create",
+    type=HookType.AROUND,
+)
+def prefill_cp_bcg_input_create_kunlun(original, cls, runner, *args, **kwargs):
+    """Map Kunlun's prefill attention backend names to the 1.0 CP-BCG input.
+
+    ``supports_prefill_cp_bcg_kunlun`` accepts ``kunlun_compressed`` / ``nsa``
+    for interleave CP, but v1.0.0's ``PrefillCPBCGInput.create`` converts the
+    resolved backend name through ``CPAttentionBackendKind.from_string``, whose
+    enum only knows the upstream names.  Map ``kunlun_compressed`` to DSV4 and
+    the DSA-family names to DSA so the DSV4 adapter is picked for DSV4.1 and
+    the interleave adapter for GLM-family backends.
+    """
+    from sglang.srt.layers.cp.bcg.bcg import PrefillCPBCGInput
+
+    if cls is PrefillCPBCGInput:
+        from sglang.srt.arg_groups.overrides import (
+            attention_backends_of,
+            resolved_view,
+        )
+
+        backend, _ = attention_backends_of(
+            resolved_view(runner.model_runner.server_args)
+        )
+        if _BCG_DEBUG:
+            logger.info(
+                "[bcg-debug] PrefillCPBCGInput.create: backend=%s recognized=%s "
+                "bcg_env_enabled=%s",
+                backend, backend in _KUNLUN_PREFILL_ATTENTION_BACKENDS,
+                _KUNLUN_PREFILL_BCG_ENABLED,
+            )
+        if backend in _KUNLUN_PREFILL_ATTENTION_BACKENDS:
+            from sglang.srt.layers.cp.base import (
+                CPAttentionBackendKind,
+                get_cp_strategy_kind,
+            )
+            from sglang.srt.layers.cp.bcg import get_cp_bcg_input_type
+
+            mapped = (
+                CPAttentionBackendKind.DSV4
+                if backend == "kunlun_compressed"
+                else CPAttentionBackendKind.DSA
+            )
+            if _BCG_DEBUG:
+                logger.info(
+                    "[bcg-debug] PrefillCPBCGInput mapping: backend=%s mapped=%s strategy=%s",
+                    backend, mapped, get_cp_strategy_kind(),
+                )
+            return get_cp_bcg_input_type(
+                get_cp_strategy_kind(), mapped
+            ).create(runner)
+        elif _BCG_DEBUG:
+            logger.warning(
+                "[bcg-debug] PrefillCPBCGInput.create called with unrecognized "
+                "Kunlun BCG backend=%s",
+                backend,
+            )
+    return original(cls, runner, *args, **kwargs)
+
+
+@plugin_hook(
+    "sglang.srt.layers.cp.interleave.InterleaveCPStrategy.moe_num_token_non_padded",
+    type=HookType.REPLACE,
+)
+def moe_num_token_non_padded_kunlun(self, forward_batch):
+    """Mask physical CP padding before the dispatch/combine all-to-alls.
+
+    ``lengths`` is a host list, so a plain ``torch.tensor(v, device=...)`` is a
+    *pageable* host->device copy: it blocks the host and drains the stream.  The
+    value is already known on the CPU side, so fill a device tensor instead --
+    same 0-dim tensor, same stream order, no H2C.
+    """
+    metadata = forward_batch.attn_cp_metadata
+    if metadata.moe_local_token_count is None:
+        lengths = metadata.per_rank_logical_token or metadata.per_rank_actual_token
+        metadata.moe_local_token_count = torch.full(
+            (),
+            int(lengths[self.cp_rank]),
+            dtype=torch.int32,
+            device=forward_batch.input_ids.device,
+        )
+    return metadata.moe_local_token_count
