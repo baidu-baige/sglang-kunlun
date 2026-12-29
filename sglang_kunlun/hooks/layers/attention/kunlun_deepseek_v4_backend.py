@@ -628,11 +628,30 @@ def _mixed_cache_l3_buffer(device, stream):
 
 
 def _mixed_cache_side_stream(device):
-    """Return a per-device side stream for hybrid_attention_with_mixed_cache."""
-    streams = getattr(_mixed_cache_side_stream, "_streams", None)
+    """Return a per-device side stream for hybrid_attention_with_mixed_cache.
+
+    Separate capture-time and eager-time side streams so single-node deployments
+    that both capture decode CUDA graphs and run eager prefill do not reuse a
+    graph-captured side stream on eager ``hybrid_attention_with_mixed_cache``
+    calls (which otherwise deadlocks at L=2 eager prefill under DP8+dg1).
+    Set ``SGLANG_KUNLUN_SEP_EAGER_SIDE_STREAM=0`` to restore a single shared
+    stream.
+    """
+    sep = (
+        os.environ.get("SGLANG_KUNLUN_SEP_EAGER_SIDE_STREAM", "1")
+        .strip()
+        .lower()
+        not in ("0", "false", "no")
+    )
+    attr = (
+        "_streams_cap"
+        if (sep and torch.cuda.is_current_stream_capturing())
+        else "_streams"
+    )
+    streams = getattr(_mixed_cache_side_stream, attr, None)
     if streams is None:
         streams = {}
-        _mixed_cache_side_stream._streams = streams
+        setattr(_mixed_cache_side_stream, attr, streams)
     device = torch.device(device)
     if device.index is None:
         device = torch.device(device.type, torch.cuda.current_device())
@@ -1788,11 +1807,285 @@ def _cp_short_prompt_needs_reference(forward_batch) -> bool:
     return _dsa_cp_prefill_ranks(forward_batch) is None
 
 
-def _make_cp_prefill_lod(core_metadata, num_queries: int, device: torch.device):
+def _cp_lod_host_enabled() -> bool:
+    return os.environ.get(
+        "SGLANG_KUNLUN_CP_LOD_HOST", "1"
+    ).strip().lower() not in ("0", "false", "no")
+
+
+def _host_int_list(value):
+    """`List[int]` or host-resident tensor -> `list[int]`, else None.
+
+    `ForwardBatch.seq_lens_cpu` is a CPU *tensor* while `extend_seq_lens_cpu` is a
+    plain list, so the rebuild accepts both. A tensor that is not on the host is
+    refused outright: converting it would sync, which is exactly what this path
+    exists to avoid.
+    """
+    if value is None:
+        return None
+    if isinstance(value, torch.Tensor):
+        if value.device.type != "cpu" or value.numel() == 0:
+            return None
+        return value.tolist()
+    try:
+        out = [int(v) for v in value]
+    except TypeError:
+        return None
+    return out or None
+
+
+def _cp_lod_from_host_lengths(
+    forward_batch,
+    total_rows: int,
+    num_queries: int,
+    cp_rank: int,
+    cp_size: int,
+    tail=None,
+):
+    """The CP per-token LoD rebuilt from the scheduler's host lengths.
+
+    ``seq_lens_casual`` is a pure function of data the scheduler already holds:
+    each request contributes ``[seq_len - extend_len + 1, ..., seq_len]``, the
+    fused batch pads the tail with ones, then CP takes every ``cp_size``-th row
+    from ``cp_rank``. Reading the device vector back instead costs one stream
+    synchronize per prefill step, and on P800 that wait measures ~53 ms every
+    step because the host has run a whole layer stack ahead.
+
+    Under decoder SWA bounded replay, the late layers run only each request's
+    ``tail.extend_seq_lens_cpu`` rows (at the end of the extend). Those rows are
+    a subset of the full extend, so CP ownership is still decided by the
+    original extend-row index ``% cp_size``; slicing the tail values directly
+    would apply the wrong CP phase whenever the tail starts off a rank boundary.
+
+    Returns None (caller keeps the device read) when the host lengths are absent.
+    """
+    seq_lens = _host_int_list(getattr(forward_batch, "seq_lens_cpu", None))
+    full_extend_lens = _host_int_list(
+        getattr(forward_batch, "extend_seq_lens_cpu", None)
+    )
+    if not seq_lens or not full_extend_lens:
+        return None
+
+    if tail is None:
+        values = []
+        for seq_len, extend_len in zip(seq_lens, full_extend_lens):
+            seq_len, extend_len = int(seq_len), int(extend_len)
+            if extend_len > 0:
+                values.extend(range(seq_len - extend_len + 1, seq_len + 1))
+        if total_rows > len(values):
+            values.extend([1] * (total_rows - len(values)))
+        local = values[cp_rank::cp_size]
+        local = local[:num_queries]
+        if len(local) < num_queries:
+            local.extend([1] * (num_queries - len(local)))
+        return local
+
+    tail_lens = _host_int_list(getattr(tail, "extend_seq_lens_cpu", None))
+    if (
+        not tail_lens
+        or len(tail_lens) != len(seq_lens)
+        or len(full_extend_lens) != len(seq_lens)
+    ):
+        return None
+    local = []
+    row_base = 0
+    for seq_len, tail_len, full_extend_len in zip(
+        seq_lens, tail_lens, full_extend_lens
+    ):
+        seq_len, tail_len, full_extend_len = (
+            int(seq_len),
+            int(tail_len),
+            int(full_extend_len),
+        )
+        if tail_len > 0:
+            tail_start = full_extend_len - tail_len
+            first_len = seq_len - tail_len + 1
+            for offset in range(tail_len):
+                if (row_base + tail_start + offset) % cp_size == cp_rank:
+                    local.append(first_len + offset)
+        row_base += full_extend_len
+    local = local[:num_queries]
+    if len(local) < num_queries:
+        local.extend([1] * (num_queries - len(local)))
+    return local
+
+
+# True/False once the host rebuild has been checked against the device vector;
+# None until the first comparison. A mismatch disables it for the process.
+_CP_LOD_HOST_OK: Optional[bool] = None
+_CP_LOD_DEBUG_COMPARE = os.environ.get("SGLANG_KUNLUN_DEBUG_CP_LOD", "0") == "1"
+_CP_LOD_TAIL_DEBUG = os.environ.get("SGLANG_KUNLUN_DEBUG_TAIL_GRAPH", "0") == "1"
+_CP_LOD_DEBUG_ANNOUNCED = False
+_CP_LOD_TAIL_DEBUG_ANNOUNCED = False
+
+
+def _cp_lod_debug_summary(value, limit: int = 64):
+    """Short, sync-safe summary of a host/device batch field for debug logs."""
+    if value is None:
+        return None
+    if isinstance(value, torch.Tensor):
+        shape = tuple(value.shape)
+        try:
+            vals = value.reshape(-1).tolist()
+        except Exception:
+            return {"shape": shape, "device": str(value.device)}
+        return {"shape": shape, "len": len(vals), "values": vals[:limit]}
+    try:
+        vals = list(value)
+    except TypeError:
+        return repr(value)
+    return {"len": len(vals), "values": vals[:limit]}
+
+
+def _cp_lod_debug_batch(
+    forward_batch, num_queries: int, total_rows: int, cp_rank: int, cp_size: int, tail=None
+):
+    """Fields needed to diagnose a host/device CP LoD disagreement."""
+    fields = {}
+    for name in (
+        "forward_mode",
+        "batch_size",
+        "extend_num_tokens",
+        "seq_lens_cpu",
+        "extend_seq_lens_cpu",
+        "extend_prefix_lens_cpu",
+        "seq_lens",
+        "extend_seq_lens",
+        "extend_prefix_lens",
+        "positions",
+        "req_pool_indices_cpu",
+        "req_pool_indices",
+        "is_extend_in_batch",
+        "attn_tp_sequence_sharded",
+    ):
+        fields[name] = _cp_lod_debug_summary(getattr(forward_batch, name, None))
+    cp_meta = getattr(forward_batch, "attn_cp_metadata", None)
+    if cp_meta is not None:
+        fields["attn_cp_metadata"] = {
+            name: _cp_lod_debug_summary(getattr(cp_meta, name, None))
+            for name in (
+                "total_seq_lens",
+                "per_rank_actual_token",
+                "per_rank_logical_token",
+                "max_rank_len",
+            )
+        }
+    if tail is not None:
+        fields["late_layer_tail"] = {
+            name: _cp_lod_debug_summary(getattr(tail, name, None))
+            for name in ("extend_seq_lens_cpu", "local_lens_cpu", "pad_rows")
+        }
+    fields["cp"] = f"{cp_rank}/{cp_size}"
+    fields["num_queries"] = num_queries
+    fields["total_rows"] = total_rows
+    return fields
+
+
+def _cp_lod_host_tensor(core_metadata, forward_batch, num_queries: int, tail=None):
+    """The host-built CP LoD as an int32 tensor, or None when unavailable.
+
+    Verified once per process against `seq_lens_casual`: on any disagreement this
+    returns None forever after, so the caller keeps the device read.
+    """
+    global _CP_LOD_HOST_OK
+    total_rows = int(core_metadata.seq_lens_casual.shape[0])
+    from sglang.srt.runtime_context import get_parallel
+
+    parallel = get_parallel()
+    host = _cp_lod_from_host_lengths(
+        forward_batch,
+        total_rows,
+        num_queries,
+        parallel.attn_cp_rank,
+        parallel.attn_cp_size,
+        tail=tail,
+    )
+    if host is None:
+        return None
+    host_t = torch.clamp(torch.tensor(host, dtype=torch.int32), min=1).contiguous()
+    tail_debug = (
+        tail is not None
+        and _CP_LOD_TAIL_DEBUG
+        and not is_in_breakable_cuda_graph()
+    )
+    if _CP_LOD_HOST_OK is None or (
+        _CP_LOD_DEBUG_COMPARE and not is_in_breakable_cuda_graph()
+    ) or tail_debug:
+        device_t = core_metadata.seq_lens_casual.to("cpu", non_blocking=False).to(
+            torch.int32
+        )
+        if device_t.shape[0] > num_queries:
+            device_t = device_t[:num_queries]
+        elif device_t.shape[0] < num_queries:
+            device_t = torch.cat(
+                [
+                    device_t,
+                    torch.ones(num_queries - device_t.shape[0], dtype=torch.int32),
+                ]
+            )
+        device_t = torch.clamp(device_t, min=1).contiguous()
+        if not torch.equal(host_t, device_t):
+            if _CP_LOD_DEBUG_COMPARE or tail_debug:
+                logger.warning(
+                    "[cp-lod-debug] host/device mismatch: host=%s device=%s num_queries=%d "
+                    "batch=%s",
+                    host_t[:64].tolist(), device_t[:64].tolist(), num_queries,
+                    _cp_lod_debug_batch(
+                        forward_batch, num_queries, total_rows,
+                        parallel.attn_cp_rank, parallel.attn_cp_size, tail=tail,
+                    ),
+                )
+            logger.warning(
+                "kunlun: CP LoD host rebuild disagreed with seq_lens_casual; "
+                "staying on the device read for this process"
+            )
+            _CP_LOD_HOST_OK = False
+            return None
+        _CP_LOD_HOST_OK = True
+        if _CP_LOD_DEBUG_COMPARE or tail_debug:
+            global _CP_LOD_DEBUG_ANNOUNCED, _CP_LOD_TAIL_DEBUG_ANNOUNCED
+            if not _CP_LOD_DEBUG_ANNOUNCED:
+                _CP_LOD_DEBUG_ANNOUNCED = True
+                logger.info(
+                    "[cp-lod-debug] host/device LoD match: num_queries=%d",
+                    num_queries,
+                )
+            if tail is not None and not _CP_LOD_TAIL_DEBUG_ANNOUNCED:
+                _CP_LOD_TAIL_DEBUG_ANNOUNCED = True
+                logger.info(
+                    "[cp-lod-debug] tail host/device LoD match: num_queries=%d",
+                    num_queries,
+                )
+    return host_t
+
+
+def _h2d_int32(host_tensor: torch.Tensor, device: torch.device) -> torch.Tensor:
+    """Host int32 tensor -> device, non-blocking when pinning is available.
+
+    A pageable H2D blocks the host until the copy lands, and the copy is ordered
+    behind everything already queued: on P800 that measured ~54 ms once per
+    prefill step at this very site. Pinned staging keeps it async on the current
+    stream, so ordering with the op that consumes it is preserved.
+    """
+    if host_tensor.device.type != "cpu":
+        return host_tensor.to(device)
+    try:
+        staged = torch.empty_like(host_tensor, pin_memory=True)
+        staged.copy_(host_tensor)
+    except (RuntimeError, AssertionError, TypeError):
+        return host_tensor.to(device)
+    return staged.to(device=device, non_blocking=True)
+
+
+def _make_cp_prefill_lod(
+    core_metadata, num_queries: int, device: torch.device, forward_batch=None, tail=None
+):
     """CP round-robin contract: every local Q token is its own batch item.
 
     ``seq_lens_casual`` is per-token and already CP-reindexed, so it is the exact
-    KV context length for each local query row.
+    KV context length for each local query row. It is rebuilt from the scheduler's
+    host lengths when they are available (``SGLANG_KUNLUN_CP_LOD_HOST=0`` restores
+    the read-back), with a one-time equality check against the device vector.
     """
     # Memoize per forward: seq_lens_casual is identical across layers; skip under BCG (it bakes addresses).
     memo = core_metadata is not None and not is_in_breakable_cuda_graph()
@@ -1800,11 +2093,32 @@ def _make_cp_prefill_lod(core_metadata, num_queries: int, device: torch.device):
         cached = getattr(core_metadata, "_kunlun_cp_lod_memo", None)
         if cached is not None and cached[0] == num_queries:
             return cached[1]
-    kv_lens_cpu = core_metadata.seq_lens_casual.to(
-        "cpu", non_blocking=False
-    ).to(torch.int32)
+    global _CP_LOD_HOST_OK
+    kv_lens_cpu = None
+    if (
+        forward_batch is not None
+        and _cp_lod_host_enabled()
+        and _CP_LOD_HOST_OK is not False
+    ):
+        # Every-step metadata path: an unexpected type or layout must degrade to
+        # the device read, never take the scheduler down (it did, twice).
+        try:
+            kv_lens_cpu = _cp_lod_host_tensor(
+                core_metadata, forward_batch, num_queries, tail=tail
+            )
+        except Exception:  # noqa: BLE001 - fall back to the device read
+            logger.warning(
+                "kunlun: CP LoD host rebuild unavailable; using seq_lens_casual",
+                exc_info=True,
+            )
+            kv_lens_cpu = None
+            _CP_LOD_HOST_OK = False
+    if kv_lens_cpu is None:
+        kv_lens_cpu = core_metadata.seq_lens_casual.to(
+            "cpu", non_blocking=False
+        ).to(torch.int32)
     if kv_lens_cpu.shape[0] > num_queries:
-        kv_lens_cpu = kv_lens_cpu[:num_queries]
+        kv_lens_cpu = kv_lens_cpu[:num_queries].contiguous()
     elif kv_lens_cpu.shape[0] < num_queries:
         kv_lens_cpu = torch.cat(
             [
@@ -1816,12 +2130,11 @@ def _make_cp_prefill_lod(core_metadata, num_queries: int, device: torch.device):
         )
     kv_lens_cpu = torch.clamp(kv_lens_cpu, min=1).contiguous()
     q_lod_cpu = torch.arange(num_queries + 1, dtype=torch.int32)
-    result = (
-        q_lod_cpu,
-        q_lod_cpu.to(device, non_blocking=False),
-        kv_lens_cpu,
-        kv_lens_cpu.to(device, non_blocking=False),
-    )
+    # `q_lod` is a constant arange: build it on the device instead of copying it
+    # over a queue that has a whole layer stack in flight. `kv_lens` carries host
+    # data, so it goes through pinned staging to stay off the blocking path.
+    q_lod = torch.arange(num_queries + 1, dtype=torch.int32, device=device)
+    result = (q_lod_cpu, q_lod, kv_lens_cpu, _h2d_int32(kv_lens_cpu, device))
     if memo:
         try:
             core_metadata._kunlun_cp_lod_memo = (num_queries, result)
@@ -3488,7 +3801,11 @@ class KunlunDeepseekV4AttnBackend(DeepseekV4AttnBackend):
                 self, "_kunlun_capture_phase", False
             ):
                 return _make_cp_prefill_lod(
-                    self.forward_metadata.core_metadata, num_queries, device
+                    self.forward_metadata.core_metadata,
+                    num_queries,
+                    device,
+                    forward_batch=forward_batch,
+                    tail=getattr(self.forward_metadata, "late_layer_tail", None),
                 )
             if (
                 forward_batch.forward_mode.is_target_verify()
@@ -3513,7 +3830,11 @@ class KunlunDeepseekV4AttnBackend(DeepseekV4AttnBackend):
 
         if _dsa_cp_prefill_ranks(forward_batch) is not None:
             return _make_cp_prefill_lod(
-                self.forward_metadata.core_metadata, num_queries, device
+                self.forward_metadata.core_metadata,
+                num_queries,
+                device,
+                forward_batch=forward_batch,
+                tail=getattr(self.forward_metadata, "late_layer_tail", None),
             )
 
         lengths = forward_batch.extend_seq_lens_cpu
@@ -3974,20 +4295,18 @@ class KunlunDeepseekV4AttnBackend(DeepseekV4AttnBackend):
                 max_seq_len = int(kv_lens_cpu.max().item()) if kv_lens_cpu.numel() else 0
                 if (
                     forward_batch.forward_mode.is_target_verify()
+                    and not _verify_row_lod_enabled(forward_batch)
+                    and compress_ratio not in (1, 2)
+                    and forward_batch.batch_size == 1
                     and kv_lens_cpu.numel()
                     and os.environ.get("DSV4_VERIFY_PREFIX_TOPK", "1") == "1"
                 ):
-                    # ``compressed_topk`` is a single scalar applied to all query
-                    # rows, originally taken from the longest row. In
-                    # TARGET_VERIFY the longest is the last draft position, so
-                    # every row (including row 0, which is the only committed one)
-                    # was allowed to read the compressed entry covering the draft
-                    # block, and that entry is published in this very forward.
-                    # Change it to bound by the shortest row (i.e. the committed
-                    # prefix): entries 0..K-1 only cover positions < K*ratio <=
-                    # prefix, so no row can reach an uncommitted position. No
-                    # information is lost -- the excluded tokens are already
-                    # inside the exact SWA window (>=128).
+                    # Legacy single-request request-level-LoD guard for c4/c128:
+                    # under per-row LoD (`_verify_row_lod_enabled`) each row
+                    # already carries its own causal `kv_lens[i]`, and for
+                    # batched or TP/CP-padded verify `kv_lens_cpu.min()` picks
+                    # up padding rows (kv_len=1..3) or shorter requests and
+                    # collapses `compressed_topk` to 1..2 for the whole batch!
                     max_seq_len = int(kv_lens_cpu.min().item())
                 compressed_topk = min(
                     max(max_seq_len // compress_ratio, 1), extra_indices.shape[1]

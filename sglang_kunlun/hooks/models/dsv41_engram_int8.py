@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 from typing import Optional
 
@@ -17,16 +18,19 @@ from sglang.srt.arg_groups.engram_config import (
 )
 from sglang.srt.distributed.parallel_state import get_tp_group
 from sglang.srt.layers import engram as engram_mod
-from sglang.srt.layers.engram import EngramEmbedding
+from sglang.srt.layers.engram import Engram, EngramEmbedding
 from sglang.srt.plugins.hook_registry import HookType, plugin_hook
 from sglang.srt.runtime_context import get_exec, get_model, get_parallel
 
 from . import dsv41_engram_cp_rs as _engram_cp_rs
 
 
+logger = logging.getLogger(__name__)
 _INT8_CACHE: Optional[bool] = None
 _PIN: dict = {"rows": None, "scales": None}
 _GATHER_POOL = None
+_ENGRAM_DEBUG = os.environ.get("SGLANG_KUNLUN_DEBUG_ENGRAM", "0") == "1"
+_ENGRAM_DEBUG_ANNOUNCED = False
 
 
 def _env_int(name: str, default: int) -> int:
@@ -109,16 +113,112 @@ def _stage_lookup(embed, indices: torch.Tensor):
     return stager.lookup(embed, indices)
 
 
+def _prefetch_key(indices: torch.Tensor) -> tuple:
+    """Identity of the id slice a lookup will consume.
+
+    The model prefetches `hash_ids[:, idx]` and the layer forwards the same view,
+    so the storage offset, shape and version all match; anything else (a fresh
+    batch, a rewritten hash buffer) misses and the lookup reads back as usual.
+    """
+    return (
+        indices.data_ptr(),
+        tuple(indices.shape),
+        tuple(indices.stride()),
+        indices._version,
+    )
+
+
+def engram_prefetch_ids(embed, indices: torch.Tensor, forward_batch=None) -> None:
+    """Read this layer's owned ids back while the device queue is still short.
+
+    `_owned_only_gather` needs the owned ids on the host before it can touch the
+    host table: `nonzero` makes the device report a data-dependent length, which
+    drains every kernel queued behind it. Called from the model right after
+    hashing (before layer 0), that drain costs almost nothing; called from the
+    layer itself it waits for everything up to layer 1 / layer 14. The host
+    gather and the lookup stay where they are.
+
+    Pure opt-in path: it stores its result and never fails the forward -- any
+    refusal leaves `_owned_only_gather` on its normal route.
+
+    Scope: only the direct lookup consumes this. Under prefill CP the owned ids
+    are computed from `cp_lookup`'s *all-gathered* ids, which do not exist until
+    that collective runs, so the key never matches and the read stays in the
+    layer; moving it there needs the collective itself pipelined ahead.
+    """
+    embed._id_prefetch = None
+    if not getattr(embed, "_int8", False) or embed.host_table is None:
+        return
+    if embed.rows == 0 or indices.numel() == 0:
+        return
+    if os.environ.get(
+        "SGLANG_KUNLUN_ENGRAM_PREFETCH_IDS", "1"
+    ).strip().lower() in ("0", "false", "no"):
+        return
+    local = indices.reshape(-1) - int(embed.row_start)
+    owned = (local >= 0) & (local < int(embed.rows))
+    try:
+        positions = torch.nonzero(owned, as_tuple=True)[0]
+        owned_rows = local[positions].to("cpu", torch.int64)
+    except Exception:  # noqa: BLE001 - prefetch is an optimization, never a dep
+        embed._id_prefetch = None
+        return
+    embed._id_prefetch = (_prefetch_key(indices), positions, owned_rows)
+
+
+def _take_prefetched_ids(embed, indices: torch.Tensor):
+    """Consume the prefetched (positions, owned_rows) for exactly this slice."""
+    prefetched = getattr(embed, "_id_prefetch", None)
+    if prefetched is None:
+        return None
+    embed._id_prefetch = None
+    key, positions, owned_rows = prefetched
+    if key != _prefetch_key(indices):
+        return None
+    if positions.device != indices.device or positions.dtype != torch.int64:
+        return None
+    return positions, owned_rows
+
+
 def _owned_only_gather(embed, indices: torch.Tensor, weight, scale, device):
     """Gather only the ids owned by this rank's shard and scatter into zero rows."""
     n = indices.numel()
     out = torch.zeros(n, embed.dim, dtype=torch.bfloat16, device=device)
     if n == 0:
         return out.view(*indices.shape, embed.dim)
-    local = indices.reshape(-1) - int(embed.row_start)
-    owned = (local >= 0) & (local < int(embed.rows))
-    positions = torch.nonzero(owned, as_tuple=True)[0]
-    owned_rows = local[positions].to("cpu", torch.int64)
+    prefetched = _take_prefetched_ids(embed, indices)
+    if prefetched is not None:
+        positions, owned_rows = prefetched
+        if _ENGRAM_DEBUG:
+            from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
+                is_in_breakable_cuda_graph,
+            )
+            if not is_in_breakable_cuda_graph():
+                local = indices.reshape(-1) - int(embed.row_start)
+                owned = (local >= 0) & (local < int(embed.rows))
+                check_positions = torch.nonzero(owned, as_tuple=True)[0]
+                check_rows = local[check_positions].to("cpu", torch.int64)
+                pos_ok = torch.equal(positions, check_positions)
+                rows_ok = torch.equal(owned_rows, check_rows)
+                if not (pos_ok and rows_ok):
+                    logger.error(
+                        "[engram-debug] prefetch mismatch: positions_ok=%s owned_rows_ok=%s "
+                        "prefetched_n=%s recomputed_n=%s",
+                        pos_ok, rows_ok, int(positions.numel()), int(check_positions.numel()),
+                    )
+                    raise RuntimeError("Engram prefetch mismatch: falling back would change owned rows")
+                global _ENGRAM_DEBUG_ANNOUNCED
+                if not _ENGRAM_DEBUG_ANNOUNCED:
+                    _ENGRAM_DEBUG_ANNOUNCED = True
+                    logger.info(
+                        "[engram-debug] prefetch positions/rows match: n=%d",
+                        int(positions.numel()),
+                    )
+    else:
+        local = indices.reshape(-1) - int(embed.row_start)
+        owned = (local >= 0) & (local < int(embed.rows))
+        positions = torch.nonzero(owned, as_tuple=True)[0]
+        owned_rows = local[positions].to("cpu", torch.int64)
     k = owned_rows.numel()
     if k == 0:
         return out.view(*indices.shape, embed.dim)
@@ -394,6 +494,9 @@ class EngramEmbeddingKunlun(EngramEmbedding):
     ):
         """Build FP8/MXFP4 or channel-wise INT8 Engram embedding storage."""
         self._int8 = engram_embed_weight_is_int8() and not mxfp4
+        # Filled by `prefetch_ids` before the layer loop, consumed (once) by the
+        # first `_owned_rows` of this layer in the same forward.
+        self._id_prefetch: Optional[tuple] = None
         if not self._int8:
             super().__init__(
                 num_embeddings, dim, layer_id, column_bounds, mxfp4=mxfp4
@@ -527,6 +630,10 @@ class EngramEmbeddingKunlun(EngramEmbedding):
             return fast
         return super().forward(indices, forward_batch, cp_all_tokens=cp_all_tokens)
 
+    def prefetch_ids(self, indices: torch.Tensor, forward_batch=None) -> None:
+        """Read this layer's owned ids back before the layer loop needs them."""
+        engram_prefetch_ids(self, indices, forward_batch)
+
     def _owned_rows(self, indices: torch.Tensor) -> torch.Tensor:
         """Gather this rank's rows and zero unowned IDs before TP reduction."""
         if not self._int8:
@@ -557,3 +664,107 @@ class EngramEmbeddingKunlun(EngramEmbedding):
             **self._stride_kwargs(),
         )
         return out
+
+
+def _engram_lookup_key(self, hash_ids: torch.Tensor) -> tuple:
+    """Identity of the hash_ids slice a lookup will consume."""
+    return (
+        hash_ids.data_ptr(),
+        tuple(hash_ids.shape),
+        tuple(hash_ids.stride()),
+        hash_ids._version,
+    )
+
+
+def _engram_prefetch_lookup(
+    self, hash_ids: torch.Tensor, forward_batch=None, *, cp_all_tokens: bool = False
+) -> None:
+    """Resolve this layer's embedding rows ahead of the layer loop.
+
+    The lookup depends only on the hash ids, not on any layer activation, so
+    every Engram layer of a forward can run it before the first layer.  The
+    host read-back inside the lookup then drains much less queued work than
+    from inside the layer itself.  ``forward`` consumes the cached rows for the
+    same slice and falls back to the inline lookup otherwise.
+    """
+    self._prefetched_lookup = None
+    if forward_batch is not None and getattr(
+        forward_batch, "engram_staged_rows", None
+    ) is not None:
+        return
+    emb = self.embed_rows(hash_ids, forward_batch, cp_all_tokens)
+    self._prefetched_lookup = (_engram_lookup_key(self, hash_ids), emb)
+
+
+def _engram_take_prefetched_lookup(self, hash_ids: torch.Tensor):
+    prefetched = getattr(self, "_prefetched_lookup", None)
+    if prefetched is None:
+        return None
+    self._prefetched_lookup = None
+    key, emb = prefetched
+    if key != _engram_lookup_key(self, hash_ids):
+        return None
+    return emb
+
+
+# Attach the prefetch seam to Engram (module-level, once). ``Engram.forward``
+# below consumes the prefetched rows; ``_forward_layers_hc_pre_from_prev``
+# (deepseek_v4_prefetch.py) calls ``prefetch_lookup`` before the layer loop.
+Engram.prefetch_lookup = _engram_prefetch_lookup
+Engram._lookup_key = _engram_lookup_key
+Engram._take_prefetched_lookup = _engram_take_prefetched_lookup
+
+
+@plugin_hook("sglang.srt.layers.engram.Engram.forward", type=HookType.REPLACE)
+def engram_forward_kunlun(
+    self,
+    x: torch.Tensor,
+    hash_ids: torch.Tensor,
+    forward_batch=None,
+    *,
+    input_ids: torch.Tensor,
+    cp_all_tokens: bool = False,
+) -> torch.Tensor:
+    """Engram.forward with host-table lookups broken out of the captured graph.
+
+    Host-table lookups (including Kunlun's int8 sharded tables, which cannot use
+    scheduler staging) read rows through the host; keep them out of the graph
+    like the scheduler-staged path already is.
+    """
+    from sglang.srt.layers.engram import _bcg_engram_embed, engram_gate
+    from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+        is_in_breakable_cuda_graph,
+    )
+
+    if (
+        forward_batch is not None
+        and forward_batch.forward_mode.is_extend_without_speculative()
+        and is_in_breakable_cuda_graph()
+        and (
+            self.embed.staged_by_scheduler
+            or getattr(self.embed, "host_table", None) is not None
+        )
+    ):
+        # Every replay resolves new rows, so the lookup runs between segments.
+        emb = self.embed.new_rows(hash_ids)
+        _bcg_engram_embed(self, hash_ids, cp_all_tokens, emb)
+    else:
+        emb = self._take_prefetched_lookup(hash_ids)
+        if emb is None:
+            emb = self.embed_rows(hash_ids, forward_batch, cp_all_tokens)
+    if x.shape[0] == 0:
+        # Nothing to gate, and the MXFP8 quantize behind wkv rejects an
+        # empty M.
+        return x
+    kv, _ = self.wkv(emb.flatten(-2))
+    image_ids = input_ids if self.image_token_id is not None else None
+    return engram_gate(
+        x,
+        kv,
+        self.q_weight,
+        self.k_weight,
+        self.eps,
+        self.clamp_value,
+        image_ids,
+        self.image_token_id,
+    )
