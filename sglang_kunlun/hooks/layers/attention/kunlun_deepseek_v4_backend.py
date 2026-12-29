@@ -628,11 +628,30 @@ def _mixed_cache_l3_buffer(device, stream):
 
 
 def _mixed_cache_side_stream(device):
-    """Return a per-device side stream for hybrid_attention_with_mixed_cache."""
-    streams = getattr(_mixed_cache_side_stream, "_streams", None)
+    """Return a per-device side stream for hybrid_attention_with_mixed_cache.
+
+    Separate capture-time and eager-time side streams so single-node deployments
+    that both capture decode CUDA graphs and run eager prefill do not reuse a
+    graph-captured side stream on eager ``hybrid_attention_with_mixed_cache``
+    calls (which otherwise deadlocks at L=2 eager prefill under DP8+dg1).
+    Set ``SGLANG_KUNLUN_SEP_EAGER_SIDE_STREAM=0`` to restore a single shared
+    stream.
+    """
+    sep = (
+        os.environ.get("SGLANG_KUNLUN_SEP_EAGER_SIDE_STREAM", "1")
+        .strip()
+        .lower()
+        not in ("0", "false", "no")
+    )
+    attr = (
+        "_streams_cap"
+        if (sep and torch.cuda.is_current_stream_capturing())
+        else "_streams"
+    )
+    streams = getattr(_mixed_cache_side_stream, attr, None)
     if streams is None:
         streams = {}
-        _mixed_cache_side_stream._streams = streams
+        setattr(_mixed_cache_side_stream, attr, streams)
     device = torch.device(device)
     if device.index is None:
         device = torch.device(device.type, torch.cuda.current_device())
@@ -4276,20 +4295,18 @@ class KunlunDeepseekV4AttnBackend(DeepseekV4AttnBackend):
                 max_seq_len = int(kv_lens_cpu.max().item()) if kv_lens_cpu.numel() else 0
                 if (
                     forward_batch.forward_mode.is_target_verify()
+                    and not _verify_row_lod_enabled(forward_batch)
+                    and compress_ratio not in (1, 2)
+                    and forward_batch.batch_size == 1
                     and kv_lens_cpu.numel()
                     and os.environ.get("DSV4_VERIFY_PREFIX_TOPK", "1") == "1"
                 ):
-                    # ``compressed_topk`` is a single scalar applied to all query
-                    # rows, originally taken from the longest row. In
-                    # TARGET_VERIFY the longest is the last draft position, so
-                    # every row (including row 0, which is the only committed one)
-                    # was allowed to read the compressed entry covering the draft
-                    # block, and that entry is published in this very forward.
-                    # Change it to bound by the shortest row (i.e. the committed
-                    # prefix): entries 0..K-1 only cover positions < K*ratio <=
-                    # prefix, so no row can reach an uncommitted position. No
-                    # information is lost -- the excluded tokens are already
-                    # inside the exact SWA window (>=128).
+                    # Legacy single-request request-level-LoD guard for c4/c128:
+                    # under per-row LoD (`_verify_row_lod_enabled`) each row
+                    # already carries its own causal `kv_lens[i]`, and for
+                    # batched or TP/CP-padded verify `kv_lens_cpu.min()` picks
+                    # up padding rows (kv_len=1..3) or shorter requests and
+                    # collapses `compressed_topk` to 1..2 for the whole batch!
                     max_seq_len = int(kv_lens_cpu.min().item())
                 compressed_topk = min(
                     max(max_seq_len // compress_ratio, 1), extra_indices.shape[1]
