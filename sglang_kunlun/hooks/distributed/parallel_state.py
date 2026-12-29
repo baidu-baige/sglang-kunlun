@@ -160,3 +160,49 @@ def all_gather_dtype_matched_kunlun(original, output, input, group_name):
     if input.dtype != output.dtype:
         input = input.to(output.dtype)
     return original(output, input, group_name)
+
+
+@plugin_hook(
+    "sglang.srt.distributed.parallel_state.GroupCoordinator.all_gather",
+    type=HookType.AROUND,
+)
+def all_gather_tensor_list_kunlun(
+    original_fn, self, input_, dim=-1, output_tensor_list=None
+):
+    """Emulate list-based all_gather via padded all_gather_into_tensor on BKCL.
+
+    torch_xmlir BKCL's ``group.allgather([tensor_list], [tensor])`` flattens
+    buffers and fails on 2D or unequal-row chunk lists (e.g. TP8+EP8 scatter
+    of DSpark draft tokens across 8 ranks). Pad each rank's input to the
+    global max row count, run ``all_gather_into_tensor``, and copy back each
+    rank's exact row slice.
+    """
+    if (
+        output_tensor_list is None
+        or self.world_size <= 1
+        or len(output_tensor_list) != self.world_size
+    ):
+        return original_fn(self, input_, dim, output_tensor_list)
+    if input_.ndim < 1 or any(
+        t.ndim != input_.ndim or t.shape[1:] != input_.shape[1:]
+        for t in output_tensor_list
+    ):
+        return original_fn(self, input_, dim, output_tensor_list)
+    max_rows = max(t.shape[0] for t in output_tensor_list)
+    if max_rows == 0:
+        return None
+    dtype = output_tensor_list[0].dtype
+    local = input_ if input_.dtype == dtype else input_.to(dtype)
+    if local.shape[0] != max_rows:
+        padded = local.new_zeros((max_rows, *local.shape[1:]))
+        if local.shape[0] > 0:
+            padded[: local.shape[0]].copy_(local)
+    else:
+        padded = local.contiguous()
+    gathered = padded.new_empty((self.world_size * max_rows, *padded.shape[1:]))
+    self.all_gather_into_tensor(gathered, padded)
+    for i, out in enumerate(output_tensor_list):
+        rows = out.shape[0]
+        if rows > 0:
+            out.copy_(gathered[i * max_rows : i * max_rows + rows])
+    return None

@@ -52,6 +52,20 @@ def dense_fp4_indexer_layout_guard(original_fn):
 
 
 @plugin_hook(
+    "sglang.kernels.ops.attention.dsv4.candidate_scores.can_use_candidate_scores",
+    type=HookType.AROUND,
+)
+@plugin_hook(
+    "sglang.srt.layers.attention.dsv4.v41_indexer.scoring.can_use_candidate_scores",
+    type=HookType.AROUND,
+)
+def disable_triton_candidate_scores_kunlun(original_fn, *args, **kwargs):
+    """Disable Triton ``candidate_scores`` on Kunlun so >128K fallback uses Kunlun scores."""
+    del original_fn, args, kwargs
+    return False
+
+
+@plugin_hook(
     "sglang.srt.layers.attention.dsv4.v41_indexer.full_topk.FullTopKIndexer.topk_prefill",
     type=HookType.AROUND,
 )

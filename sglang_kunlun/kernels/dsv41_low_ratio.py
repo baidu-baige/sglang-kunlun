@@ -571,6 +571,12 @@ def engram_hash_ids_kunlun(
             row[:real] = (
                 torch.searchsorted(s_idx, t_idx, right=True) - 1
             ).clamp_min(0)
+    elif mode == 2 and row is not None and row.numel() < input_ids.shape[0]:
+        padded_row = torch.zeros(
+            input_ids.shape[0], dtype=row.dtype, device=row.device
+        )
+        padded_row[: row.numel()] = row
+        row = padded_row
     args = _engram_hash_ids_op_args(
         input_ids, positions, mode=mode, history=history, token_map=token_map,
         multipliers=multipliers, primes=primes, offsets=offsets,
@@ -645,6 +651,10 @@ def _engram_hash_ids_torch(
     else:
         assert mode == mode_extend and row is not None and starts is not None
         req_of_row = row.to(torch.int64)
+        if req_of_row.numel() < num_tokens:
+            padded_row = torch.zeros(num_tokens, dtype=torch.int64, device=device)
+            padded_row[: req_of_row.numel()] = req_of_row
+            req_of_row = padded_row
         off = t - starts.to(torch.int64)[req_of_row]
     real = t < num_real
     hrow = req_slots.to(torch.int64)[req_of_row] if req_slots is not None else req_of_row
