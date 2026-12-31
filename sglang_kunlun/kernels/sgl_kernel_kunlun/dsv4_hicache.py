@@ -164,3 +164,59 @@ def transfer_kv_chunk_layer_direct_pf_lf(
     _ops().transfer_kv_chunk_layer_direct_pf_lf.default(
         src_ptrs, dst_ptrs, src_indices, dst_indices, layer_ids, page_size
     )
+
+
+def has_pf_direct_allgather_ops() -> bool:
+    """Return whether XSpeedGate provides the PF direct H2D + fused scatter ops."""
+    try:
+        ns = _ops()
+    except ImportError:
+        ns = getattr(torch.ops, "xspeedgate_ops", None)
+    if ns is None:
+        return False
+    return hasattr(ns, "transfer_kv_all_layer_direct_pf_h2d") and hasattr(
+        ns, "scatter_kv_pages_direct_pf_lf"
+    )
+
+
+def transfer_kv_all_layer_direct_pf_h2d(
+    src_ptrs,
+    dst_staging,
+    src_indices,
+    layer_ids,
+    page_size: int,
+) -> None:
+    """Host-to-device page-first load straight into a device staging buffer.
+
+    Used by ``HICACHE_H2D_ALLGATHER``: copies coalesced host page runs in
+    page-first layout into ``dst_staging`` without an internal staging
+    allocation or intermediate D2D scatter.
+    """
+    _ops().transfer_kv_all_layer_direct_pf_h2d.default(
+        src_ptrs, dst_staging, src_indices, layer_ids, page_size
+    )
+
+
+def scatter_kv_pages_direct_pf_lf(
+    src_staging,
+    dst_ptrs,
+    dst_indices,
+    rank_page_counts,
+    num_tensors: int,
+    page_size: int,
+) -> None:
+    """Fused device-to-device scatter from gathered page-first staging into L1.
+
+    Used by ``HICACHE_H2D_ALLGATHER``: reads valid pages across all ranks from
+    ``src_staging`` (1-D or strided 2-D ``[world, row_bytes]``) and scatters
+    every layer directly into ``dst_ptrs`` in one XPU kernel launch per batch,
+    eliminating ``pack_buf`` and per-layer ``index_copy_``.
+    """
+    _ops().scatter_kv_pages_direct_pf_lf.default(
+        src_staging,
+        dst_ptrs,
+        dst_indices,
+        rank_page_counts,
+        num_tensors,
+        page_size,
+    )

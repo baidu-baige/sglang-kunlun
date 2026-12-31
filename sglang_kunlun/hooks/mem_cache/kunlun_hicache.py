@@ -24,9 +24,11 @@ import torch
 
 from sglang.srt.plugins.hook_registry import HookType, plugin_hook
 
-logger = logging.getLogger(__name__)
 from sglang_kunlun.kernels.sgl_kernel_kunlun.dsv4_hicache import (
+    has_pf_direct_allgather_ops as _has_pf_direct_allgather_ops,
+    scatter_kv_pages_direct_pf_lf,
     transfer_kv_all_layer_direct_lf_pf,
+    transfer_kv_all_layer_direct_pf_h2d,
     transfer_kv_all_layer_direct_pf_lf,
     transfer_kv_all_layer_mla,
     transfer_kv_chunk_layer_direct_pf_lf,
@@ -42,6 +44,8 @@ from sglang_kunlun.kernels.sgl_kernel_kunlun.dsv4_hisparse import (
 )
 
 from . import shared_host_kv
+
+logger = logging.getLogger(__name__)
 
 
 def _h2d_chunk_size():
@@ -251,7 +255,9 @@ def require_supported_config(layout: str, io_backend: str, label: str = "DSV4") 
 
 
 def _require_supported_layout(pool, io_backend: str) -> None:
-    require_supported_config(pool.layout, io_backend, pool.pool_name)
+    require_supported_config(
+        pool.layout, io_backend, getattr(pool, "pool_name", type(pool).__name__)
+    )
 
 
 def _transfer_all_layer(pool, host_indices, device_indices, io_backend: str) -> None:
@@ -592,4 +598,299 @@ def dsv4_state_load_kunlun(
         layer_id,
         io_backend,
         is_draft=is_draft,
+    )
+
+
+# ---- Parity helpers for l2_multi_rank (DeepSeek V4.1 H2D All-Gather) ----
+def _pool_label(pool) -> str:
+    """Return a human-readable pool label for error messages."""
+    return getattr(pool, "pool_name", type(pool).__name__)
+
+
+def _match_element_size(tensor, reference):
+    """View ``tensor`` with a dtype matching ``reference`` element size."""
+    return _as_host_dtype(tensor, reference)
+
+
+def _require_indexer_transfer(pool, io_backend: str) -> None:
+    """Validate layout and stride alignment for DSA indexer KV transfers."""
+    _require_supported_layout(pool, io_backend)
+    if io_backend == "kernel" and pool.indexer_page_stride_size % 8 != 0:
+        raise ValueError(
+            f"{_pool_label(pool)}: DSA indexer page stride "
+            f"{pool.indexer_page_stride_size}B is not 8B-aligned"
+        )
+
+
+def _indexer_host_buffer_view(pool, device_pool):
+    """View the whole host indexer buffer as the device dtype for direct ops."""
+    host_buffer = pool.index_k_with_scale_buffer
+    device_dtype = device_pool.index_k_with_scale_buffer[0].dtype
+    if host_buffer.dtype != device_dtype:
+        host_buffer = host_buffer.view(device_dtype)
+    return host_buffer
+
+
+def has_pf_direct_allgather_ops() -> bool:
+    """Return True if XSpeedGate C1 fused page-first H2D/scatter ops exist."""
+    return _has_pf_direct_allgather_ops()
+
+def load_chunk_into_buffers(
+    host_pool,
+    device_pool,
+    my_host_indices: torch.Tensor,
+    contig_dst_indices: torch.Tensor,
+    layer_ids: list[int],
+    staging_layers: list[torch.Tensor],
+    io_backend: str,
+) -> None:
+    """Load ``my_host_indices`` for ``layer_ids`` straight into ``staging_layers``.
+
+    Used by ``l2_multi_rank`` so each rank's H2D shard lands directly in its
+    contiguous ``send_buf`` slice (``0 .. my_units - 1``) instead of writing to
+    scattered L1 slots and reading the rows back out with ``index_select``.
+    """
+    if (
+        not layer_ids
+        or my_host_indices is None
+        or my_host_indices.numel() == 0
+    ):
+        return
+    if len(layer_ids) != len(staging_layers):
+        raise ValueError(
+            f"{_pool_label(host_pool)}: layer_ids ({len(layer_ids)}) and "
+            f"staging_layers ({len(staging_layers)}) length mismatch"
+        )
+    _require_supported_layout(host_pool, io_backend)
+
+    # 1. DeepSeek-V4 paged / state host pools (addressed by page row).
+    if hasattr(host_pool, "device_buffers") or hasattr(
+        host_pool, "device_page_views"
+    ):
+        page_size = _pool_page_size(host_pool)
+        host_rows = _page_rows(my_host_indices, page_size)
+        _require_matching_size(host_pool, host_rows, contig_dst_indices)
+        host_rows = host_rows.to(
+            device=contig_dst_indices.device, dtype=contig_dst_indices.dtype
+        )
+        host_layer_ids = list(layer_ids)
+        if io_backend == "direct":
+            host_buf = host_pool.kv_buffer
+            dst_ptrs = [
+                _match_element_size(buf, host_buf) for buf in staging_layers
+            ]
+            if len(host_layer_ids) == host_pool.layer_num and host_layer_ids == list(
+                range(host_pool.layer_num)
+            ):
+                transfer_kv_all_layer_direct_pf_lf(
+                    src_ptrs=[host_buf],
+                    dst_ptrs=dst_ptrs,
+                    src_indices=host_rows,
+                    dst_indices=contig_dst_indices,
+                    page_size=1,
+                )
+            else:
+                transfer_kv_chunk_layer_direct_pf_lf(
+                    src_ptrs=[host_buf],
+                    dst_ptrs=dst_ptrs,
+                    src_indices=host_rows,
+                    dst_indices=contig_dst_indices,
+                    layer_ids=host_layer_ids,
+                    page_size=1,
+                )
+            return
+        item_size = _pool_item_bytes(host_pool)
+        for lid, dst in zip(host_layer_ids, staging_layers):
+            transfer_kv_per_layer_mla(
+                src=host_pool.data_refs[lid],
+                dst=dst,
+                src_indices=host_rows,
+                dst_indices=contig_dst_indices,
+                item_size=item_size,
+            )
+        return
+
+    # 2. DSA indexer host pool (addressed by page row).
+    if hasattr(device_pool, "index_k_with_scale_buffer") and hasattr(
+        host_pool, "_get_indexer_page_indices"
+    ):
+        _require_indexer_transfer(host_pool, io_backend)
+        host_pages, _ = host_pool._get_indexer_page_indices(
+            my_host_indices, my_host_indices
+        )
+        _require_matching_size(host_pool, host_pages, contig_dst_indices)
+        host_pages = host_pages.to(
+            device=contig_dst_indices.device, dtype=contig_dst_indices.dtype
+        )
+        host_layer_ids = [
+            host_pool._host_layer_index(lid)
+            if hasattr(host_pool, "_host_layer_index")
+            else lid
+            for lid in layer_ids
+        ]
+        if io_backend == "direct":
+            host_buffer = _indexer_host_buffer_view(host_pool, device_pool)
+            dst_ptrs = [
+                _match_element_size(buf, host_buffer) for buf in staging_layers
+            ]
+            if len(host_layer_ids) == host_pool.layer_num and host_layer_ids == list(
+                range(host_pool.layer_num)
+            ):
+                transfer_kv_all_layer_direct_pf_lf(
+                    src_ptrs=[host_buffer],
+                    dst_ptrs=dst_ptrs,
+                    src_indices=host_pages,
+                    dst_indices=contig_dst_indices,
+                    page_size=1,
+                )
+            else:
+                transfer_kv_chunk_layer_direct_pf_lf(
+                    src_ptrs=[host_buffer],
+                    dst_ptrs=dst_ptrs,
+                    src_indices=host_pages,
+                    dst_indices=contig_dst_indices,
+                    layer_ids=host_layer_ids,
+                    page_size=1,
+                )
+            return
+        for host_lid, dst in zip(host_layer_ids, staging_layers):
+            host_view = host_pool.index_k_with_scale_buffer[host_lid]
+            if host_view.dtype != dst.dtype:
+                host_view = host_view.view(dst.dtype)
+            transfer_kv_per_layer_mla(
+                src=host_view,
+                dst=dst,
+                src_indices=host_pages,
+                dst_indices=contig_dst_indices,
+                item_size=host_pool.indexer_page_stride_size,
+            )
+        return
+
+    # 3. MLA host pool (addressed by token row).
+    if hasattr(host_pool, "maybe_dcp_kernel_indices"):
+        my_host_indices = host_pool.maybe_dcp_kernel_indices(my_host_indices)
+    _require_matching_size(host_pool, my_host_indices, contig_dst_indices)
+    src_indices = my_host_indices.to(
+        device=contig_dst_indices.device, dtype=contig_dst_indices.dtype
+    )
+    host_layer_ids = [
+        host_pool._host_layer_index(lid)
+        if hasattr(host_pool, "_host_layer_index")
+        else lid
+        for lid in layer_ids
+    ]
+    if io_backend == "direct":
+        host_buf = host_pool.kv_buffer
+        dst_ptrs = [
+            _match_element_size(buf, host_buf) for buf in staging_layers
+        ]
+        page_size = getattr(host_pool, "page_size", 1)
+        if len(host_layer_ids) == host_pool.layer_num and host_layer_ids == list(
+            range(host_pool.layer_num)
+        ):
+            transfer_kv_all_layer_direct_pf_lf(
+                src_ptrs=[host_buf],
+                dst_ptrs=dst_ptrs,
+                src_indices=src_indices,
+                dst_indices=contig_dst_indices,
+                page_size=page_size,
+            )
+        else:
+            transfer_kv_chunk_layer_direct_pf_lf(
+                src_ptrs=[host_buf],
+                dst_ptrs=dst_ptrs,
+                src_indices=src_indices,
+                dst_indices=contig_dst_indices,
+                layer_ids=host_layer_ids,
+                page_size=page_size,
+            )
+        return
+    item_size = getattr(
+        host_pool, "token_stride_size", staging_layers[0][0].nbytes
+    )
+    for host_lid, dst in zip(host_layer_ids, staging_layers):
+        transfer_kv_per_layer_mla(
+            src=host_pool.kv_buffer[host_lid],
+            dst=dst,
+            src_indices=src_indices,
+            dst_indices=contig_dst_indices,
+            item_size=item_size,
+        )
+
+
+def resolve_pf_direct_h2d_args(
+    host_pool,
+    device_pool,
+    host_indices,
+) -> tuple[list[torch.Tensor], torch.Tensor, int]:
+    """Return ``(src_ptrs, op_src_indices, op_page_size)`` for PF direct H2D.
+
+    Shared by ``l2_multi_rank`` across all four replicated ``page_first_direct``
+    pool families without affecting any non-allgather transfer path.
+    """
+    _require_supported_layout(host_pool, "direct")
+
+    # 1. DeepSeek-V4 paged / state host pools (addressed by page row, op page_size=1).
+    if hasattr(host_pool, "device_buffers") or hasattr(
+        host_pool, "device_page_views"
+    ):
+        page_size = _pool_page_size(host_pool)
+        host_rows = _page_rows(host_indices, page_size).to(dtype=torch.int64)
+        return [host_pool.kv_buffer], host_rows, 1
+
+    # 2. DSA indexer host pool (addressed by page row, op page_size=1).
+    if hasattr(device_pool, "index_k_with_scale_buffer") and hasattr(
+        host_pool, "_get_indexer_page_indices"
+    ):
+        _require_indexer_transfer(host_pool, "direct")
+        host_pages, _ = host_pool._get_indexer_page_indices(
+            host_indices, host_indices
+        )
+        host_buffer = _indexer_host_buffer_view(host_pool, device_pool)
+        return [host_buffer], host_pages.to(dtype=torch.int64), 1
+
+    # 3. MLA host pool (addressed by token row, op page_size=host_pool.page_size).
+    if hasattr(host_pool, "maybe_dcp_kernel_indices"):
+        host_indices = host_pool.maybe_dcp_kernel_indices(host_indices)
+    op_page_size = getattr(host_pool, "page_size", 1)
+    return [host_pool.kv_buffer], host_indices.to(dtype=torch.int64), op_page_size
+
+
+def load_pf_into_staging(
+    src_ptrs: list[torch.Tensor],
+    dst_staging: torch.Tensor,
+    op_src_indices: torch.Tensor,
+    host_layer_ids: list[int],
+    op_page_size: int,
+) -> None:
+    """Copy page-first host KV directly into ``dst_staging`` for All-Gather."""
+    if op_src_indices.numel() == 0:
+        return
+    transfer_kv_all_layer_direct_pf_h2d(
+        src_ptrs=src_ptrs,
+        dst_staging=dst_staging,
+        src_indices=op_src_indices,
+        layer_ids=list(host_layer_ids),
+        page_size=op_page_size,
+    )
+
+
+def scatter_pf_from_staging(
+    src_staging: torch.Tensor,
+    dst_ptrs: list[torch.Tensor],
+    op_dst_indices: torch.Tensor,
+    rank_page_counts: list[int],
+    op_page_size: int,
+    num_tensors: int = 1,
+) -> None:
+    """Scatter gathered page-first ``src_staging`` directly into L1 buffers."""
+    if op_dst_indices.numel() == 0:
+        return
+    scatter_kv_pages_direct_pf_lf(
+        src_staging=src_staging,
+        dst_ptrs=dst_ptrs,
+        dst_indices=op_dst_indices,
+        rank_page_counts=list(rank_page_counts),
+        num_tensors=num_tensors,
+        page_size=op_page_size,
     )
