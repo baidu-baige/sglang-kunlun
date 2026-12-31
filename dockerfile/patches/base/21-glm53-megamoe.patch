@@ -1,0 +1,327 @@
+Subject: [PATCH 21/21] glm53: glm53-megamoe
+
+Apply routed scaling and shared output once in the DeepGEMM tail. Check AS restore budget. This is not the CocoPod INT8/INT4 implementation.
+
+diff --git a/python/sglang/kernels/jit/csrc/glm5/mega_moe_tail.cuh b/python/sglang/kernels/jit/csrc/glm5/mega_moe_tail.cuh
+new file mode 100644
+index 0000000000..82ace67f12
+--- /dev/null
++++ b/python/sglang/kernels/jit/csrc/glm5/mega_moe_tail.cuh
+@@ -0,0 +1,115 @@
++// Fused Mega-MoE tail operator for GLM5 MoE.
++//
++// Fuses the two trailing elementwise ops on the routed-experts output `y`
++// (bfloat16, shape [num_tokens, hidden_size]) at the end of the Mega-MoE
++// path:
++//
++//   routed output scaling: y.mul_(routed_scaling_factor)
++//   shared expert merge:   y.add_(shared_output)
++//
++// Compute model: y = y * alpha + (has_shared ? shared : 0). When alpha == 1
++// the multiply degenerates to identity; when shared is null the add is skipped.
++
++#include <sgl_kernel/tensor.h>
++#include <sgl_kernel/utils.h>
++
++#include <sgl_kernel/utils.cuh>
++
++#include <cuda_bf16.h>
++#include <dlpack/dlpack.h>
++#include <tvm/ffi/container/tensor.h>
++
++#include <cstdint>
++
++namespace {
++
++constexpr uint32_t kThreadsPerBlock = 256;
++constexpr uint32_t kElemsPerThread = 8;  // 8 bf16 = 16B = float4 vector load.
++
++struct MegaMoETailParams {
++  bf16_t* __restrict__ y;
++  const bf16_t* __restrict__ shared;
++  float alpha;
++  uint64_t num_elems;
++};
++
++template <bool kHasShared>
++__global__ void mega_moe_tail_kernel(const MegaMoETailParams __grid_constant__ params) {
++  const auto& [y, shared, alpha, num_elems] = params;
++
++  const uint64_t base = (static_cast<uint64_t>(blockIdx.x) * kThreadsPerBlock + threadIdx.x) * kElemsPerThread;
++  if (base >= num_elems) return;
++
++  const bool full = (base + kElemsPerThread) <= num_elems;
++  if (full) {
++    float4 yv = *reinterpret_cast<const float4*>(y + base);
++    bf16_t* yh = reinterpret_cast<bf16_t*>(&yv);
++    float4 sv;
++    const bf16_t* sh = nullptr;
++    if constexpr (kHasShared) {
++      sv = *reinterpret_cast<const float4*>(shared + base);
++      sh = reinterpret_cast<const bf16_t*>(&sv);
++    }
++#pragma unroll
++    for (int i = 0; i < kElemsPerThread; ++i) {
++      float v = __bfloat162float(yh[i]) * alpha;
++      if constexpr (kHasShared) {
++        v += __bfloat162float(sh[i]);
++      }
++      yh[i] = __float2bfloat16_rn(v);
++    }
++    *reinterpret_cast<float4*>(y + base) = yv;
++  } else {
++    for (uint64_t i = base; i < num_elems; ++i) {
++      float v = __bfloat162float(y[i]) * alpha;
++      if constexpr (kHasShared) {
++        v += __bfloat162float(shared[i]);
++      }
++      y[i] = __float2bfloat16_rn(v);
++    }
++  }
++}
++
++}  // namespace
++
++class MegaMoETailKernel {
++ public:
++  static void run(
++      tvm::ffi::TensorView y,
++      tvm::ffi::Optional<tvm::ffi::TensorView> shared,
++      double alpha) {
++    using namespace host;
++
++    auto N = SymbolicSize{"num_tokens"};
++    auto H = SymbolicSize{"hidden"};
++    SymbolicDevice device;
++
++    TensorMatcher({N, H}).with_dtype<bf16_t>().with_device<kDLCUDA>(device).verify(y);
++
++    const bf16_t* shared_ptr = nullptr;
++    if (shared.has_value()) {
++      auto s = shared.value();
++      TensorMatcher({N, H}).with_dtype<bf16_t>().with_device<kDLCUDA>(device).verify(s);
++      shared_ptr = static_cast<const bf16_t*>(s.data_ptr());
++    }
++
++    const uint64_t num_elems = static_cast<uint64_t>(N.unwrap()) * static_cast<uint64_t>(H.unwrap());
++    if (num_elems == 0) return;
++
++    const auto params = MegaMoETailParams{
++        .y = static_cast<bf16_t*>(y.data_ptr()),
++        .shared = shared_ptr,
++        .alpha = static_cast<float>(alpha),
++        .num_elems = num_elems,
++    };
++
++    const uint64_t total_threads = (num_elems + kElemsPerThread - 1) / kElemsPerThread;
++    const uint32_t grid_size = static_cast<uint32_t>((total_threads + kThreadsPerBlock - 1) / kThreadsPerBlock);
++
++    if (shared_ptr != nullptr) {
++      LaunchKernel(grid_size, kThreadsPerBlock, device.unwrap())(mega_moe_tail_kernel<true>, params);
++    } else {
++      LaunchKernel(grid_size, kThreadsPerBlock, device.unwrap())(mega_moe_tail_kernel<false>, params);
++    }
++  }
++};
+diff --git a/python/sglang/kernels/jit/glm5_moe.py b/python/sglang/kernels/jit/glm5_moe.py
+new file mode 100644
+index 0000000000..9715402bef
+--- /dev/null
++++ b/python/sglang/kernels/jit/glm5_moe.py
+@@ -0,0 +1,42 @@
++"""Apply the MegaMoE tail to the output of the model."""
++from __future__ import annotations
++
++from typing import Optional
++
++import torch
++
++from sglang.kernels.jit.utils import cache_once, load_jit
++
++
++@cache_once
++def _jit_mega_moe_tail_module():
++    return load_jit(
++        "glm5_mega_moe_tail",
++        cuda_files=["glm5/mega_moe_tail.cuh"],
++        cuda_wrappers=[("run", "MegaMoETailKernel::run")],
++        extra_cuda_cflags=["-use_fast_math"],
++    )
++
++
++def mega_moe_tail(
++    y: torch.Tensor,
++    shared_output: Optional[torch.Tensor],
++    routed_scaling_factor: float,
++) -> torch.Tensor:
++    """Apply the MegaMoE tail to the output of the model."""
++    assert y.dtype == torch.bfloat16, "y must be bfloat16"
++    assert y.is_cuda and y.is_contiguous()
++    assert y.dim() == 2
++    if shared_output is not None:
++        assert shared_output.dtype == torch.bfloat16
++        assert shared_output.is_cuda and shared_output.is_contiguous()
++        assert shared_output.shape == y.shape
++
++    if y.numel() == 0 or (
++        shared_output is None and float(routed_scaling_factor) == 1.0
++    ):
++        return y
++
++    module = _jit_mega_moe_tail_module()
++    module.run(y, shared_output, float(routed_scaling_factor))
++    return y
+diff --git a/python/sglang/srt/layers/moe/mega_moe.py b/python/sglang/srt/layers/moe/mega_moe.py
+index 67bb22c053..f76a7b3418 100644
+--- a/python/sglang/srt/layers/moe/mega_moe.py
++++ b/python/sglang/srt/layers/moe/mega_moe.py
+@@ -101,9 +101,20 @@ def _get_mega_moe_symm_buffer(
+ 
+ 
+ def should_use_mega_moe(moe: DeepseekV2MoE, hidden_states: torch.Tensor) -> bool:
++    keep_new_sf_only = envs.SGLANG_OPT_MEGA_MOE_KEEP_NEW_SF_ONLY.get()
+     if not get_moe_a2a_backend().is_megamoe():
++        if keep_new_sf_only:
++            raise RuntimeError(
++                "SGLANG_OPT_MEGA_MOE_KEEP_NEW_SF_ONLY requires the MegaMoE "
++                "A2A backend; refusing to run a fallback that needs the original scales"
++            )
+         return False
+     if not getattr(moe.experts, "_mega_moe_weights_built", False):
++        if keep_new_sf_only:
++            raise RuntimeError(
++                "MegaMoE-only scales were requested, but transformed MegaMoE "
++                "weights were not built"
++            )
+         return False
+     if _device_sm == 90:
+         if not is_sm90_fp8_mega_moe_available(moe.experts):
+@@ -117,6 +128,12 @@ def should_use_mega_moe(moe: DeepseekV2MoE, hidden_states: torch.Tensor) -> bool
+     else:
+         max_tokens_per_rank = hidden_states.shape[0]
+     cap = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
++    if keep_new_sf_only and max_tokens_per_rank > cap:
++        raise RuntimeError(
++            "SGLANG_OPT_MEGA_MOE_KEEP_NEW_SF_ONLY cannot fall back to the "
++            "normal DeepEP path because its scale buffers were released: "
++            f"{max_tokens_per_rank=} exceeds {cap=}"
++        )
+     return max_tokens_per_rank <= cap
+ 
+ 
+@@ -144,14 +161,34 @@ def forward_mega_moe(
+         shared_output = moe._forward_shared_experts(hidden_states)
+         mega_stream_ctx = nullcontext()
+ 
++    use_fused_tail = (
++        envs.SGLANG_OPT_MEGA_MOE_FUSED_TAIL.get()
++        and (shared_output is None or shared_output.is_contiguous())
++    )
++
+     with mega_stream_ctx:
+         y = _run_mega_routed(
+-            moe, hidden_states, forward_batch, input_ids_global, num_tokens
++            moe,
++            hidden_states,
++            forward_batch,
++            input_ids_global,
++            num_tokens,
++            defer_tail_scaling=use_fused_tail,
+         )
+ 
+     if sbo_overlap_flag:
+         current_stream.wait_stream(moe.alt_stream)
+ 
++    if use_fused_tail:
++        from sglang.kernels.jit.glm5_moe import mega_moe_tail
++
++        routed_scaling_factor = (
++            1.0
++            if moe.experts.should_fuse_routed_scaling_factor_in_topk
++            else moe.routed_scaling_factor
++        )
++        return mega_moe_tail(y, shared_output, routed_scaling_factor)
++
+     if shared_output is not None:
+         y.add_(shared_output)
+     return y
+@@ -163,6 +200,7 @@ def _run_mega_routed(
+     forward_batch: Optional[ForwardBatch],
+     input_ids_global: Optional[torch.Tensor],
+     num_tokens: int,
++    defer_tail_scaling: bool = False,
+ ) -> torch.Tensor:
+     import deep_gemm
+ 
+@@ -186,6 +224,8 @@ def _run_mega_routed(
+             ),
+             **topk_kwargs,
+         )
++        if hasattr(topk_output, "to_standard"):
++            topk_output = topk_output.to_standard(layer_id=moe.layer_id)
+         topk_ids = topk_output.topk_ids
+         topk_weights = topk_output.topk_weights
+     else:
+@@ -269,19 +309,22 @@ def _run_mega_routed(
+         device=hidden_states.device,
+     )
+     swiglu_limit = getattr(moe.config, "swiglu_limit", None)
+-    deep_gemm.fp8_fp4_mega_moe(
+-        y,
+-        moe.experts.mega_l1_weights,
+-        moe.experts.mega_l2_weights,
+-        buf,
+-        recipe=(1, 1, 32),
+-        activation="swiglu",
+-        activation_clamp=swiglu_limit,
+-        fast_math=True,
+-    )
++    from sglang.srt.mem_cache.as_moe_budget import as_moe_sm_scope
++
++    with as_moe_sm_scope():
++        deep_gemm.fp8_fp4_mega_moe(
++            y,
++            moe.experts.mega_l1_weights,
++            moe.experts.mega_l2_weights,
++            buf,
++            recipe=(1, 1, 32),
++            activation="swiglu",
++            activation_clamp=swiglu_limit,
++            fast_math=True,
++        )
+     y = y[:num_tokens]
+ 
+-    if not moe.experts.should_fuse_routed_scaling_factor_in_topk:
++    if not moe.experts.should_fuse_routed_scaling_factor_in_topk and not defer_tail_scaling:
+         y.mul_(moe.routed_scaling_factor)
+     return y
+ 
+@@ -374,7 +417,28 @@ def build_mega_moe_experts_weights(experts) -> None:
+ 
+         experts.mega_l1_weights = (experts.w13_weight.data, w13_sf_utccp)
+         experts.mega_l2_weights = (experts.w2_weight.data, w2_sf_utccp)
++
++        if envs.SGLANG_OPT_MEGA_MOE_KEEP_NEW_SF_ONLY.get():
++            if not get_moe_a2a_backend().is_megamoe():
++                raise RuntimeError(
++                    "SGLANG_OPT_MEGA_MOE_KEEP_NEW_SF_ONLY requires the MegaMoE "
++                    "A2A backend"
++                )
++            for scale_param in (
++                experts.w13_weight_scale_inv,
++                experts.w2_weight_scale_inv,
++            ):
++                scale_param.data = torch.empty(
++                    0,
++                    dtype=scale_param.data.dtype,
++                    device=scale_param.data.device,
++                )
+     else:
++        if envs.SGLANG_OPT_MEGA_MOE_KEEP_NEW_SF_ONLY.get():
++            raise RuntimeError(
++                "SGLANG_OPT_MEGA_MOE_KEEP_NEW_SF_ONLY requires "
++                "SGLANG_OPT_FIX_MEGA_MOE_MEMORY=1"
++            )
+         l1_pair, l2_pair = transform_weights_for_mega_moe((w13, w13_sf), (w2, w2_sf))
+ 
+         experts.mega_l1_weights = l1_pair

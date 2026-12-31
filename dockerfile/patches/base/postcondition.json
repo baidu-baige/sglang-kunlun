@@ -1,0 +1,206 @@
+{
+  "01-plugin-registry": {
+    "python/sglang/srt/plugins/hook_registry.py": "ea2ebd810c5c6d29484eecf16bdda94f86e1c7af57cf90d95148da16ac797b92"
+  },
+  "02-runtime-options": {
+    "python/sglang/srt/arg_groups/overrides.py": "14e2d444e5eeb8913cf7e1a4ef7a0f37472d1c6973a264522211ee5dd3e13244",
+    "python/sglang/srt/entrypoints/engine.py": "f0811271396801c60626443fd60ab9b183b22ae32d321319843f2b2a70e2ee53",
+    "python/sglang/srt/environ.py": "e3a4d6a76e903740a5f7651c379b8540f3e60b2ce4a986a47e2fc076f64059fb",
+    "python/sglang/srt/server_args.py": "c283301d70e403073683819d54bf5a33d18bba30d78583678e156126bbcd23bb",
+    "python/sglang/srt/utils/common.py": "5d3ba3b8c718975d0f88d43097ff28b6dd4b28dc1986623c524abf3953eedfc9"
+  },
+  "03-pd-scheduling": {
+    "python/sglang/srt/arg_groups/pd_disaggregation_hook.py": "891bc1605e76f2b20f6af26c90fc6a98f8cd84ec352cbf0156ffab144a5cb580",
+    "python/sglang/srt/disaggregation/common/conn.py": "c161b2bdcea8427cb72ace12f6317bf23a1ab17d2843910ab0982cc337041bbd",
+    "python/sglang/srt/disaggregation/common/staging_handler.py": "6f5801830b8d5fb31da60f044aae1734a2704dd4f2ff790d580fc7c5d739b21e",
+    "python/sglang/srt/disaggregation/decode.py": "0ad8e05734cec95a4ce36e0f11a388d68df435264fad4343463952d133e43793",
+    "python/sglang/srt/disaggregation/decode_schedule_batch_mixin.py": "871c9f7605259d90b875224e540919ae4312b961bf394d1d3f9ebd0b5d5c492b",
+    "python/sglang/srt/disaggregation/encode_receiver.py": "e1b8af3e0dff209d7ef3210d6154827b315318cde7edae4b43143d2734a10df8",
+    "python/sglang/srt/disaggregation/fake/conn.py": "ff4612eb8fe53185b17993933cc15a8876dfa0cdbf5ca20ed1fdb545c5ffb5c0",
+    "python/sglang/srt/disaggregation/prefill.py": "ad3df749c002101f0d5682c7f4fc5b028ae2e384b9b436a45aa25dff270884ec",
+    "python/sglang/srt/disaggregation/prefill_continuous.py": "19a4f013cd06e254bbd164d33526cf4f24efe70385e076b155308cc672ccb80d",
+    "python/sglang/srt/utils/network.py": "ff01107c2c7a2a7973f342c12d60e54d8a36910c893840d177a56ff2305a069a"
+  },
+  "04-mooncake-transfer": {
+    "python/sglang/srt/disaggregation/mooncake/conn.py": "2f6f9068e182883e802795fb38864c2a9ba5fdd0dcac26c587da3d22c21a99b0",
+    "python/sglang/srt/distributed/device_communicators/mooncake_transfer_engine.py": "0e2ae3d13b5a2b7560929436093a2d984f1e5aa5c10cb708b13e68f7e3e572b0"
+  },
+  "05-as-cache": {
+    "python/sglang/srt/mem_cache/allocator/paged.py": "ff521adb6a6786ee8d16fccf64a39bacd9f4170254ccc25b3b7c9a7ba945ad15",
+    "python/sglang/srt/mem_cache/as_load_kernels.py": "1d8a537ed2cdcac2d35901350f74b64662baca9b391eb76a4f9c6039799e0458",
+    "python/sglang/srt/mem_cache/as_moe_budget.py": "7fd2f1119540e1d136c75a60b42a1a037e5d00656d27163159d834ed9844bc33",
+    "python/sglang/srt/mem_cache/as_probe.py": "6fb46276560b6282fb4e289419995fd58e4dcabac91cc0e1284351bc70dc2fd5",
+    "python/sglang/srt/mem_cache/as_trace.py": "2e1c54ab8e863a3bb1763ddb6d0848549ea52955809e35da1b74a8961ac185f5",
+    "python/sglang/srt/mem_cache/asradix_cache.py": "0345ab272269d4dbf76bdcdc612100685828815bc67d7406937ab8d0d15c5842",
+    "python/sglang/srt/mem_cache/registry.py": "eb20579e9c4e0bad44c75d1a2e5c48eb3596aae52aaf2acd9e09325f1466bf86"
+  },
+  "06-kv-layout": {
+    "python/sglang/srt/mem_cache/kv_cache_configurator.py": "09288fdd90443d7d9044a4a7c2907885176c864b8cc9198f04a2de91800ae704",
+    "python/sglang/srt/mem_cache/kv_cache_dtype.py": "a8a315e21541360d1b96638c7e44e0c98ef2ec438e0313876b69b6b892a92333",
+    "python/sglang/srt/mem_cache/memory_pool.py": "cd98024ee17877c6805eb6ecb51ac8667ad057644b854be306fa2c4efda3e690",
+    "python/sglang/srt/mem_cache/memory_pool_host.py": "5b6acd97c424e654e4195c8f7e887a0ab8bca4e3a42ebd2a926a63ba5217ff1c",
+    "python/sglang/srt/configs/model_config.py": "7140e796f9f6de7d321e9275ef9ab1c8cd7c2df66730272dd7cbec1ce4820120",
+    "python/sglang/srt/model_executor/pool_configurator.py": "26e050b5480c0079d72608dd8253606c7ffc4e1026d4e65dbbea20f568a090ae"
+  },
+  "07-kv-trace": {
+    "python/sglang/srt/managers/kv_trace_collector.py": "9118b75b60a73b56408bf6adc84fb5e0f3e5f497b885a74790650d92a483ffb8",
+    "python/sglang/srt/managers/trace_manager.py": "9ccc6a86bcf5861b7b626a97092ef038c61e324d3c6e21889cb1b895d00c7357",
+    "python/sglang/srt/dllm/mixin/scheduler.py": "686fc46cfc01e00c39c4db5fd4ed679b3e76a482f2f2546efc3b7ab51120587d"
+  },
+  "08-content-detection": {
+    "python/sglang/srt/content_detection/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "python/sglang/srt/content_detection/config.py": "d8e11fadf6be203ed0084b19691d891a4df5ef6810c5a6c76372d9cf7f50a4b6",
+    "python/sglang/srt/content_detection/detectors.py": "153d99d4dc4f07fd7ea62cc504044b71d7fb47f5d3599ec670475f1d52e95728",
+    "python/sglang/srt/content_detection/pipeline.py": "666df2b054dcf10f3c956c6606d8cd71089e4609f6cb63ce2c98b4c4dc3bcce1",
+    "python/sglang/srt/content_detection/recorder.py": "2cf543190dd3f762a3383c476c9e5cb81855ad84544872a7896afb7a90ccc092"
+  },
+  "09-grammar-tools": {
+    "python/sglang/srt/constrained/base_grammar_backend.py": "dd0bc447c74e1d3cb1bd07f516f1674ca2325495546a4dcee6cc247ace9a5c58",
+    "python/sglang/srt/constrained/grammar_manager.py": "3fa295d1f2427bf50d3dca3896f7072df51183cc5462a3a06e0ef032560d3a70",
+    "python/sglang/srt/constrained/reasoner_grammar_backend.py": "8536345ac38fac1166638bd7d677abe4bdf4b10974a1711f62e08e77ca0a2c30",
+    "python/sglang/srt/constrained/utils.py": "4a947dab043e495c31fb72b6d1819a030ef4970e2153233b53f431d11175d9d3",
+    "python/sglang/srt/constrained/xgrammar_backend.py": "303d523c76e5049419ae0777fd00f398464ea6782d367afeaf91c966600427d4",
+    "python/sglang/srt/function_call/base_format_detector.py": "2b717b486e698473179766b99dfbb7baf0b847fd029ff9dbd13d4dde337d0580",
+    "python/sglang/srt/function_call/function_call_parser.py": "144663804b35dcf855835606c6cc1f58cf959777416c7a1233ea7c673d271e3c",
+    "python/sglang/srt/function_call/glm47_moe_detector.py": "180ad181c8c45ae90d579c08e057ada30335c64b89d4074d491877b5559d6e18",
+    "python/sglang/srt/function_call/json_array_parser.py": "48a8fb1ccbab9426ba1ab2eb439f7fc71c1105fe5dd200840709b006454d46e5"
+  },
+  "10-openai-serving": {
+    "python/sglang/srt/entrypoints/http_server.py": "eb4eeb1e9d824f8cc3dffe6a5be214fe40d7c75ad2e3dcc79c6581668052a290",
+    "python/sglang/srt/entrypoints/openai/protocol.py": "51e70b05f0e901c205a32c7338e96724051f56e6fada6183fd6c5c9f407424bb",
+    "python/sglang/srt/entrypoints/openai/serving_base.py": "0cac70c035098baf46aa0d0a8c354e1f86cc1c199d6eeb7d72f095ec4834b0b8",
+    "python/sglang/srt/entrypoints/openai/serving_chat.py": "b324550badaf0ac75b7b25cc92e181d9973fdb7d1fa6819895584274f81f8c74",
+    "python/sglang/srt/entrypoints/openai/serving_classify.py": "65eeddd2d7c048b78c3c70e89174e702e0bfd324b031e85e6938ad7db316bead",
+    "python/sglang/srt/entrypoints/openai/serving_completions.py": "8e4c88e2f5251523ab928ef769b6d36c34ebdfc62f0d04ddd94e376701da8748",
+    "python/sglang/srt/entrypoints/openai/serving_embedding.py": "7b2b06a71080de85dc68a3761e0f87b4fe84a24b092834d29be9eb2025b08642",
+    "python/sglang/srt/entrypoints/openai/serving_rerank.py": "57cae4f98ede96be550d2723f8b6faa37aea4fe559fba84836ea5232c917b668",
+    "python/sglang/srt/entrypoints/openai/serving_score.py": "6da4a038d8033d0bf91fe99d47982d20052cbbfe2ee604a075c5cc3b5455cff4",
+    "python/sglang/srt/entrypoints/openai/serving_tokenize.py": "392b8de834122e40ce0f418d63144f4f9a4a4c55d0c0f3898177008f4c1ac422",
+    "python/sglang/srt/entrypoints/openai/serving_transcription.py": "0520054fd55f022ee7f8233c0a5f89cef1342c2b2b9d140febaeaa4e74226ce7",
+    "python/sglang/srt/entrypoints/openai/sse_utils.py": "52310114f01b29a7c0923a89fb4266854a3f07467268bc1693f312671293bd34"
+  },
+  "11-scheduler-io": {
+    "python/sglang/srt/managers/data_parallel_controller.py": "919d8dd4533288351f28ae688e2e327489d8c80bc94bb9903f4ae56c7d3ebbfe",
+    "python/sglang/srt/managers/detokenizer_manager.py": "21bdb4273ef85437ea6fbb9be945c1801cd33986e08c071db8c6c20c3981e702",
+    "python/sglang/srt/managers/io_struct.py": "1ff518d6aff3a7616f20622f4614a5e4da5cb0339fa32c6cebb0e5d0600dd705",
+    "python/sglang/srt/managers/multi_tokenizer_mixin.py": "31d33554d94ee57d16e7f878cb70e70607202b919e17cda2647d4fe58bd23c12",
+    "python/sglang/srt/managers/schedule_batch.py": "0eaadfe1e462d3addaf5be66884eedb68ebe454d4e3759683c1b000214e9f84c",
+    "python/sglang/srt/managers/schedule_policy.py": "5478e16a30957b4794e2e99230991dcf80a31502ffc3ebe57bfa0ddc1438ae6e",
+    "python/sglang/srt/managers/scheduler.py": "d718f111428a01605b1fd4442b1f85b1da8cad3b16647b0614aaf8d6fd9c82ec",
+    "python/sglang/srt/managers/scheduler_components/batch_result_processor.py": "b6e34320604c823da3cffa849bb47a06b73de95f1d64ecf77d491415bfc2345c",
+    "python/sglang/srt/managers/scheduler_components/dp_attn.py": "9e2c773e08c2fbec3a00976bcaa541a42a6478286cfbffa99e776658e6556eea",
+    "python/sglang/srt/managers/scheduler_components/flush_wrapper.py": "4b14dfa6c7bf1d1aa4d948ceb534fdff57667457d285b0eae2f52d9df937e147",
+    "python/sglang/srt/managers/scheduler_components/output_streamer.py": "5f6b029e65e82d53d1b91a4848bf0319bb73565f165ee173a61aaaa3c215b762",
+    "python/sglang/srt/managers/scheduler_components/prefill_admission.py": "0b49573be9751f9c5fed1bf6ee1c1091761089f992aa6daa95d69067d50fedc9",
+    "python/sglang/srt/managers/scheduler_components/request_receiver.py": "eb54e7373a8472b2610e820c9712bacfda4e7ced4cd238b3d137a70d3ad959bc",
+    "python/sglang/srt/managers/tokenizer_control_mixin.py": "ed71c4c1e71a7bae14a9acc3bfa3efd7ee5068c9771bd0b9995c0d29ce643072",
+    "python/sglang/srt/managers/tokenizer_manager.py": "c0b50cdca37dc9a0e46bbb50985d9df95878ac3500a3616ce31bdf519c7a49b4"
+  },
+  "12-observability": {
+    "python/sglang/srt/managers/scheduler_components/metrics_reporter.py": "b0676dae6f8ee01d68859d882ab174e5599d9067f2d1a205f8cdc02d35b587f0",
+    "python/sglang/srt/managers/scheduler_components/profiler_manager.py": "4925f7b501fb169ab162ee68ccf1fc4f5048318ee9b376727874ee33f62a6353",
+    "python/sglang/srt/observability/metrics_collector.py": "7e2f0739e0ae7aa7db5d54ea02dde1daa590a925ad25acb23e31bf73f18643f3",
+    "python/sglang/srt/observability/req_time_stats.py": "4e43327cc7b13e0c59568239cd26d2b1ed4f44c485687baef57ff205f7d94cc8"
+  },
+  "13-sampling": {
+    "python/sglang/srt/sampling/penaltylib/min_new_tokens.py": "486cfb94cff305731c01ca28a44eb8f621c3a11f8255fd7f949d36f5b48a70da",
+    "python/sglang/srt/sampling/sampling_batch_info.py": "7b4aa5dd350abf789dda57cbb901ffeb83b245388aa2916d196f9ff647c5005c",
+    "python/sglang/srt/sampling/sampling_params.py": "2c446e98bcbbd0aa2448037c3864953e1cbbe4f0c8dc7ea6779d4a4892b8736c"
+  },
+  "14-speculative-decoding": {
+    "python/sglang/srt/speculative/eagle_disaggregation.py": "43224717297afa94745cafcd2fb732fdab07e0918dd0f4b417f3d11e04866a23",
+    "python/sglang/srt/speculative/eagle_utils.py": "76498502d971a73d3a4f5baa63fdf18ac9458f3761e0a011c433b42766e4a4e8",
+    "python/sglang/srt/speculative/eagle_worker_common.py": "14d2bcf0c1a9deb0a48e48e9eebd02ab801100124f49254d8a69e9201b1c2f7c",
+    "python/sglang/srt/speculative/eagle_worker_v2.py": "3749bbf108afa82eee10c0d2471dfc3ed0304c2dac10d2aa08b45926f8b47d92",
+    "python/sglang/srt/speculative/frozen_kv_mtp_worker_v2.py": "0c1cab421a750435e9f9f0cf0a796a1946b545c6f6861645385bedaea7b3bdc6",
+    "python/sglang/srt/speculative/ngram_worker.py": "0a22ca542ad995601c019ecad4295c537ba9db392500bf90cb15d28bda5cf230",
+    "python/sglang/srt/speculative/spec_info.py": "462fa92373ad8dc74d2cb059faa726ddbcfecd1a075f3c7276e0f86043d12ca8",
+    "python/sglang/srt/speculative/spec_utils.py": "9ecdbab914b988fb2c0784345852d77c1ca25b5270035d094c1d3fec71468cbd"
+  },
+  "15-jit-compat": {
+    "python/sglang/jit_kernel/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "python/sglang/jit_kernel/csrc/quantization/mxfp4_dequant.cuh": "b3ab551de58eb4450434dc67567a2408dca2021b248eede0a0df4453b06cd342",
+    "python/sglang/jit_kernel/include/sgl_kernel/atomic.cuh": "6f95434824f781c5efe1495f4219d130c64724b903d2174f96752f58e70a9b03",
+    "python/sglang/jit_kernel/include/sgl_kernel/cta.cuh": "1ea259cb53601eb2aef4cc1ad1a7d4aea4f50ecd84821a409749306c75d52fd8",
+    "python/sglang/jit_kernel/include/sgl_kernel/deepseek_v4/fp8_utils.cuh": "9c200a768fb9ef983cc80c61225a1a4bf5776225dc42be8e8e0e920a35ea1e2c",
+    "python/sglang/jit_kernel/include/sgl_kernel/impl/norm.cuh": "abf5e293adbb5748ab34e5133afd5eab9204a14676d8b2afb04a3e3fb8e7dfe9",
+    "python/sglang/jit_kernel/include/sgl_kernel/math.cuh": "90db64bf4831640ae12af0419c667c2ec680207dc55a445b6f0cc9adc49aa04b",
+    "python/sglang/jit_kernel/include/sgl_kernel/runtime.cuh": "c2d6f2c8a3711e3d4be8b684108e8fb2def3214c66fddf7e98cf8993521199bc",
+    "python/sglang/jit_kernel/include/sgl_kernel/scalar_type.hpp": "5d12c4ecf8739a02392e37e4922fb03520d7e733f4ad7ca14a1f8259791bb8ab",
+    "python/sglang/jit_kernel/include/sgl_kernel/source_location.h": "94211d03a2e3c0d10109b704b71f4761ad2fd2cfed2c093688b370a56a5f003b",
+    "python/sglang/jit_kernel/include/sgl_kernel/tensor.h": "a96c5a80da597a4b3f76141ae720c0fb20496ea3adf7b330254364260637b8d5",
+    "python/sglang/jit_kernel/include/sgl_kernel/tile.cuh": "7d9138ff152a3ee1537982771a7095bc2fff1a98605539d3e4b0111747738b27",
+    "python/sglang/jit_kernel/include/sgl_kernel/type.cuh": "85550dd9f66ed745f45472d4edb13225d06da9899005e4ca4eeb0d082c67ed6b",
+    "python/sglang/jit_kernel/include/sgl_kernel/utils.cuh": "5a81d498dd8ef3c5db6b404752f1980372dc0095de40e8ef04437e0eaf8ed5ee",
+    "python/sglang/jit_kernel/include/sgl_kernel/utils.h": "6c40e27fb2a42d9b0db3aad7067ffd96c6155ae482c38813945a9ba5906b20d6",
+    "python/sglang/jit_kernel/include/sgl_kernel/vec.cuh": "29b089283bede71e2228248e5296679b3290451d3b5fc532b1e9a18e1327d4f4",
+    "python/sglang/jit_kernel/include/sgl_kernel/warp.cuh": "3f077a67a7fb0c9013b4cf151c07398f6e874ef5735442371360d1623698af95",
+    "python/sglang/jit_kernel/mxfp4.py": "9a2823b8a076e256b550eb4e30f780f94ad1b06fa78454ee1a284a51b8bc08fe",
+    "python/sglang/jit_kernel/utils.py": "4f809fb5324d71fd1cdbb01d0cc5a15a9c568c5e23b9d36c552914aaa2c39137",
+    "python/sglang/kernels/README.md": "26cee50c16b54dcb178e9c47374a1c14670994143589600701af0aa714ea9e7a"
+  },
+  "16-jit-fusions": {
+    "python/sglang/kernels/jit/csrc/elementwise/kv_latent_pack.cuh": "438f1cc70bfb4ff5b980c1b7596e770e2bf2283e826035f498b59d6f263abbaf",
+    "python/sglang/kernels/jit/csrc/elementwise/qkv_norm_quant.cuh": "087053743ba216c4a40103f3fbb3625ba30117c9c54e6a00c54eb00b53eb1fcd",
+    "python/sglang/kernels/jit/csrc/elementwise/ragged_index_transform.cuh": "42bcde92f53d7422e8bed329ff5fb203a40be537c53b1b0af5802f8733d23fa1",
+    "python/sglang/kernels/jit/csrc/elementwise/topk_stable.cuh": "c31830fa7bf3a5c07c56387245ff817ebfa1558b2400d1daffa98dd18a42aa2e",
+    "python/sglang/kernels/jit/csrc/rmsnorm_quant/fused_rmsnorm_per_token_quant.cuh": "3fa88f71291d3ca675fd009d6f346585350ba604b9f2222c1ce21c8e9174252e",
+    "python/sglang/kernels/jit/kv_latent_pack.py": "a744e89ecaf4545668f013a700f1e32d4a43da3ec2e8ac55d9966ecb61ce33dd",
+    "python/sglang/kernels/jit/qkv_norm_quant.py": "b698b7ce0ae72e38d476c1c7f83a8749d82aa9cffba48e0eb8714e04ab3aba48",
+    "python/sglang/kernels/jit/ragged_index_transform.py": "c24e3e5465bd66ba611f60c50fbe503815713fec47b8353ca9c2f4880c96bd42",
+    "python/sglang/kernels/jit/rmsnorm_quant.py": "bd429659630d0134966143cea0823fea092a1557196e7e39de59c952b522fb82",
+    "python/sglang/kernels/jit/topk_stable.py": "ef74105d69e126ba27ec88602f7ff6a87863a2f5bc99e21ca57e6a8d18e05e64"
+  },
+  "17-dsa-attention": {
+    "python/sglang/kernels/aot/python/sgl_kernel/flash_mla.py": "6b2406b380fd2961086ead9a3cb5ff0d88db75dd66d99783fa476ad4fad9d185",
+    "python/sglang/kernels/ops/attention/dsa/cp_split.py": "bc6c9ae7c4ff4dc422e715fab3986b119e69dde8b81fe21fa1d11f86017f1686",
+    "python/sglang/kernels/ops/attention/dsa/dequant_k_cache.py": "0ce26300adaecf0066ad6ce122e9efcf587998a7abc36b5821c9317aec83f751",
+    "python/sglang/kernels/ops/attention/dsa/transform_index.py": "41991ce06145b2e81acd375bb459a49fbe20f1b529b69bddbd47660a184bee09",
+    "python/sglang/kernels/ops/attention/dsa/triton_kernel.py": "82ad7c77dedefb5104cc3da59526d0f7fd531b43b086e42a8ec1c73a9ae57583",
+    "python/sglang/kernels/ops/attention/dsa_metadata.py": "9b5a9b0a60243f88b8b2ac041a8b5338cc5d98b1304eedac4214fd4a8e5d2e9f",
+    "python/sglang/srt/layers/attention/dsa/dsa_backend_mtp_precompute.py": "48a330ea311bc936a0de58daa705cd0e41428a2ed7a234822fd7d6e4034bf224",
+    "python/sglang/srt/layers/attention/dsa/dsa_indexer.py": "40a2dff56dbc6ca4d252477a2b8fa1092e8503f777262095ed24d72802b8f0b5",
+    "python/sglang/srt/layers/attention/dsa/dsa_indexer_metadata.py": "1c2284b5a1d1892ff9d2152bf6119268c7f032b2749854a6d91851c9dd217306",
+    "python/sglang/srt/layers/attention/dsa/dsa_topk_backend.py": "ceb0918531f01add67e13253236b7cf7273aa679126dac7304ebcf63088f59c6",
+    "python/sglang/srt/layers/attention/dsa_backend.py": "8049c07bef972abba09f929b7873c4ed8acc39facbaab6e95097e2d91edca504",
+    "python/sglang/srt/layers/attention/nsa/page_table.py": "d82243ed5f10c91231a2bb3c87d87277076bd5cd752eefd5f48f80a11bcb8e5d",
+    "python/sglang/srt/layers/attention/nsa/topk_stable.py": "fcfcbcc5450557d9b0ebeb5eada026bf00d5190b0088d10f07438fc72a701b75",
+    "python/sglang/srt/layers/attention/trtllm_mla_backend.py": "ecbf0a7cad4aed043ee72e5f2df5eea5ebc731ea87e4448ec2f24d4cb63e9bad",
+    "python/sglang/srt/model_executor/forward_batch_info.py": "126a16affdba9913d25da5b039e7976965d167119b70cf58a93e37b2d9d3efca",
+    "python/sglang/srt/models/deepseek_common/attention_forward_methods/forward_mha.py": "1ab87c8e83fca8623d5cdd1b4ecbf10df85f7111ef2ccb9fdba8d6642f366435",
+    "python/sglang/srt/models/deepseek_common/attention_forward_methods/forward_mla.py": "95fc0d2cbe5fcaa537956acffa3639aee767cfe95c1025b3f28aae537db9addd"
+  },
+  "18-moe-quantization": {
+    "python/sglang/kernels/ops/quantization/fp8_kernel.py": "aa0683046d98ca03944f45bf06f4d90c9a44b934b14fcf6d243e93268593f41a",
+    "python/sglang/srt/batch_overlap/single_batch_overlap.py": "c91c5a8d858ab3ade19353ddbdc0a751f7ca91a354acff0e1dad7457c194bf0e",
+    "python/sglang/srt/layers/communicator.py": "771eb441ffcf2d4e952b4df4a432a62afd945b0a695336c733e4c1cb39e9d14d",
+    "python/sglang/srt/layers/deep_gemm_wrapper/entrypoint.py": "189d40df96572158846aacc2b1e58159b7bc0ba3d6f896756a37626741ae6853",
+    "python/sglang/srt/layers/moe/deep_gemm_mxfp4_moe.py": "28dac80b5fcc5094d2385bd80d77a2f2d80ca0eb76cf7062800bff19ab6a6bb2",
+    "python/sglang/srt/layers/moe/ep_moe/layer.py": "d4c4ca4c95b0302023784f6c1bdaba6d10e107d2adef415d9061a0ebc53645a8",
+    "python/sglang/srt/layers/moe/moe_runner/runner.py": "f45185477dd8a94a8d3136d36fee1e25e6ab74346b62349cc910e45052e6e785",
+    "python/sglang/srt/layers/moe/token_dispatcher/deepep.py": "580e1fdcc6955f9057b4dc398c40a7230346e64bf8ed231f9ef5498bbd6cdce4",
+    "python/sglang/srt/layers/moe/utils.py": "7cd3295be8f6b328b005abf19af374d139b04f46bc3e84dc70278ec9620ec9cb",
+    "python/sglang/srt/layers/quantization/base_config.py": "7ff67ae77eecafdc4badd6fed67206f366427f6435fd263707685ef3bf6f74a8",
+    "python/sglang/srt/layers/quantization/fp8.py": "442e5afe5d1f9f79230b6edb17ed30452bfe38a3701ccdde567660ebcb1c3ba8",
+    "python/sglang/srt/layers/quantization/fp8_utils.py": "427ab301f9989f1b93a7c620f1670f1a04e5eeafa5d39d3c3e89a3afaafe448e",
+    "python/sglang/srt/layers/quantization/kvfp4_tensor.py": "3843a1c09732f378f3d3097f59c8c7a336bad7ff4a58a87c826644ab3ee6d09e",
+    "python/sglang/srt/layers/quantization/mxfp4.py": "74d1a029cba065747276b719720262eb69838568f409e00d91a9ba1751bb8846",
+    "python/sglang/srt/layers/quantization/mxfp4_flashinfer_trtllm_moe.py": "2a804bb5c8a8a65082c4e9259afe75ec1546d763d7164bb0809e25ed2ebcd508",
+    "python/sglang/srt/layers/quantization/mxfp4_tensor.py": "24564b848ced12fb01283bc2df46ff8b8363a593157b27fb9a47b31f2ffdfc8b"
+  },
+  "19-decode-graphs": {
+    "python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py": "55eed1248d36a3c38b12770f6700018d6ca0ec5d72f0723c9cdd3e13f2eb3ab3",
+    "python/sglang/srt/model_executor/runner/shape_key.py": "c7b74f73f35ef4c85d3ade747127ae5851f9b2dba7a54e2a52801649425841e4"
+  },
+  "20-model-loading": {
+    "python/sglang/srt/model_loader/loader.py": "ea7ee329d4005e33b25710b53ba26b812277ec565981e89e219eca21afe7ab1b",
+    "python/sglang/srt/models/deepseek_common/deepseek_weight_loader.py": "e18db6b978e8a09ef5739a4baa95081154281faec0f590eb591c82cc5997ab68",
+    "python/sglang/srt/models/deepseek_common/utils.py": "a8ba35810d608693a2fc0c6c40c29b2e4b2d18e6e62cf6eaf0913ba05b136ded",
+    "python/sglang/srt/models/deepseek_v2.py": "abc9bef36a866f2274efc4c85666706903e6d1540a1f19a8a15c26a3826864a3"
+  },
+  "21-glm53-megamoe": {
+    "python/sglang/kernels/jit/csrc/glm5/mega_moe_tail.cuh": "8f2ea8c546c86428869c46b696f5107c3aa0e98a17304a06690b33397a8edb2f",
+    "python/sglang/kernels/jit/glm5_moe.py": "e5e58e9e93fdf625d696ae3baa204b50635a7bab149a34c2e0d20659a5a48167",
+    "python/sglang/srt/layers/moe/mega_moe.py": "1bcb8d382b2167f8923f2634419d00e11c3aa4400036dcf9ddb8aa8481508f93"
+  }
+}

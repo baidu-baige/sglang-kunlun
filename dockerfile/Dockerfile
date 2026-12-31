@@ -1,14 +1,10 @@
-ARG BASE_IMAGE=iregistry.baidu-int.com/xmlir/xpytorch:torch29-py312-ubuntu20.04-v0.45
-FROM ${BASE_IMAGE}
-
-RUN rm -rf /workspace/*
-RUN mkdir -p /workspace/
-
-COPY sglang-kunlun /workspace/sglang-kunlun
-COPY sglang /workspace/sglang
-
-RUN bash /workspace/sglang-kunlun/dockerfile/install.sh
-
+# syntax=docker/dockerfile:1
+ARG GLM53_BASE_IMAGE=glm53-base:cp310
+FROM ${GLM53_BASE_IMAGE} AS glm53
 WORKDIR /workspace
-
-ENV LD_LIBRARY_PATH=/root/miniconda/envs/python312_torch29_cuda/lib:/root/miniconda/envs/python312_torch29_cuda/xcudart/lib:/root/miniconda/envs/python312_torch29_cuda/lib/python3.12/site-packages/torch_xmlir:/usr/local/xre/so:/usr/local/xccl/so:/usr/local/lib/:${LD_LIBRARY_PATH}
+# setuptools writes temporary build metadata; bind writes are discarded by BuildKit.
+RUN --mount=type=bind,source=sglang-kunlun,target=/mnt/plugin,rw \
+    --mount=type=bind,source=sglang,target=/mnt/artifacts \
+    bash /mnt/plugin/dockerfile/install.sh /mnt/artifacts
+ENV PATH=/root/miniconda/envs/python310_torch29_cuda/bin:${PATH}
+ENV LD_LIBRARY_PATH=/usr/local/xre/so:/usr/local/xccl/so:/usr/local/lib/:${LD_LIBRARY_PATH}

@@ -1,3 +1,5 @@
+# Copyright 2026 Baidu, Inc.
+# Licensed under the Apache License, Version 2.0.
 """Kunlun JIT HiCache kernel probe override.
 
 When a HiCache host pool is created, ``*TokenToKVPoolHost.__init__`` probes

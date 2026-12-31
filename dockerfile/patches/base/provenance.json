@@ -1,0 +1,165 @@
+{
+  "official_upstream": {
+    "tag": "v0.5.17",
+    "source": "sgl-project/sglang git archive at 29481685462732237d80d86076d6563e1f658102",
+    "tarball": "sglang-v0.5.17-src.tar.gz",
+    "sha256": "cda04fa0b97bba5633be6f70ddcaf4da1de16bc8d7a7e8ef34ad6465d8f10db7"
+  },
+  "layers": [
+    {
+      "file": "01-plugin-registry.patch",
+      "files": 1,
+      "scope": "Keep hook registration consistent across engine imports. Check target lookup and duplicate registration.",
+      "sha256": "d5f6f512ea142bd917e659758f30f685865173b73703434776bcf9ac36497a2e"
+    },
+    {
+      "file": "02-runtime-options.patch",
+      "files": 5,
+      "scope": "Expose shared runtime settings and device transfers. Review defaults together with PD, DSA and AS consumers.",
+      "sha256": "90941fe48d57af5148597cd5c6629036dc66db046fdf07d86c6366d1182525a2"
+    },
+    {
+      "file": "03-pd-scheduling.patch",
+      "files": 10,
+      "scope": "Coordinate prefill admission and decode handoff. Check bootstrap ports, cancellation and CP ownership with Mooncake.",
+      "sha256": "2dabeeccde757f697cff583f17775438b03c87656c4de97ac2806dffde683625"
+    },
+    {
+      "file": "04-mooncake-transfer.patch",
+      "files": 2,
+      "scope": "Move KV between PD workers. Verify all-CP-rank transfer, failure handling and resource cleanup.",
+      "sha256": "d762379e39d91f060ed3484e3a77cce7273f1b5dd08c673b69e85bceba25f4c8"
+    },
+    {
+      "file": "05-as-cache.patch",
+      "files": 7,
+      "scope": "Manage AS page allocation, restore and tracing. Review scheduler integration and the SM budget used by MegaMoE.",
+      "sha256": "70340b9d520452c6886e04df23f2261ffdb0aaa4a9d420f344b317a85051d9e6"
+    },
+    {
+      "file": "06-kv-layout.patch",
+      "files": 6,
+      "scope": "Keep KV pool sizing consistent with indexer layout. Check host/device sizes and INT8 KV capacity.",
+      "sha256": "04a001f902b3f2ec1dd7b8d571206e11767f78fff1062c5e2de3cdbaf14e5390"
+    },
+    {
+      "file": "07-kv-trace.patch",
+      "files": 3,
+      "scope": "Collect page-level KV evidence and flush pending traces. Check scheduler callbacks and disabled tracing.",
+      "sha256": "2946c2b1227ee83991130deba99d8174a809fa2432123ae5bc21661d299b9e33"
+    },
+    {
+      "file": "08-content-detection.patch",
+      "files": 5,
+      "scope": "Provide detection, configuration and recording for chat serving. Check streaming and non-streaming integration in openai-serving.",
+      "sha256": "d68669f390a26d217a744555f7aef6881a1702e56fb44badd6d8e02ca2c48ed6"
+    },
+    {
+      "file": "09-grammar-tools.patch",
+      "files": 9,
+      "scope": "Align constrained decoding and GLM47 tool parsing. Test EOS, partial JSON and continuation.",
+      "sha256": "d46153a43bba0a281696839d215d7e8855eab0c57668af62f9096480e17784b6"
+    },
+    {
+      "file": "10-openai-serving.patch",
+      "files": 12,
+      "scope": "Carry request fields and timing through HTTP, OpenAI and SSE. Review AS and content detection with scheduler-io.",
+      "sha256": "3a2836b8fef1162897c2e6685d63aff741f426801d4963ec2409d89697d769be"
+    },
+    {
+      "file": "11-scheduler-io.patch",
+      "files": 15,
+      "scope": "Shared scheduling and request lifecycle. Cross-review PD admission, AS cache, trace propagation and response timing.",
+      "sha256": "942ae2327f15eb3341d414c7c07a5a674eac2490fa6fc4801eedb771df325c89"
+    },
+    {
+      "file": "12-observability.patch",
+      "files": 4,
+      "scope": "Expose DP balance and request timing. Check metric labels and profiler lifecycle.",
+      "sha256": "c33dd9b54e7205bb69a57d4b07a4c00c767318b6efc2015ebd1fbc4dcae8e003"
+    },
+    {
+      "file": "13-sampling.patch",
+      "files": 3,
+      "scope": "Propagate generation budgets and penalties. Check minimum length and batched sampling.",
+      "sha256": "eab26f145eda98f24415c3d77439d82cf09d75883fb7d85256a0a232b574df3a"
+    },
+    {
+      "file": "14-speculative-decoding.patch",
+      "files": 8,
+      "scope": "Maintain draft and verify state across PD. Check NEXTN acceptance, shared indices and alternate workers.",
+      "sha256": "31fc1ce0fdb118004d784762a0049d5840740ce5e9f104a8c721ce769c275d04"
+    },
+    {
+      "file": "15-jit-compat.patch",
+      "files": 20,
+      "scope": "Keep JIT wrappers and transitive headers available. Check dynamic imports before pruning any CUDA-only paths.",
+      "sha256": "bb3cd1d4db0cf900a99cb7d13d0bbe8a3558d5dd2e1bd6182969a54a41b9b569"
+    },
+    {
+      "file": "16-jit-fusions.patch",
+      "files": 10,
+      "scope": "Keep paired wrappers and kernels for packing, normalization and indexing. Check optional dispatch and fallback.",
+      "sha256": "258d8cd54ef1af3332b8b0634bed8940d4a2d684a7c78ec28f562f0ba4afc1c3"
+    },
+    {
+      "file": "17-dsa-attention.patch",
+      "files": 17,
+      "scope": "Align attention metadata, indexing and MLA. Check plugin targets, paged/ragged TopK and CP with draft graph replay.",
+      "sha256": "d5b9c5ea1561a03a06272658803bc6a02eb2282f04f73ca279246a30ff13af2e"
+    },
+    {
+      "file": "18-moe-quantization.patch",
+      "files": 16,
+      "scope": "Align MoE dispatch, quantization and communication. Distinguish optional FP8/MXFP4 paths from W4A8.",
+      "sha256": "c6237bafebfd2dc8a5481ffc212aea42cbc4f29b0dfb5e49e907d3a8b06b23eb"
+    },
+    {
+      "file": "19-decode-graphs.patch",
+      "files": 2,
+      "scope": "Keep shape keys consistent with graph capture. Check replay at batch sizes 1 through 8.",
+      "sha256": "e3bf9f854edbb75123a099752b5ad1c29f6bf9dfe44546ac9bce03d937c096f5"
+    },
+    {
+      "file": "20-model-loading.patch",
+      "files": 4,
+      "scope": "Keep weight loading consistent with shared model construction. Check shard mapping and non-GLM consumers.",
+      "sha256": "0146251c7a37f344a2a0ecf8fcab13d7e66455abf3e69b109e408aa6cf0bbe92"
+    },
+    {
+      "file": "21-glm53-megamoe.patch",
+      "files": 3,
+      "scope": "Apply routed scaling and shared output once in the DeepGEMM tail. Check AS restore budget. This is not the CocoPod INT8/INT4 implementation.",
+      "sha256": "73328a9a05c025abd7ec1110d94d6293fd7e42237ecc487e369c6dada2cee4b1"
+    }
+  ],
+  "verification": {
+    "apply_order": [
+      "01-plugin-registry.patch",
+      "02-runtime-options.patch",
+      "03-pd-scheduling.patch",
+      "04-mooncake-transfer.patch",
+      "05-as-cache.patch",
+      "06-kv-layout.patch",
+      "07-kv-trace.patch",
+      "08-content-detection.patch",
+      "09-grammar-tools.patch",
+      "10-openai-serving.patch",
+      "11-scheduler-io.patch",
+      "12-observability.patch",
+      "13-sampling.patch",
+      "14-speculative-decoding.patch",
+      "15-jit-compat.patch",
+      "16-jit-fusions.patch",
+      "17-dsa-attention.patch",
+      "18-moe-quantization.patch",
+      "19-decode-graphs.patch",
+      "20-model-loading.patch",
+      "21-glm53-megamoe.patch"
+    ],
+    "postcondition": "postcondition.json (per-layer file SHA-256, verified by prepare_sglang.py)",
+    "runtime_subtree": "The runtime patches use SGLANG_ names for MSIT tracing, the stop signal directory and the host cache port."
+  },
+  "generated_at": "2026-12-28",
+  "derived_from": "internal sglang baseline maintained by the sglang-kunlun team"
+}

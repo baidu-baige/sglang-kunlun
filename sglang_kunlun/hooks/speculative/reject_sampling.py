@@ -1,3 +1,5 @@
+# Copyright 2026 Baidu, Inc.
+# Licensed under the Apache License, Version 2.0.
 """昆仑温度采样路径：chain rejection sampling 算子 + draft softmax 回落。
 
 两处修复都只在 ``temperature > 0`` 时才起作用；``temperature=0`` 走贪心接受路径，

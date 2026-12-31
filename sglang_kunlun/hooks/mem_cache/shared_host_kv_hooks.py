@@ -1,3 +1,5 @@
+# Copyright 2026 Baidu, Inc.
+# Licensed under the Apache License, Version 2.0.
 """Hook registration for shared DeepSeek V4 host KV storage."""
 
 from __future__ import annotations

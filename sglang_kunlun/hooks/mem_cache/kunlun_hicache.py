@@ -1,3 +1,5 @@
+# Copyright 2026 Baidu, Inc.
+# Licensed under the Apache License, Version 2.0.
 """Kunlun DeepSeek V4 HiCache transfer hooks.
 
 The Kunlun runtime currently exposes only the layer-first, full-page MLA

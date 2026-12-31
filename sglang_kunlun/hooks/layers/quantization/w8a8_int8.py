@@ -1,3 +1,5 @@
+# Copyright 2026 Baidu, Inc.
+# Licensed under the Apache License, Version 2.0.
 """REPLACE W8A8Int8 linear/MoE methods with kunlun_ops-backed forwards.
 
 Source: kunlun-0.5.10-mimo: sgl-kernel/.../patch/layers/quantization/w8a8_int8.py.
@@ -15,20 +17,28 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
-import os
 import torch
 from torch.nn.parameter import Parameter
 
 from sglang.srt.plugins.hook_registry import HookType, plugin_hook
-import logging
-logger = logging.getLogger(__name__)
 
 
-def _clamp_fp16_moe_output(output: torch.Tensor) -> torch.Tensor:
-    if output.dtype is not torch.float16:
-        return output
-    limit = int(os.environ.get("SGLANG_FP16_LIMIT_IN_MOE", "10"))
-    return output.clamp(min=-limit, max=limit)
+def _xsg_fused_w8a8_linear():
+    """Resolve the fused op once per layer, only on disaggregated decode."""
+    from sglang.srt.server_args import get_global_server_args
+
+    # Large-K prefill projections hit the slow XSpeedGate compat kernel.
+    try:
+        args = get_global_server_args()
+    except ValueError:  # No server context, e.g. standalone weight loading.
+        return None
+    if getattr(args, "disaggregation_mode", None) != "decode":
+        return None
+    try:
+        import xspeedgate_ops  # noqa: F401
+    except Exception:  # noqa: BLE001 - the kunlun_ops fallback stays in charge
+        return None
+    return getattr(torch.ops.xspeedgate_ops, "fused_w8a8_linear", None)
 
 
 # ---------------------------------------------------------------------------
@@ -49,9 +59,17 @@ def linear_process_weights_after_loading_kunlun(
     layer.weight_scale = Parameter(
         layer.weight_scale.data * 127, requires_grad=False
     )
-    # from debug.dsv4_probe_bridge import dump_selected_linear_parameters
-
-    # dump_selected_linear_parameters(layer)
+    layer._xsg_linear = _xsg_fused_w8a8_linear()
+    if layer._xsg_linear is None:
+        return
+    # ``fused_w8a8_linear`` wants the pre-rescale dequant coefficients and a
+    # contiguous [N, K] weight; keep both on the layer so the forward does no
+    # per-call work. ``weight`` is a [K, N] view over the checkpoint's [N, K]
+    # block, so ``t()`` is the zero-copy contiguous form.
+    layer._xsg_w_out_major = layer.weight.data.t()
+    layer._xsg_w_scale = layer.weight_scale.data / 127
+    # The op adds an FP32 bias before casting; the layer keeps it in model dtype.
+    layer._xsg_bias = None if getattr(layer, "bias", None) is None else layer.bias.data.to(torch.float32)
 
 
 @plugin_hook(
@@ -67,21 +85,22 @@ def linear_apply_kunlun(
     """W8A8 int8 linear forward backed by ``kunlun_ops.matmul``."""
     import kunlun_ops  # local-only dep
 
-    # from debug.dsv4_probe_bridge import dump_linear_stage
-
     w_shape = layer.weight.shape
-    # dsv4_layer_id = getattr(layer, "_dsv4_layer_id", None)
-    # if dsv4_layer_id is not None and not isinstance(x, tuple):
-    #     from sglang.srt.models.deepseek_v4 import (
-    #         _record_dsv4_decode_stage,
-    #         _record_dsv4_decode_static,
-    #     )
-
-    #     _record_dsv4_decode_stage(dsv4_layer_id, "wo_b_input", x)
-    #     _record_dsv4_decode_static(dsv4_layer_id, "wo_b_weight", layer.weight.data)
-    #     _record_dsv4_decode_static(
-    #         dsv4_layer_id, "wo_b_weight_scale", layer.weight_scale.data
-    #     )
+    # ``fused_w8a8_linear`` quantises the FP16/BF16 activation itself, so it
+    # only replaces the branch that has a float activation.
+    fused = getattr(layer, "_xsg_linear", None)
+    if (
+        fused is not None
+        and not isinstance(x, tuple)
+        and x.dim() == 2
+        and x.dtype in (torch.float16, torch.bfloat16)
+        and x.is_contiguous()
+        and getattr(layer, "_xsg_w_out_major", None) is not None
+    ):
+        try:
+            return fused(x, layer._xsg_w_out_major, layer._xsg_w_scale, layer._xsg_bias)
+        except Exception:  # noqa: BLE001 - kunlun path below
+            pass
     if isinstance(x, tuple):
         x_q, x_scale = x
         out = torch.empty(
@@ -96,18 +115,8 @@ def linear_apply_kunlun(
         out = torch.empty(
             (x_shape[0], w_shape[0]), dtype=x.dtype, device=x.device
         )
-        # dump_linear_stage(layer, "quant2d.input.x", x)
         kunlun_ops.quant2d(x, x_q, x_scale, force_sdnn=True)
-        # dump_linear_stage(layer, "quant2d.output.x_q", x_q)
-        # dump_linear_stage(layer, "quant2d.output.x_scale", x_scale)
-    # if dsv4_layer_id is not None:
-    #     _record_dsv4_decode_stage(dsv4_layer_id, "wo_b_x_q", x_q)
-    #     _record_dsv4_decode_stage(dsv4_layer_id, "wo_b_x_scale", x_scale)
 
-    # dump_linear_stage(layer, "matmul.input.x_q", x_q)
-    # dump_linear_stage(layer, "matmul.input.weight", layer.weight.data)
-    # dump_linear_stage(layer, "matmul.input.x_pc_max", x_scale)
-    # dump_linear_stage(layer, "matmul.input.w_pc_max", layer.weight_scale.data)
     kunlun_ops.matmul(
         x_q,
         layer.weight.data,
@@ -116,10 +125,78 @@ def linear_apply_kunlun(
         x_pc_max=x_scale,
         w_pc_max=layer.weight_scale.data,
     )
-    # dump_linear_stage(layer, "matmul.output", out)
-    # if dsv4_layer_id is not None:
-    #     _record_dsv4_decode_stage(dsv4_layer_id, "wo_b_matmul_output", out)
     return out
+
+
+# ---------------------------------------------------------------------------
+# compressed-tensors W8A8 int8 scheme
+# ---------------------------------------------------------------------------
+#
+# ``--quantization compressed-tensors`` never instantiates ``W8A8Int8LinearMethod``;
+# the dense W8A8 linears run through ``CompressedTensorsW8A8Int8.apply_weights``
+# (shimmed ``int8_scaled_mm``), so the hook above is dead code in that pose and
+# ``fused_w8a8_linear`` never fires. Mirror the same native branch here.
+
+
+@plugin_hook(
+    "sglang.srt.layers.quantization.compressed_tensors.schemes."
+    "compressed_tensors_w8a8_int8.CompressedTensorsW8A8Int8."
+    "process_weights_after_loading",
+    type=HookType.AFTER,
+)
+def ct_w8a8_int8_process_weights_after_loading_kunlun(_result, self, layer) -> None:
+    """Cache the out-major weight and fp32 scale ``fused_w8a8_linear`` wants.
+
+    Upstream leaves ``layer.weight`` as a ``[K, N]`` view over the checkpoint's
+    contiguous ``[N, K]`` block, so ``t()`` is the zero-copy out-major form the
+    op's contract asks for (``weight_scale`` is the raw dequant coefficient,
+    never pre-multiplied by 127).
+    """
+    layer._xsg_linear = _xsg_fused_w8a8_linear()
+    if layer._xsg_linear is None or getattr(layer, "weight", None) is None:
+        return
+    weight_scale = layer.weight_scale.data
+    layer._xsg_w_out_major = layer.weight.data.t()
+    layer._xsg_w_scale = weight_scale.reshape(-1).to(torch.float32)
+    layer._xsg_bias = (
+        None if getattr(layer, "bias", None) is None else layer.bias.data.to(torch.float32)
+    )
+
+
+@plugin_hook(
+    "sglang.srt.layers.quantization.compressed_tensors.schemes."
+    "compressed_tensors_w8a8_int8.CompressedTensorsW8A8Int8.apply_weights",
+    type=HookType.REPLACE,
+)
+def ct_w8a8_int8_apply_weights_kunlun(self, layer, x, bias):
+    """Dense W8A8 forward: native ``fused_w8a8_linear`` when it applies.
+
+    The op quantises the float activation itself, so it only replaces the
+    float-activation branch; anything else (tuple/int8 input, odd layout)
+    falls through to the shimmed ``int8_scaled_mm`` path unchanged.
+    """
+    fused = getattr(layer, "_xsg_linear", None)
+    if (
+        fused is not None
+        and not isinstance(x, tuple)
+        and x.dim() == 2
+        and x.dtype in (torch.float16, torch.bfloat16)
+        and x.is_contiguous()
+        and getattr(layer, "_xsg_w_out_major", None) is not None
+    ):
+        try:
+            return fused(x, layer._xsg_w_out_major, layer._xsg_w_scale, layer._xsg_bias)
+        except Exception:  # noqa: BLE001 - keep the int8 path below
+            pass
+    from sglang.kernels.ops.quantization.int8_kernel import per_token_quant_int8
+    from sglang.srt.layers.quantization.compressed_tensors.schemes import (
+        compressed_tensors_w8a8_int8 as _scheme,
+    )
+
+    x_q, x_scale = per_token_quant_int8(x)
+    return _scheme.int8_scaled_mm(
+        x_q, layer.weight, x_scale, layer.weight_scale, out_dtype=x.dtype, bias=bias
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -146,128 +223,6 @@ def moe_process_weights_after_loading_kunlun(
     )
 
 
-
-_DSV4_MOE_SHAPE_DEBUG_SEEN: set = set()
-
-
-def _dsv4_log_moe_block_statistic_shapes(
-    layer, hidden_states, topk_ids, topk_weights, block_statistic, top_k, num_experts
-) -> None:
-    """Log the gen_block_statistic operand geometry once per distinct signature."""
-    import os
-
-    if os.getenv("DSV4_W8A8_MOE_SHAPE_DEBUG", "0") != "1":
-        return
-    signature = (
-        getattr(layer, "_dsv4_layer_id", None),
-        tuple(hidden_states.shape),
-        tuple(topk_ids.shape),
-        tuple(topk_ids.stride()),
-        str(topk_ids.dtype),
-        top_k,
-        num_experts,
-    )
-    if signature in _DSV4_MOE_SHAPE_DEBUG_SEEN:
-        return
-    _DSV4_MOE_SHAPE_DEBUG_SEEN.add(signature)
-    # These reductions synchronize; acceptable because the probe is env-gated and
-    # fires at most once per signature.
-    if topk_ids.numel():
-        id_min = int(topk_ids.min())
-        id_max = int(topk_ids.max())
-        out_of_range = int(((topk_ids < 0) | (topk_ids >= num_experts)).sum())
-    else:
-        id_min = id_max = out_of_range = -1
-    logger.warning(
-        "[DSV4_W8A8_SHAPE] layer=%s hidden_states=%s topk_ids=%s stride=%s "
-        "dtype=%s contiguous=%s topk_weights=%s block_statistic=%s "
-        "top_k=%s num_experts=%s id_min=%s id_max=%s out_of_range=%s",
-        getattr(layer, "_dsv4_layer_id", None),
-        tuple(hidden_states.shape),
-        tuple(topk_ids.shape),
-        tuple(topk_ids.stride()),
-        topk_ids.dtype,
-        topk_ids.is_contiguous(),
-        tuple(topk_weights.shape),
-        tuple(block_statistic.shape),
-        top_k,
-        num_experts,
-        id_min,
-        id_max,
-        out_of_range,
-    )
-
-
-
-_DSV4_MOE_TOPK_ID_GUARD_COUNTERS: dict = {}
-_DSV4_MOE_TOPK_ID_GUARD_REPORTED: dict = {}
-
-
-def _dsv4_guard_moe_topk_ids(topk_ids: torch.Tensor, num_experts: int) -> torch.Tensor:
-    """Clamp expert ids into [0, num_experts) in place, counting the clamps.
-
-    The Kunlun MoE kernels index their per-expert buffers by id, so a single
-    out-of-range id stores out of bounds and faults the device. Padded rows of a
-    CUDA-graph verify batch can hold stale hidden states, so the gate is not a
-    trustworthy source of in-range ids on that path. Real rows are unaffected,
-    which keeps the arithmetic bitwise identical to the unguarded path.
-    """
-    invalid = (topk_ids < 0) | (topk_ids >= num_experts)
-    counter = _DSV4_MOE_TOPK_ID_GUARD_COUNTERS.get(topk_ids.device)
-    if counter is None:
-        counter = torch.zeros((), dtype=torch.int32, device=topk_ids.device)
-        _DSV4_MOE_TOPK_ID_GUARD_COUNTERS[topk_ids.device] = counter
-    # Captured into the graph so replay updates it too; never read here, reading
-    # would sync the host on the hot path.
-    counter.add_(invalid.sum().to(torch.int32))
-    topk_ids.masked_fill_(invalid, 0)
-    return topk_ids
-
-
-def _dsv4_report_moe_topk_id_guard(device) -> None:
-    """Log the clamp counter when it grows; env-gated because reading it syncs."""
-    import os
-
-    if os.getenv("DSV4_W8A8_MOE_SHAPE_DEBUG", "0") != "1":
-        return
-    counter = _DSV4_MOE_TOPK_ID_GUARD_COUNTERS.get(device)
-    if counter is None:
-        return
-    total = int(counter)
-    if total <= _DSV4_MOE_TOPK_ID_GUARD_REPORTED.get(device, 0):
-        return
-    _DSV4_MOE_TOPK_ID_GUARD_REPORTED[device] = total
-    logger.warning(
-        "[DSV4_W8A8_TOPK_GUARD] device=%s clamped_expert_ids_total=%s", device, total
-    )
-
-
-def _dsv4_drop_padded_moe_rows(hidden_states, topk_weights):
-    """Zero the padded rows so real rows cannot see their stale activations."""
-    from sglang_kunlun.kernels.kernel_ops import _DSV4_LAST_NUM_TOKEN_NON_PADDED
-
-    num_token_non_padded = _DSV4_LAST_NUM_TOKEN_NON_PADDED.get(hidden_states.device)
-    if num_token_non_padded is None:
-        return hidden_states, topk_weights
-    indices = torch.arange(
-        hidden_states.shape[0], device=hidden_states.device, dtype=torch.int64
-    )
-    keep = (
-        indices < num_token_non_padded.reshape(()).to(torch.int64)
-    ).unsqueeze(1)
-    return hidden_states * keep, topk_weights * keep
-
-
-def _resolve_clamp_swiglu_dynamic_quant():
-    """Return ``xspeedgate_ops.clamp_swiglu_dynamic_quant``, or None to unfuse.
-
-    The op folds the two ``clamp_`` passes, ``kunlun_ops.swiglu`` and
-    ``kunlun_ops.quant2d`` into one kernel and returns ``[int8 q, fp32 scale]``.
-    """
-
-    return getattr(torch.ops.xspeedgate_ops, "clamp_swiglu_dynamic_quant", None)
-
-
 @plugin_hook(
     "sglang.srt.layers.quantization.w8a8_int8.W8A8Int8MoEMethod.apply",
     type=HookType.REPLACE,
@@ -281,190 +236,120 @@ def moe_apply_kunlun(
     import kunlun_ops  # local-only dep
     from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
 
-    from debug.dsv4_probe_bridge import (
-        dump_selected_moe_rows,
-        dump_selected_moe_tensor,
-    )
-
-    hidden_states = dispatch_output.hidden_states
+    x = dispatch_output.hidden_states
     topk_output = dispatch_output.topk_output
     topk_weights = topk_output.topk_weights
     topk_ids = topk_output.topk_ids
+    _router_logits = topk_output.router_logits
     top_k = self.moe_runner_config.top_k
     num_experts = self.moe_runner_config.num_experts
-    num_tokens, hidden_size = hidden_states.shape
-    hidden_dim = layer.w2_weight.shape[1]
-    device = hidden_states.device
-    dump_selected_moe_rows(
-        layer, "input.hidden_states", hidden_states, num_tokens, top_k
-    )
-    dump_selected_moe_rows(layer, "input.topk_ids", topk_ids, num_tokens, top_k)
-    dump_selected_moe_rows(
-        layer, "input.topk_weights", topk_weights, num_tokens, top_k
-    )
-    # Keep the exact preprocessing contract: expand token rows first,
-    # then quantize the M * top_k matrix consumed by both grouped GEMMs.
-    block_statistic = torch.zeros(
-        12, num_experts, dtype=torch.int32, device=device
-    )
-    _dsv4_log_moe_block_statistic_shapes(
-        layer,
-        hidden_states,
-        topk_ids,
-        topk_weights,
-        block_statistic,
-        top_k,
-        num_experts,
-    )
-    hidden_states, topk_weights = _dsv4_drop_padded_moe_rows(
-        hidden_states, topk_weights
-    )
-    topk_ids = _dsv4_guard_moe_topk_ids(topk_ids, num_experts)
-    _dsv4_report_moe_topk_id_guard(device)
-    kunlun_ops.gen_block_statistic(topk_ids, block_statistic)
-    moe_expand = torch.empty(
-        num_tokens * top_k,
-        hidden_size,
-        dtype=hidden_states.dtype,
+    gateup_output_n = layer.w13_weight.shape[1]
+    hidden_size = layer.w2_weight.shape[1]
+    num_tokens = x.shape[0]
+    device = x.device
+
+    cache: Any = torch.empty(
+        num_tokens * top_k * max(gateup_output_n, hidden_size),
         device=device,
+        dtype=torch.bfloat16,
     )
-    expert_m = torch.zeros(num_experts, dtype=torch.int32, device=device)
-    sorted_tokens_num_lod = torch.zeros(
-        num_experts + 1, dtype=torch.int32, device=device
+
+    sorted_tokens_num_lod = torch.empty(
+        [num_experts + 1], dtype=torch.int32, device=device
     )
-    sorted_tokens_idx = torch.zeros(
+    # kunlun_ops.moe_fc requires a FLAT 1-D index of length num_tokens*top_k
+    # (its assertion: sorted_tokens_idx.shape[0] == y.shape[0]*y.shape[1]).
+    sorted_tokens_idx = torch.empty(
         num_tokens * top_k, dtype=torch.int32, device=device
     )
-    kunlun_ops.moe_pre_sorted(
-        hidden_states,
+    kunlun_ops.moe_sorted_topk_idx(
         topk_ids,
-        block_statistic,
-        moe_expand,
-        sorted_tokens_idx,
-        expert_m,
-        sorted_tokens_num_lod,
-    )
-    dump_selected_moe_tensor(layer, "pre_sort.block_statistic", block_statistic)
-    dump_selected_moe_tensor(layer, "pre_sort.moe_expand", moe_expand)
-    dump_selected_moe_tensor(layer, "pre_sort.sorted_tokens_idx", sorted_tokens_idx)
-    dump_selected_moe_tensor(layer, "pre_sort.expert_m", expert_m)
-    dump_selected_moe_tensor(
-        layer, "pre_sort.sorted_tokens_num_lod", sorted_tokens_num_lod
-    )
-    x_q = torch.empty_like(moe_expand, dtype=torch.int8)
-    x_scale = torch.empty(
-        (num_tokens * top_k, 1), dtype=torch.float32, device=device
-    )
-    kunlun_ops.quant2d(moe_expand, x_q, x_scale, force_sdnn=True)
-    dump_selected_moe_rows(layer, "fc1.x_q", x_q, num_tokens, top_k)
-    dump_selected_moe_rows(layer, "fc1.x_scale", x_scale, num_tokens, top_k)
-    gate_up = torch.empty(
-        num_tokens,
+        topk_ids.shape[0],
         top_k,
-        layer.w13_weight.shape[1],
-        dtype=hidden_states.dtype,
-        device=device,
+        num_experts,
+        sorted_tokens_num_lod,
+        sorted_tokens_idx,
+    )
+
+    # quant input
+    x_q = torch.empty_like(x, dtype=torch.int8, device=device)
+    x_scale = torch.empty(x.shape[0], dtype=torch.float32, device=device)
+    kunlun_ops.quant2d(x, x_q, x_scale, force_sdnn=False)
+
+    # up
+    intermediate_cache1 = cache[: num_tokens * top_k * gateup_output_n].view(
+        (num_tokens, top_k, gateup_output_n),
     )
     kunlun_ops.moe_fc(
         x=x_q,
-        x_perchannel_max=x_scale,
         weight=layer.w13_weight,
-        w_perchannel_max=layer.w13_weight_scale,
         sorted_tokens_num_lod=sorted_tokens_num_lod,
         sorted_tokens_idx=sorted_tokens_idx,
         moe_topk=top_k,
-        y=gate_up,
-        topk_ids=topk_ids,
+        y=intermediate_cache1,
         act=None,
+        x_perchannel_max=x_scale,
+        w_perchannel_max=layer.w13_weight_scale,
+        topk_ids=topk_ids,
+        sort_mode=False,
     )
-    dump_selected_moe_rows(layer, "fc1.gate_up_raw", gate_up, num_tokens, top_k)
-    swiglu_limit = self.moe_runner_config.swiglu_limit
-    fused_act_quant = (
-        _resolve_clamp_swiglu_dynamic_quant() if swiglu_limit is not None else None
-    )
-    if fused_act_quant is not None:
-        # One kernel for clamp x2 + swiglu + quant2d: the clamped gate_up, the
-        # fp16 activation and its round-trip through memory all disappear. The
-        # two intermediate stage dumps below are only reachable on the unfused
-        # path (set KUNLUN_MOE_CLAMP_SWIGLU_QUANT=0 when they are needed).
-        activated_q, activated_scale = fused_act_quant(
-            gate_up.reshape(num_tokens * top_k, -1), float(swiglu_limit)
-        )
-    else:
-        if swiglu_limit is not None:
-            half = gate_up.shape[-1] // 2
-            gate_up[..., :half].clamp_(max=float(swiglu_limit))
-            gate_up[..., half:].clamp_(
-                min=-float(swiglu_limit), max=float(swiglu_limit)
-            )
-        dump_selected_moe_rows(
-            layer, "fc1.gate_up_clamped", gate_up, num_tokens, top_k
-        )
-        activated = torch.empty(
-            *gate_up.shape[:-1],
-            gate_up.shape[-1] // 2,
-            dtype=gate_up.dtype,
-            device=device,
-        )
-        kunlun_ops.swiglu(gate_up, activated)
-        dump_selected_moe_rows(layer, "swiglu.output", activated, num_tokens, top_k)
-        activated = activated.reshape(num_tokens * top_k, -1)
-        activated_q = torch.empty_like(activated, dtype=torch.int8)
-        activated_scale = torch.empty(
-            (num_tokens * top_k, 1), dtype=torch.float32, device=device
-        )
-        kunlun_ops.quant2d(
-            activated, activated_q, activated_scale, force_sdnn=True
-        )
-    dump_selected_moe_rows(
-        layer, "fc2.activated_q", activated_q, num_tokens, top_k
-    )
-    dump_selected_moe_rows(
-        layer, "fc2.activated_scale", activated_scale, num_tokens, top_k
-    )
-    expert_output = torch.empty(
-        num_tokens,
-        top_k,
-        hidden_dim,
-        dtype=hidden_states.dtype,
+
+    # act
+    intermediate_cache2 = torch.empty(
+        (num_tokens, top_k, gateup_output_n // 2),
+        dtype=torch.bfloat16,
         device=device,
     )
+    kunlun_ops.swiglu(intermediate_cache1, intermediate_cache2)
+
+    # quant intermediate
+    intermediate_cache2_q = torch.empty(
+        (num_tokens * top_k, gateup_output_n // 2),
+        dtype=torch.int8,
+        device=device,
+    )
+    intermediate_cache2_scale = torch.empty(
+        num_tokens * top_k, dtype=torch.float32, device=device
+    )
+    kunlun_ops.quant2d(
+        intermediate_cache2,
+        intermediate_cache2_q,
+        intermediate_cache2_scale,
+        force_sdnn=False,
+    )
+
+    # down
+    intermediate_cache3 = cache[: num_tokens * top_k * hidden_size].view(
+        (num_tokens, top_k, hidden_size),
+    )
     kunlun_ops.moe_fc(
-        x=activated_q,
-        x_perchannel_max=activated_scale,
+        x=intermediate_cache2_q,
         weight=layer.w2_weight,
-        w_perchannel_max=layer.w2_weight_scale,
         sorted_tokens_num_lod=sorted_tokens_num_lod,
         sorted_tokens_idx=sorted_tokens_idx,
-        moe_topk=top_k,
-        y=expert_output,
-        topk_ids=topk_ids,
+        moe_topk=1,
+        y=intermediate_cache3,
         act=None,
+        x_perchannel_max=intermediate_cache2_scale,
+        w_perchannel_max=layer.w2_weight_scale,
+        topk_ids=topk_ids,
+        topk_w=topk_weights,
+        sort_mode=False,
     )
-    dump_selected_moe_rows(
-        layer, "fc2.expert_output", expert_output, num_tokens, top_k
+
+    out = torch.empty(
+        (num_tokens, hidden_size), dtype=torch.bfloat16, device=device
     )
-    dequant_scale = torch.ones(
-        (num_tokens, top_k), dtype=torch.float32, device=device
-    )
-    output = torch.empty(
-        (num_tokens, hidden_dim), dtype=hidden_states.dtype, device=device
-    )
-    kunlun_ops.moe_post(
-        expert_output,
-        sorted_tokens_idx.view(num_tokens, top_k),
-        topk_weights,
-        dequant_scale,
-        output,
-    )
-    dump_selected_moe_rows(layer, "post.output_raw", output, num_tokens, top_k)
-    routed_scaling_factor = self.moe_runner_config.routed_scaling_factor
-    if routed_scaling_factor not in (None, 1.0):
-        output.mul_(routed_scaling_factor)
-    dump_selected_moe_rows(layer, "post.output_scaled", output, num_tokens, top_k)
-    output = _clamp_fp16_moe_output(output)
-    dump_selected_moe_rows(layer, "post.output_final", output, num_tokens, top_k)
-    return StandardCombineInput(hidden_states=output)
+    kunlun_ops.reduce_sum(intermediate_cache3, 1, out)
+    # Apply DSV4 routed_scaling_factor on the routed-expert output. Stock sglang
+    # MoE runners do ``output *= routed_scaling_factor`` (e.g. deep_gemm/flashinfer);
+    # this kunlun REPLACE path omitted it, leaving the routed-expert output a factor
+    # of routed_scaling_factor (1.5 for DSV4-Flash) too small -> ~33% magnitude
+    # divergence vs the reference (cos ~1.0, rel ~0.33). Re-apply it here.
+    rsf = getattr(self.moe_runner_config, "routed_scaling_factor", None)
+    if rsf is not None and rsf != 1.0:
+        out.mul_(rsf)
+    return StandardCombineInput(hidden_states=out)
 
 
 # ---------------------------------------------------------------------------

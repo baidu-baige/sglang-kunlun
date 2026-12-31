@@ -1,13 +1,10 @@
+# Copyright 2026 Baidu, Inc.
+# Licensed under the Apache License, Version 2.0.
 """Kunlun-backed implementations of layernorm ``sgl_kernel`` APIs."""
 
 from __future__ import annotations
 
 import torch
-
-
-def _resolve_add_rmsnorm_inplace():
-    """Return ``torch.ops.xspeedgate_ops.add_rmsnorm_inplace``, or None to use kunlun_ops."""
-    return getattr(torch.ops.xspeedgate_ops, "add_rmsnorm_inplace", None)
 
 
 def rmsnorm(
@@ -40,18 +37,19 @@ def fused_add_rmsnorm(
     weight: torch.Tensor,
     eps: float,
 ) -> None:
-    """Apply fused residual add + RMSNorm in-place following sgl_kernel API.
+    """Apply fused residual add + RMSNorm in-place following sgl_kernel API."""
 
-    ``xspeedgate_ops.add_rmsnorm_inplace`` writes both outputs in place, so the
-    scratch ``out`` buffer and the trailing ``x.copy_(out)`` that
-    ``kunlun_ops.add_rmsnorm`` needs are gone. Falls back to the kunlun_ops
-    path when the vendor op is unavailable.
-    """
-
-    op = _resolve_add_rmsnorm_inplace()
-    if op is not None:
-        op(x, residual, weight, eps)
-        return
+    # 算子接入 r2(20261119, wheel 4e83327):add_rmsnorm_inplace 原地语义
+    # (residual ← x+residual;x ← norm(residual)*weight),省 out 缓冲+copy_;
+    # 前提:2-D 连续同 dtype;eps 须显式传(算子默认 1e-5 不同)。否则走 kunlun_ops。
+    try:
+        if (x.dim() == 2 and residual.dim() == 2
+                and x.is_contiguous() and residual.is_contiguous()
+                and x.dtype == residual.dtype):
+            torch.ops.xspeedgate_ops.add_rmsnorm_inplace(x, residual, weight, eps)
+            return
+    except Exception:
+        pass
 
     import kunlun_ops
 

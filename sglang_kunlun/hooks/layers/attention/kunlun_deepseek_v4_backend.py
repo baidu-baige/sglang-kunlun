@@ -1,3 +1,5 @@
+# Copyright 2026 Baidu, Inc.
+# Licensed under the Apache License, Version 2.0.
 """Kunlun DeepSeek-V4 compressed-attention backend.
 
 The upstream 0.5.14 backend owns metadata preparation and graph lifecycle.  This
@@ -2522,8 +2524,7 @@ class KunlunDeepseekV4MultiStepBackend(DeepseekV4MultiStepBackend):
         self._mtp_probe_replay_calls = 0
 
     def init_forward_metadata_out_graph(self, forward_batch, in_capture=False):
-        # Seed replay from step 0, then copy its live metadata into every
-        # later draft step that participates in this captured decode.
+        """Seed graph replay with step zero's metadata for all draft steps."""
         from types import SimpleNamespace
 
         seq_lens_i32 = forward_batch.seq_lens.to(torch.int32)

@@ -1,3 +1,5 @@
+# Copyright 2026 Baidu, Inc.
+# Licensed under the Apache License, Version 2.0.
 """Diagnostic-only tensor dump hooks for Kunlun alignment runs."""
 
 from __future__ import annotations

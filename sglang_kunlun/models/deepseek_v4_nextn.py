@@ -1,3 +1,5 @@
+# Copyright 2026 Baidu, Inc.
+# Licensed under the Apache License, Version 2.0.
 """Kunlun method hook for the upstream DeepSeek V4 NextN model."""
 
 from __future__ import annotations

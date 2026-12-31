@@ -1,3 +1,5 @@
+# Copyright 2026 Baidu, Inc.
+# Licensed under the Apache License, Version 2.0.
 """Method hooks for the upstream DeepSeek V4 model; no model classes are copied."""
 
 from __future__ import annotations

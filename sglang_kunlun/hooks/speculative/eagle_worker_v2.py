@@ -1,3 +1,5 @@
+# Copyright 2026 Baidu, Inc.
+# Licensed under the Apache License, Version 2.0.
 """Hooks for ``sglang.srt.speculative.eagle_worker_v2``.
 
 Source: commit e6da00df4f7b583e208aab87dabb60c533b57431
@@ -40,7 +42,7 @@ def _draft_extend_for_decode_kunlun(original_fn, self, batch, batch_result):
     "sglang.srt.speculative.eagle_worker_v2.EAGLEWorkerV2.verify",
     type=HookType.AROUND,
 )
-def verify_kunlun(original_fn, self, batch, grammar_barrier=None):
+def verify_kunlun(original_fn, self, batch):
     """Patch verify to conditionally skip attention backend init.
 
     Args:
@@ -70,6 +72,6 @@ def verify_kunlun(original_fn, self, batch, grammar_barrier=None):
 
     self.target_worker.forward_batch_generation = patched_forward_batch_generation
     try:
-        return original_fn(self, batch, grammar_barrier=grammar_barrier)
+        return original_fn(self, batch)
     finally:
         self.target_worker.forward_batch_generation = original_forward_batch_generation

@@ -1,3 +1,5 @@
+# Copyright 2026 Baidu, Inc.
+# Licensed under the Apache License, Version 2.0.
 """Kunlun-backed implementations for selected ``sgl_kernel.elementwise`` APIs."""
 
 from __future__ import annotations

@@ -1,3 +1,5 @@
+# Copyright 2026 Baidu, Inc.
+# Licensed under the Apache License, Version 2.0.
 """Kunlun replacements for the DSA kpool host helpers.
 
 GLM-5-Next's DSA indexer runs with ``index_kpool = 4``, so every kpool code path

@@ -1,0 +1,106 @@
+Subject: [PATCH 13/21] glm53: sampling
+
+Propagate generation budgets and penalties. Check minimum length and batched sampling.
+
+diff --git a/python/sglang/srt/sampling/penaltylib/min_new_tokens.py b/python/sglang/srt/sampling/penaltylib/min_new_tokens.py
+index c6174de23f..b7d92f3066 100644
+--- a/python/sglang/srt/sampling/penaltylib/min_new_tokens.py
++++ b/python/sglang/srt/sampling/penaltylib/min_new_tokens.py
+@@ -1,6 +1,7 @@
+ import torch
+ 
+ from sglang.srt.sampling.penaltylib.orchestrator import _BatchedPenalizer
++from sglang.srt.utils.common import to_device_nonblocking
+ 
+ 
+ class BatchedMinNewTokensPenalizer(_BatchedPenalizer):
+@@ -14,18 +15,17 @@ class BatchedMinNewTokensPenalizer(_BatchedPenalizer):
+         )
+ 
+     def _prepare(self):
+-        self.min_new_tokens = torch.tensor(
+-            data=[
+-                req.sampling_params.min_new_tokens for req in self.orchestrator.reqs()
+-            ],
+-            dtype=torch.int32,
+-            device=self.orchestrator.device,
++        # Non-blocking H2D (runs when requests are admitted / merged).
++        self.min_new_tokens = to_device_nonblocking(
++            [req.sampling_params.min_new_tokens for req in self.orchestrator.reqs()],
++            torch.int32,
++            self.orchestrator.device,
+         ).unsqueeze_(1)
+ 
+         padded_stop_token_ids = torch.nn.utils.rnn.pad_sequence(
+             sequences=[
+-                torch.tensor(
+-                    data=(
++                to_device_nonblocking(
++                    (
+                         list(
+                             (req.sampling_params.stop_token_ids or set())
+                             | (req.tokenizer.additional_stop_token_ids or set())
+@@ -36,8 +36,8 @@ class BatchedMinNewTokensPenalizer(_BatchedPenalizer):
+                             )
+                         )
+                     ),
+-                    dtype=torch.int64,
+-                    device=self.orchestrator.device,
++                    torch.int64,
++                    self.orchestrator.device,
+                 )
+                 for req in self.orchestrator.reqs()
+             ],
+diff --git a/python/sglang/srt/sampling/sampling_batch_info.py b/python/sglang/srt/sampling/sampling_batch_info.py
+index a85faafd24..1b2e2f7a04 100644
+--- a/python/sglang/srt/sampling/sampling_batch_info.py
++++ b/python/sglang/srt/sampling/sampling_batch_info.py
+@@ -453,7 +453,10 @@ class SamplingBatchInfo:
+ 
+     def copy_for_forward(self):
+         # Accumulate the penalty into a pre-allocated buffer to get rid of the dependency of `penalizer_orchestrator` later
+-        self.update_penalties()
++        # Threaded prefill snapshots sampling before admission filters the live
++        # batch. run_batch may copy that independent snapshot once more.
++        if self.penalizer_orchestrator is not None:
++            self.update_penalties()
+         return dataclasses.replace(self, penalizer_orchestrator=None)
+ 
+ 
+diff --git a/python/sglang/srt/sampling/sampling_params.py b/python/sglang/srt/sampling/sampling_params.py
+index 1b81040f74..3eb578e3f2 100644
+--- a/python/sglang/srt/sampling/sampling_params.py
++++ b/python/sglang/srt/sampling/sampling_params.py
+@@ -80,6 +80,13 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
+     logit_bias: Optional[Dict[str, float]] = None
+     sampling_seed: Optional[int] = None
+     custom_params: Optional[Dict[str, CustomParamValue]] = None
++    # Limits tokens generated inside a <think>...</think> segment.  When the
++    # budget is exhausted, the scheduler injects the configured transition
++    # prompt and think-end token sequence.
++    thinking_budget: Optional[int] = None
++    # Request-provided transition prompt ids; the scheduler appends think-end
++    # ids before injecting them into the generated sequence.
++    thinking_prompt_token_ids: Optional[List[int]] = None
+ 
+     # --- Internal fields (populated by __post_init__ or normalize(), not API-facing) ---
+     stop_strs: Optional[Union[str, List[str]]] = None  # from stop
+@@ -209,6 +216,18 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
+                 "Only one of json_schema, regex, ebnf, or structural_tag can be set."
+             )
+ 
++        # A negative budget is the historical disabled sentinel and does not
++        # need a transition prompt. Non-negative budgets do, because the
++        # scheduler must have tokens to inject when the limit is reached.
++        if (
++            self.thinking_budget is not None
++            and self.thinking_budget >= 0
++            and not self.thinking_prompt_token_ids
++        ):
++            raise ValueError(
++                "thinking_prompt_token_ids cannot be empty when thinking_budget is specified."
++            )
++
+     def normalize(self, tokenizer):
+         # Process stop strings
+         if self.stop_strs is None:

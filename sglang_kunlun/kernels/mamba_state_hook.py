@@ -1,3 +1,5 @@
+# Copyright 2026 Baidu, Inc.
+# Licensed under the Apache License, Version 2.0.
 """Kunlun replacements for the Mamba/KDA cuda-graph state-index and
 state-copy Triton kernels.
 

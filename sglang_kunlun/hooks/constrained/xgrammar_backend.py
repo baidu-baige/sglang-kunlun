@@ -1,3 +1,5 @@
+# Copyright 2026 Baidu, Inc.
+# Licensed under the Apache License, Version 2.0.
 """Hooks for ``sglang.srt.constrained.xgrammar_backend``.
 
 Source: kunlun-0.5.10-mimo: sgl-kernel/.../patch/constrained/xgrammar_backend.py

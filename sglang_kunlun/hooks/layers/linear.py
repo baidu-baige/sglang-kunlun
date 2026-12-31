@@ -1,3 +1,5 @@
+# Copyright 2026 Baidu, Inc.
+# Licensed under the Apache License, Version 2.0.
 """REPLACE ``ColumnParallelLinear.__init__`` to enforce float32 bias for w8a8.
 
 Source: kunlun-0.5.10-mimo: sgl-kernel/.../patch/layers/linear.py.
@@ -31,6 +33,7 @@ def column_parallel_linear_init_around(original_fn, self, *args, **kwargs):
 
     if not isinstance(getattr(self, "quant_method", None), W8A8Int8LinearMethod):
         return
+
     self.bias = Parameter(
         torch.empty(self.output_size_per_partition, dtype=torch.float32)
     )

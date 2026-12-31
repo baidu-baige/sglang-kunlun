@@ -1,3 +1,5 @@
+# Copyright 2026 Baidu, Inc.
+# Licensed under the Apache License, Version 2.0.
 """Route the DSpark DSV4 draft worker to the Kunlun compressed backend.
 
 Upstream hardcodes ``DSV4_DRAFT_ATTENTION_BACKEND = "dsv4"`` in

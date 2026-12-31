@@ -1,3 +1,5 @@
+# Copyright 2026 Baidu, Inc.
+# Licensed under the Apache License, Version 2.0.
 """Stub-injection for ``sgl_kernel`` on Kunlun hosts.
 
 Background
@@ -155,28 +157,21 @@ def install() -> None:
     # ``version.__version__`` is read at top-level of community
     # sglang_router or similar — provide a benign value.
     sys.modules["sgl_kernel.version"].__version__ = "0.0.0+kunlun-stub"  # type: ignore[attr-defined]
-    sys.modules["sgl_kernel.utils"].is_arch_support_pdl = lambda: False  # type: ignore[attr-defined]
 
     # Bind real Kunlun implementations for sgl_kernel top-k APIs.
-    # fast_topk / fast_topk_v2: pure-torch fallbacks (no XPU kernel needed).
-    #   fast_topk matches the mimo-branch reference in
-    #   sgl-kernel/python/sgl_kernel/top_k.py; fast_topk_v2 matches the upstream
-    #   reference in sglang/kernels/aot/tests/test_topk.py. fast_topk_v2 is
-    #   reached whenever SGLANG_DSA_FUSE_TOPK is off, via
-    #   DSATopKBackend.topk_func with the (default) SGL_KERNEL backend.
-    # fast_topk_transform_* still rely on CUDA kernels (torch.ops.sgl_kernel.*)
-    #   only available in the CUDA sgl_kernel build (NSA path). They are
-    #   intentionally left as _StubModule callables and will raise
-    #   NotImplementedError if called.
+    # fast_topk: pure-Python fallback (no XPU kernel needed), identical to
+    #   the mimo-branch reference in sgl-kernel/python/sgl_kernel/top_k.py.
+    # fast_topk_v2 / fast_topk_transform_* rely on CUDA kernels
+    #   (torch.ops.sgl_kernel.*) only available in the CUDA sgl_kernel build
+    #   (NSA path). They are intentionally left as _StubModule callables and
+    #   will raise NotImplementedError if called.
     from sglang_kunlun.kernels.sgl_kernel_kunlun.top_k import (
         fast_topk as _fast_topk,
-        fast_topk_v2 as _fast_topk_v2,
         moe_fused_gate as _moe_fused_gate,
     )
 
     for module in (root, sys.modules["sgl_kernel.top_k"]):
         module.fast_topk = _fast_topk  # type: ignore[attr-defined]
-        module.fast_topk_v2 = _fast_topk_v2  # type: ignore[attr-defined]
         module.moe_fused_gate = _moe_fused_gate  # type: ignore[attr-defined]
 
     # Bind real Kunlun implementations for sgl_kernel sampling APIs used by
@@ -214,20 +209,28 @@ def install() -> None:
         module.rmsnorm = _rmsnorm  # type: ignore[attr-defined]
         module.silu_and_mul = _silu_and_mul  # type: ignore[attr-defined]
 
-    # HiCache L1<->L2 transfer. Upstream MLATokenToKVPoolHost (DSA full KV) and
-    # MambaPoolHost (KDA state) import these from sgl_kernel.kvcacheio and, in
-    # the layer_first/kernel path, call them with token-granular indices +
-    # single-token item_size -- exactly the xspeedgate_ops contract. Binding the
-    # Kunlun wrappers here (pre-shim, before mla.py/mamba.py import) makes both
-    # host pools' backup/load work without any per-pool hook.
-    from sglang_kunlun.kernels.sgl_kernel_kunlun.kvcacheio import (
-        transfer_kv_all_layer_mla as _transfer_kv_all_layer_mla,
-        transfer_kv_per_layer_mla as _transfer_kv_per_layer_mla,
-    )
-
-    for module in (root, sys.modules["sgl_kernel.kvcacheio"]):
-        module.transfer_kv_all_layer_mla = _transfer_kv_all_layer_mla  # type: ignore[attr-defined]
-        module.transfer_kv_per_layer_mla = _transfer_kv_per_layer_mla  # type: ignore[attr-defined]
+    # KUNLUN-MTP: sgl_kernel.utils.is_arch_support_pdl
+    def _is_arch_support_pdl():
+        return False
+    for module in (root, sys.modules["sgl_kernel.utils"]):
+        module.is_arch_support_pdl = _is_arch_support_pdl
 
     # Register custom op schemas so @torch.library.register_fake succeeds.
     _define_custom_ops()
+
+    # Bind the pure-torch DeepSeek-V4 flash_mla shim (get_mla_metadata /
+    # flash_mla_with_kvcache / flash_mla_sparse_fwd). Deferred import: it pulls
+    # in sglang.srt.* which is only importable after sglang itself is loaded.
+    # Called again (idempotent) from register_all() to guarantee binding after
+    # sglang import completes.
+    try:
+        install_flash_mla_shim()
+    except Exception:
+        pass
+
+
+def install_flash_mla_shim() -> None:
+    """Install the pure-torch flash_mla shim onto the sgl_kernel.flash_mla stub."""
+    from sglang_kunlun.kernels.flash_mla_shim import install as _install
+
+    _install()

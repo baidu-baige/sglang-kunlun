@@ -1,0 +1,3482 @@
+Subject: [PATCH 18/21] glm53: moe-quantization
+
+Align MoE dispatch, quantization and communication. Distinguish optional FP8/MXFP4 paths from W4A8.
+
+diff --git a/python/sglang/kernels/ops/quantization/fp8_kernel.py b/python/sglang/kernels/ops/quantization/fp8_kernel.py
+index 1ab334b9e3..324d2514d1 100644
+--- a/python/sglang/kernels/ops/quantization/fp8_kernel.py
++++ b/python/sglang/kernels/ops/quantization/fp8_kernel.py
+@@ -530,6 +530,8 @@ def _run_per_token_group_quant_8bit_kernel(
+     scale_ue8m0: bool,
+     fuse_silu_and_mul: bool,
+     masked_m: Optional[torch.Tensor],
++    column_major_scales: bool = False,
++    enable_v2: bool = False,
+ ) -> None:
+     """Quantize into caller-owned ``x_q`` / ``x_s``.
+ 
+@@ -606,6 +608,7 @@ def sglang_per_token_group_quant_fp8(
+     scale_ue8m0: bool = False,
+     fuse_silu_and_mul: bool = False,
+     masked_m: Optional[torch.Tensor] = None,
++    enable_v2: bool = False,
+ ):
+     assert (
+         x.shape[-1] % group_size == 0
+@@ -647,6 +650,8 @@ def sglang_per_token_group_quant_fp8(
+             scale_ue8m0=scale_ue8m0,
+             fuse_silu_and_mul=fuse_silu_and_mul,
+             masked_m=masked_m,
++            column_major_scales=column_major_scales,
++            enable_v2=enable_v2,
+         )
+ 
+     return x_q, x_s
+@@ -754,6 +759,77 @@ def sglang_per_token_group_quant_fp8_ue8m0(
+     return x_q, x_s
+ 
+ 
++def sglang_rmsnorm_per_token_group_quant_fp8(
++    x: torch.Tensor,
++    weight: torch.Tensor,
++    residual: Optional[torch.Tensor] = None,
++    group_size: int = 128,
++    eps: float = 1e-5,
++    column_major_scales: bool = False,
++    scale_tma_aligned: bool = False,
++    scale_ue8m0: bool = False,
++) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++    """Per-token-group quantized RMSNorm."""
++    from sglang.kernels.jit.rmsnorm_quant import rmsnorm_per_token_quant
++
++    assert (
++        x.shape[-1] % group_size == 0
++    ), "the last dimension of `x` must be divisible by `group_size`"
++    assert x.dtype == torch.bfloat16, "fused rmsnorm quant only supports bf16 input"
++    assert weight.dtype == torch.bfloat16, "fused rmsnorm quant only supports bf16 weight"
++    if residual is not None:
++        assert residual.shape == x.shape, "residual and input must have the same shape"
++        assert (
++            residual.dtype == torch.bfloat16
++        ), "fused rmsnorm quant only supports bf16 residual"
++
++    x_norm = torch.empty_like(x)
++    x_q = torch.empty(x.shape, device=x.device, dtype=fp8_dtype)
++    x_s = create_per_token_group_quant_fp8_output_scale(
++        x_shape=x_q.shape,
++        device=x.device,
++        group_size=group_size,
++        column_major_scales=column_major_scales,
++        scale_tma_aligned=scale_tma_aligned,
++        scale_ue8m0=scale_ue8m0,
++    )
++
++    if x.shape[0] > 0:
++        if residual is None:
++            rmsnorm_per_token_quant(
++                x,
++                weight,
++                x_norm,
++                x_q,
++                x_s,
++                group_size,
++                scale_ue8m0,
++                eps,
++                fp8_min,
++                fp8_max,
++            )
++        else:
++            from sglang.kernels.jit.rmsnorm_quant import (
++                fused_add_rmsnorm_per_token_quant,
++            )
++
++            fused_add_rmsnorm_per_token_quant(
++                x,
++                residual,
++                weight,
++                x_norm,
++                x_q,
++                x_s,
++                group_size,
++                scale_ue8m0,
++                eps,
++                fp8_min,
++                fp8_max,
++            )
++
++    return x_norm, x_q, x_s
++
++
+ # TODO maybe unify int8 and fp8 code later
+ def sglang_per_token_group_quant_8bit(
+     x: torch.Tensor,
+@@ -765,6 +841,7 @@ def sglang_per_token_group_quant_8bit(
+     scale_ue8m0: bool = False,
+     fuse_silu_and_mul: bool = False,
+     masked_m: Optional[torch.Tensor] = None,
++    enable_v2: bool = False,
+ ):
+     from sglang.kernels.ops.quantization.int8_kernel import (
+         sglang_per_token_group_quant_int8,
+@@ -791,6 +868,7 @@ def sglang_per_token_group_quant_8bit(
+         scale_ue8m0=scale_ue8m0,
+         fuse_silu_and_mul=fuse_silu_and_mul,
+         masked_m=masked_m,
++        enable_v2=enable_v2,
+     )
+ 
+ 
+diff --git a/python/sglang/srt/batch_overlap/single_batch_overlap.py b/python/sglang/srt/batch_overlap/single_batch_overlap.py
+index 815ba8715d..5bf397e401 100644
+--- a/python/sglang/srt/batch_overlap/single_batch_overlap.py
++++ b/python/sglang/srt/batch_overlap/single_batch_overlap.py
+@@ -35,7 +35,9 @@ class SboFlags:
+             # currently only cutedsl backend supports it
+             and (
+                 get_moe_runner_backend().is_flashinfer_cutedsl()
+-                or (get_moe_runner_backend().is_deep_gemm() and not is_blackwell())
++                or ((get_moe_runner_backend().is_deep_gemm()
++                or get_moe_runner_backend().is_deepgemm_mxfp4())
++                and not is_blackwell())
+             )
+         )
+ 
+@@ -141,4 +143,4 @@ def compute_overlap_args(dispatch_output, alt_stream):
+             record_event_after_down=combine_wait_event,
+         )
+ 
+-    return combine_overlap_args, down_gemm_overlap_args, meta_overlap_args
++    return combine_overlap_args, down_gemm_overlap_args, meta_overlap_args
+\ No newline at end of file
+diff --git a/python/sglang/srt/layers/communicator.py b/python/sglang/srt/layers/communicator.py
+index bb99bdf1f9..3abf34f13b 100644
+--- a/python/sglang/srt/layers/communicator.py
++++ b/python/sglang/srt/layers/communicator.py
+@@ -31,6 +31,7 @@ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
+     use_symmetric_memory,
+ )
+ from sglang.srt.environ import envs
++from sglang.srt.layers import deep_gemm_wrapper
+ from sglang.srt.layers.attention.dsa.utils import (
+     dsa_use_prefill_cp,
+     is_dsa_enable_prefill_cp,
+@@ -63,6 +64,9 @@ from sglang.srt.layers.quantization.fp8_utils import (
+     _use_aiter_bpreshuffle_gfx95,
+     materialize_bpreshuffle_fp8_scale_tuple,
+ )
++from sglang.kernels.ops.quantization.fp8_kernel import (
++    sglang_rmsnorm_per_token_group_quant_fp8,
++)
+ from sglang.srt.layers.utils.cp_utils import (
+     is_mla_prefill_cp_enabled,
+     mla_use_prefill_cp,
+@@ -157,6 +161,27 @@ def _fused_rmsnorm_fp8_per_token_quant(
+         return (out_fp8, scale.unsqueeze(1))
+ 
+ 
++def _can_use_jit_rmsnorm_quant(
++    hidden_states: torch.Tensor,
++    layernorm: torch.nn.Module,
++    residual: Optional[torch.Tensor] = None,
++) -> bool:
++    return (
++        deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
++        and hidden_states.is_cuda
++        and hidden_states.dtype == torch.bfloat16
++        and layernorm.weight.dtype == torch.bfloat16
++        and hidden_states.shape[-1] % 128 == 0
++        and (
++            residual is None
++            or (
++                residual.shape == hidden_states.shape
++                and residual.dtype == torch.bfloat16
++            )
++        )
++    )
++
++
+ # TODO: According to the discussion in https://github.com/flashinfer-ai/flashinfer/issues/1223#issuecomment-3047256465
+ # We set the max token num to 128 for allreduce fusion with min-latency case(use_oneshot=True).
+ FUSE_ALLREDUCE_MAX_BATCH_SIZE = 2048
+@@ -224,8 +249,10 @@ class AttentionInputs:
+         hidden_states: torch.Tensor,
+         forward_batch: ForwardBatch,
+         qkv_latent_func: Callable,
++        qkv_hidden_states=None,
+     ):
+         self.hidden_states_local = hidden_states
++        self.qkv_hidden_states_local = qkv_hidden_states
+         self.forward_batch = forward_batch
+         self.qkv_latent_func = qkv_latent_func
+         self.hidden_states_ = None
+@@ -241,9 +268,12 @@ class AttentionInputs:
+         if self.qkv_latent_ is not None:
+             return self.qkv_latent_
+         assert self.qkv_latent_func is not None
+-        self.qkv_latent_ = self.qkv_latent_func(
+-            self.hidden_states_local, self.forward_batch
++        qkv_hidden_states = (
++            self.qkv_hidden_states_local
++            if self.qkv_hidden_states_local is not None
++            else self.hidden_states_local
+         )
++        self.qkv_latent_ = self.qkv_latent_func(qkv_hidden_states, self.forward_batch)
+         if get_attn_tp_context().input_scattered:
+             self.qkv_latent_ = self.tp_all_gather_hidden_states(
+                 self.qkv_latent_, self.forward_batch
+@@ -567,6 +597,12 @@ class LayerCommunicator:
+         quant_format: str = "",
+         post_residual_addition: Optional[torch.Tensor] = None,
+     ):
++        qkv_hidden_states = None
++        qkv_owner = getattr(self.qkv_latent_func, "__self__", None)
++        use_qkv_rmsnorm_quant_fusion = (
++            envs.SGLANG_OPT_USE_RMSNORM_QUANT_FUSED.get()
++            and getattr(qkv_owner, "use_rmsnorm_quant_fused_input", False)
++        )
+         if get_attn_tp_context().input_scattered:
+             hidden_states, residual = self._tp_reduce_scatter(
+                 hidden_states,
+@@ -666,6 +702,22 @@ class LayerCommunicator:
+                             self.input_layernorm.variance_epsilon,
+                         )
+ 
++                    elif use_qkv_rmsnorm_quant_fusion and _can_use_jit_rmsnorm_quant(
++                        hidden_states, self.input_layernorm
++                    ):
++                        hidden_states, hidden_states_fp8, hidden_states_scale = (
++                            sglang_rmsnorm_per_token_group_quant_fp8(
++                                hidden_states,
++                                self.input_layernorm.weight,
++                                group_size=128,
++                                eps=self.input_layernorm.variance_epsilon,
++                                column_major_scales=True,
++                                scale_tma_aligned=True,
++                                scale_ue8m0=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
++                            )
++                        )
++                        qkv_hidden_states = (hidden_states_fp8, hidden_states_scale)
++
+                     else:
+                         hidden_states = self.input_layernorm(hidden_states)
+                 else:
+@@ -718,6 +770,23 @@ class LayerCommunicator:
+                             self.input_layernorm.variance_epsilon,
+                             residual=residual,
+                         )
++
++                    elif use_qkv_rmsnorm_quant_fusion and _can_use_jit_rmsnorm_quant(
++                        hidden_states, self.input_layernorm, residual
++                    ):
++                        hidden_states, hidden_states_fp8, hidden_states_scale = (
++                            sglang_rmsnorm_per_token_group_quant_fp8(
++                                hidden_states,
++                                self.input_layernorm.weight,
++                                residual=residual,
++                                group_size=128,
++                                eps=self.input_layernorm.variance_epsilon,
++                                column_major_scales=True,
++                                scale_tma_aligned=True,
++                                scale_ue8m0=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
++                            )
++                        )
++                        qkv_hidden_states = (hidden_states_fp8, hidden_states_scale)
+                     else:
+                         hidden_states, residual = self.input_layernorm(
+                             hidden_states,
+@@ -732,7 +801,10 @@ class LayerCommunicator:
+         )
+         if self.qkv_latent_func is not None:
+             attn_inputs = AttentionInputs(
+-                hidden_states, forward_batch, self.qkv_latent_func
++                hidden_states,
++                forward_batch,
++                self.qkv_latent_func,
++                qkv_hidden_states=qkv_hidden_states,
+             )
+             get_attn_tp_context().set_attn_inputs(attn_inputs)
+         return hidden_states, residual
+@@ -762,17 +834,32 @@ class LayerCommunicator:
+         residual: torch.Tensor,
+         forward_batch: ForwardBatch,
+         cache=None,
++        enable_shared_expert_rmsnorm_quant: bool = False,
+     ):
+         if cache is not None:
+             self._context.cache = cache
+ 
+-        return self._communicate_with_all_reduce_and_layer_norm_fn(
++        self._context.enable_shared_expert_rmsnorm_quant = (
++            enable_shared_expert_rmsnorm_quant
++        )
++        self._context.shared_expert_quant_input = None
++        hidden_states, residual = self._communicate_with_all_reduce_and_layer_norm_fn(
+             hidden_states=hidden_states,
+             residual=residual,
+             forward_batch=forward_batch,
+             layernorm=self.post_attention_layernorm,
+             context=self._context,
+         )
++        if (
++            self._context.shared_expert_quant_input is not None
++            and self._context.shared_expert_quant_input[0].shape == hidden_states.shape
++        ):
++            hidden_states._sglang_shared_expert_quant_input = (
++                self._context.shared_expert_quant_input
++            )
++        self._context.enable_shared_expert_rmsnorm_quant = False
++        self._context.shared_expert_quant_input = None
++        return hidden_states, residual
+ 
+     def postprocess_layer(
+         self,
+@@ -866,6 +953,8 @@ class CommunicateContext:
+     cache = None
+     tp_rank: int
+     force_layernorm_before_dp_gather: bool = False
++    enable_shared_expert_rmsnorm_quant: bool = False
++    shared_expert_quant_input: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
+ 
+     def is_same_group_size(self, a: ScatterMode, b: ScatterMode):
+         return self.process_group_sizes[a] == self.process_group_sizes[b]
+@@ -967,6 +1056,38 @@ class CommunicateSimpleFn:
+         return hidden_states
+ 
+ 
++def _rmsnorm_with_optional_shared_expert_quant(
++    hidden_states: torch.Tensor,
++    residual: Optional[torch.Tensor],
++    layernorm: torch.nn.Module,
++    context: "CommunicateContext",
++):
++    if (
++        context.enable_shared_expert_rmsnorm_quant
++        and envs.SGLANG_OPT_USE_RMSNORM_QUANT_FUSED.get()
++        and hidden_states.shape[0] != 0
++        and _can_use_jit_rmsnorm_quant(hidden_states, layernorm, residual)
++    ):
++        hidden_states, hidden_states_fp8, hidden_states_scale = (
++            sglang_rmsnorm_per_token_group_quant_fp8(
++                hidden_states,
++                layernorm.weight,
++                residual=residual,
++                group_size=128,
++                eps=layernorm.variance_epsilon,
++                column_major_scales=True,
++                scale_tma_aligned=True,
++                scale_ue8m0=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
++            )
++        )
++        context.shared_expert_quant_input = (hidden_states_fp8, hidden_states_scale)
++        return hidden_states, residual
++
++    if residual is None:
++        return layernorm(hidden_states), residual
++    return layernorm(hidden_states, residual)
++
++
+ class CommunicateWithAllReduceAndLayerNormFn:
+     """Besides communication, needs to
+     1. All reduce in tp_attn_group on hidden_states
+@@ -1061,7 +1182,9 @@ class CommunicateWithAllReduceAndLayerNormFn:
+     ):
+         # TODO move these `if shape != 0` into LayerNorm itself
+         if hidden_states.shape[0] != 0:
+-            hidden_states, residual = layernorm(hidden_states, residual)
++            hidden_states, residual = _rmsnorm_with_optional_shared_expert_quant(
++                hidden_states, residual, layernorm, context
++            )
+         return hidden_states, residual
+ 
+     @staticmethod
+@@ -1080,7 +1203,9 @@ class CommunicateWithAllReduceAndLayerNormFn:
+         """
+         hidden_states = get_parallel().attn_tp_group.all_reduce(hidden_states)
+         if hidden_states.shape[0] != 0:
+-            hidden_states, residual = layernorm(hidden_states, residual)
++            hidden_states, residual = _rmsnorm_with_optional_shared_expert_quant(
++                hidden_states, residual, layernorm, context
++            )
+         return hidden_states, residual
+ 
+     @staticmethod
+@@ -1120,7 +1245,9 @@ class CommunicateWithAllReduceAndLayerNormFn:
+                     get_tp_group(),
+                     disabled=not is_allocation_symmetric(),
+                 ):
+-                    hidden_states, residual = layernorm(hidden_states, residual)
++                    hidden_states, residual = _rmsnorm_with_optional_shared_expert_quant(
++                        hidden_states, residual, layernorm, context
++                    )
+             elif context.attn_tp_rank == 0:
+                 hidden_states += residual
+ 
+@@ -1136,12 +1263,20 @@ class CommunicateWithAllReduceAndLayerNormFn:
+             if not use_layer_norm_before_gather:
+                 dp_scatter(residual, hidden_states, forward_batch)
+                 if hidden_states.shape[0] != 0:
+-                    hidden_states = layernorm(hidden_states)
++                    hidden_states, _ = _rmsnorm_with_optional_shared_expert_quant(
++                        hidden_states, None, layernorm, context
++                    )
+         else:
+             handled = False
+             if (
++                not (
++                    context.enable_shared_expert_rmsnorm_quant
++                    and envs.SGLANG_OPT_USE_RMSNORM_QUANT_FUSED.get()
++                )
++                and (
+                 apply_aiter_all_reduce_fusion(hidden_states)
+                 or apply_flashinfer_allreduce_fusion(hidden_states.shape[0])
++                )
+             ) and hasattr(layernorm, "forward_with_allreduce_fusion"):
+                 hidden_states, residual = layernorm.forward_with_allreduce_fusion(
+                     hidden_states, residual, use_attn_tp_group=True
+@@ -1163,7 +1298,9 @@ class CommunicateWithAllReduceAndLayerNormFn:
+                     )
+                 if _is_npu and context.cache is not None:
+                     _ = prepare_weight_cache(hidden_states, context.cache)
+-                hidden_states, residual = layernorm(hidden_states, residual)
++                hidden_states, residual = _rmsnorm_with_optional_shared_expert_quant(
++                    hidden_states, residual, layernorm, context
++                )
+         return hidden_states, residual
+ 
+     @staticmethod
+@@ -1184,7 +1321,9 @@ class CommunicateWithAllReduceAndLayerNormFn:
+         if residual_input_mode == ScatterMode.TP_ATTN_FULL:
+             residual = residual.tensor_split(context.attn_tp_size)[context.attn_tp_rank]
+         if hidden_states.shape[0] != 0:
+-            hidden_states, residual = layernorm(hidden_states, residual)
++            hidden_states, residual = _rmsnorm_with_optional_shared_expert_quant(
++                hidden_states, residual, layernorm, context
++            )
+         return hidden_states, residual
+ 
+     @staticmethod
+@@ -1200,7 +1339,9 @@ class CommunicateWithAllReduceAndLayerNormFn:
+         scattered_states = hidden_states.tensor_split(context.tp_size)[context.tp_rank]
+         scattered_states += residual
+         residual = tensor_model_parallel_all_reduce(hidden_states)
+-        hidden_states = layernorm(residual)
++        hidden_states, _ = _rmsnorm_with_optional_shared_expert_quant(
++            residual, None, layernorm, context
++        )
+         return hidden_states, residual
+ 
+     @staticmethod
+diff --git a/python/sglang/srt/layers/deep_gemm_wrapper/entrypoint.py b/python/sglang/srt/layers/deep_gemm_wrapper/entrypoint.py
+index 6151b3cd7e..8fe4c9988f 100644
+--- a/python/sglang/srt/layers/deep_gemm_wrapper/entrypoint.py
++++ b/python/sglang/srt/layers/deep_gemm_wrapper/entrypoint.py
+@@ -45,7 +45,37 @@ if ENABLE_JIT_DEEPGEMM:
+ _SANITY_CHECK = envs.SGLANG_DEEPGEMM_SANITY_CHECK.get()
+ 
+ 
++def grouped_gemm_nt_f8f4bf16_masked(
++    lhs: Tuple[torch.Tensor, torch.Tensor],
++    rhs: Tuple[torch.Tensor, torch.Tensor],
++    out: torch.Tensor,
++    masked_m: torch.Tensor,
++    expected_m: int,
++    overlap_args: Optional[Any] = None,
++    max_block_n: int = 256,
++    disable_ue8m0_cast: bool = False,
++    workspace: Optional[torch.Tensor] = None,
++):
++    """
++    grouped_gemm_nt_f8f4bf16_masked function performs grouped GEMM operation with mixed precision
++    using fp8 and fp4bf16 data types with masking support.
++    """
++    _sanity_check_input(lhs)
++    _sanity_check_input(rhs)
++    return deep_gemm.m_grouped_fp8fp4_gemm_nt_masked(
++        lhs,
++        rhs,
++        out,
++        masked_m,
++        expected_m,
++        disable_ue8m0_cast=disable_ue8m0_cast,
++        workspace=workspace,
++    )
++
++
+ # TODO maybe rename these functions
++
++
+ def grouped_gemm_nt_f8f8bf16_masked(
+     lhs: Tuple[torch.Tensor, torch.Tensor],
+     rhs: Tuple[torch.Tensor, torch.Tensor],
+@@ -57,6 +87,10 @@ def grouped_gemm_nt_f8f8bf16_masked(
+     recipe_a: Optional[Tuple[int, int]] = None,
+     recipe_b: Optional[Tuple[int, int]] = None,
+ ):
++    """
++    grouped_gemm_nt_f8f8bf16_masked function performs grouped GEMM operation with fp8 data types
++    and bf16 accumulation with masking support.
++    """
+     num_groups, _, k = lhs[0].shape
+     _, n, _ = rhs[0].shape
+     kernel_type = compile_utils.DeepGemmKernelType.GROUPED_GEMM_NT_F8F8BF16_MASKED
+@@ -139,6 +173,10 @@ def grouped_gemm_nt_f8f8bf16_contig(
+     recipe_a: Optional[Tuple[int, int]] = None,
+     recipe_b: Optional[Tuple[int, int]] = None,
+ ):
++    """
++    grouped_gemm_nt_f8f8bf16_contig function performs grouped GEMM operation with contiguous
++    memory layout using fp8 data types and bf16 accumulation.
++    """
+     m, k = lhs[0].shape
+     num_groups, n, _ = rhs[0].shape
+     kernel_type = compile_utils.DeepGemmKernelType.GROUPED_GEMM_NT_F8F8BF16_CONTIG
+@@ -172,6 +210,10 @@ def grouped_gemm_nt_bf16_contig(
+         deep_gemm.m_grouped_bf16_gemm_nt_contiguous(a, b, d, m_indices)
+ 
+ 
++"""
++gemm_nt_f8f8bf16 function performs standard GEMM operation using fp8 data types
++and bf16 accumulation.
++"""
+ def gemm_nt_f8f8bf16(
+     lhs: Tuple[torch.Tensor, torch.Tensor],
+     rhs: Tuple[torch.Tensor, torch.Tensor],
+diff --git a/python/sglang/srt/layers/moe/deep_gemm_mxfp4_moe.py b/python/sglang/srt/layers/moe/deep_gemm_mxfp4_moe.py
+new file mode 100644
+index 0000000000..11d60eff3b
+--- /dev/null
++++ b/python/sglang/srt/layers/moe/deep_gemm_mxfp4_moe.py
+@@ -0,0 +1,144 @@
++# SPDX-License-Identifier: Apache-2.0
++"""DeepGemm MXFP4 MoE kernel."""
++from typing import Optional
++
++import torch
++
++from sglang.srt.layers.quantization.mxfp4_tensor import (
++    mxfp8_quantize,
++    mxfp8_quantize_masked,
++)
++from sglang.srt.utils import is_cuda_alike
++
++_is_cuda_alike = is_cuda_alike()
++
++
++def _prepare_mxfp8_scale(
++    scale: torch.Tensor,
++    k_gemm: int,
++    masked_m: Optional[torch.Tensor] = None,
++) -> torch.Tensor:
++    """Prepare activation scale for MXFP8-MXFP4 grouped GEMM kernel.
++
++    The kernel expects scale shape [G, M, K/32] in float8_e8m0fnu with
++    swizzled layout. Input scale may be:
++      - int32 packed UE8M0 (4 e8m0 bytes per int32), or
++      - float32 / float8_e8m0fnu with coarser block size
++
++    This function delegates all heavy lifting (unpack, repeat, swizzle) to
++    a single fused Triton kernel to avoid Python-level elementwise ops
++    (.contiguous(), .view(), .reshape()) that break CUDA graph capture
++    and add unnecessary kernel launch overhead.
++    """
++    is_int32_packed = scale.dtype == torch.int32
++
++    # Compute uint8-equivalent last dim for repeat factor calculation
++    actual_sf = scale.shape[-1] * 4 if is_int32_packed else scale.shape[-1]
++    needed_sf = k_gemm // 32
++    assert needed_sf % actual_sf == 0, (
++        f"Scale last dim {actual_sf} does not evenly divide "
++        f"needed K/32={needed_sf} (k_gemm={k_gemm})"
++    )
++    repeat_factor = needed_sf // actual_sf
++    if masked_m is not None:
++        return mxfp8_quantize_masked(
++            scale, repeat_factor, masked_m,
++            is_int32_packed=is_int32_packed,
++        )
++    return mxfp8_quantize(scale, repeat_factor, is_int32_packed=is_int32_packed)
++
++
++def deep_gemm_mxfp4_moe_deepep_ll(
++    hidden_states: torch.Tensor,
++    hidden_states_scale: Optional[torch.Tensor],
++    w13_weight: torch.Tensor,
++    w13_scale: torch.Tensor,
++    w2_weight: torch.Tensor,
++    w2_scale: torch.Tensor,
++    masked_m: torch.Tensor,
++    expected_m: int,
++    workspace: Optional[torch.Tensor] = None,
++) -> torch.Tensor:
++    """
++    DeepGemm MXFP4 MoE layer for the DeepEP low-latency path.
++    Follows the pattern of DeepGemmRunnerCore._run_masked_gemm.
++
++    Parameters:
++    - hidden_states: [num_experts, m, k] FP8 input activations
++    - hidden_states_scale: scale for the input activations
++    - w13_weight: [num_experts, 2*n, k] MXFP4 gate+up weights (float4_e2m1fn_x2)
++    - w13_scale: [num_experts, 2*n, k//32] weight scales (float8_e8m0fnu)
++    - w2_weight: [num_experts, k, n] MXFP4 down weights (float4_e2m1fn_x2)
++    - w2_scale: [num_experts, k, n//32] weight scales (float8_e8m0fnu)
++    - masked_m: [num_experts] actual token count per expert
++    - expected_m: expected max tokens per expert
++
++    Returns:
++    - torch.Tensor: [num_experts, m, k] bf16 output
++    """
++    from sglang.srt.layers import deep_gemm_wrapper
++    from sglang.kernels.ops.quantization.fp8_kernel import (
++        sglang_per_token_group_quant_8bit,
++    )
++
++    device = hidden_states.device
++    num_groups, m, k = hidden_states.shape
++    n = w13_weight.size(1)  # 2 * intermediate_size
++
++    # Prepare activation scale for GroupGemm-0
++    # hidden_states_scale = _prepare_mxfp8_scale(
++    #     hidden_states_scale, k, masked_m=masked_m
++    # )
++
++    # GroupGemm-0: gate+up projection
++    gateup_output = torch.empty(
++        (num_groups, m, n), device=device, dtype=torch.bfloat16
++    )
++    deep_gemm_wrapper.grouped_gemm_nt_f8f4bf16_masked(
++        (hidden_states, hidden_states_scale),
++        (w13_weight, w13_scale),
++        gateup_output,
++        masked_m,
++        expected_m,
++        disable_ue8m0_cast=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
++        workspace=workspace,
++    )
++
++    # Act: SiLU + Mul + Quantize to FP8 with block scales
++    scale_block_size = 128
++    down_input, down_input_scale = sglang_per_token_group_quant_8bit(
++        x=gateup_output,
++        dst_dtype=torch.float8_e4m3fn,
++        group_size=scale_block_size,
++        masked_m=masked_m,
++        column_major_scales=True,
++        scale_tma_aligned=True,
++        scale_ue8m0=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
++        fuse_silu_and_mul=True,
++        enable_v2=True,
++    )
++    del gateup_output
++
++    # GroupGemm-1: down projection
++    n2 = w2_weight.shape[1]
++    k_gemm1 = down_input.shape[-1]  # contraction dim = intermediate_size
++
++    # Prepare activation scale for GroupGemm-1
++    down_input_scale = _prepare_mxfp8_scale(
++        down_input_scale, k_gemm1, masked_m=masked_m
++    )
++
++    down_output = torch.empty(
++        (num_groups, m, n2), device=device, dtype=torch.bfloat16
++    )
++    deep_gemm_wrapper.grouped_gemm_nt_f8f4bf16_masked(
++        (down_input, down_input_scale),
++        (w2_weight, w2_scale),
++        down_output,
++        masked_m,
++        expected_m,
++        disable_ue8m0_cast=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
++        workspace=workspace,
++    )
++
++    return down_output
+diff --git a/python/sglang/srt/layers/moe/ep_moe/layer.py b/python/sglang/srt/layers/moe/ep_moe/layer.py
+index a30b6bd73d..c2be17b6f3 100644
+--- a/python/sglang/srt/layers/moe/ep_moe/layer.py
++++ b/python/sglang/srt/layers/moe/ep_moe/layer.py
+@@ -32,6 +32,7 @@ from sglang.srt.layers.moe.topk import (
+ )
+ from sglang.srt.layers.quantization.base_config import QuantizationConfig
+ from sglang.srt.layers.quantization.fp8 import Fp8Config
++from sglang.srt.layers.quantization.mxfp4 import Mxfp4Config, Mxfp4MoEMethod
+ from sglang.srt.layers.quantization.w4afp8 import W4AFp8Config, W4AFp8MoEMethod
+ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+     eager_on_graph,
+@@ -157,7 +158,7 @@ class DeepEPMoE(FusedMoE):
+             self.use_fp8_w8a8 = True
+             self.fp8_dtype = torch.float8_e4m3fn
+             self.use_w4afp8 = False
+-        elif isinstance(quant_config, W4AFp8Config):
++        elif isinstance(quant_config, (W4AFp8Config, Mxfp4Config)):
+             self.use_w4afp8 = True
+             self.use_fp8_w8a8 = False
+             self.use_block_quant = False
+@@ -292,12 +293,19 @@ class DeepEPMoE(FusedMoE):
+                     "Unquantized DeepEP MoE currently supports low_latency mode only"
+                 )
+             elif self.use_w4afp8:
++                if isinstance(self.quant_config, Mxfp4Config):
++                    raise NotImplementedError(
++                        "DeepGEMM MXFP4 supports DeepEP low-latency mode only."
++                    )
+                 output = self.forward_cutlass_w4afp8(dispatch_output)
+             else:
+                 assert False, "forward_deepgemm_contiguous is deprecated"
+         elif DispatchOutputChecker.format_is_deepep_ll(dispatch_output):
+             if self.use_w4afp8:
+-                output = self.forward_cutlass_w4afp8_masked(dispatch_output)
++                if isinstance(self.quant_config, Mxfp4Config):
++                    output = self.forward_deep_gemm_mxfp4_masked(dispatch_output)
++                else:
++                    output = self.forward_cutlass_w4afp8_masked(dispatch_output)
+             else:
+                 assert False, "forward_deepgemm_masked is deprecated"
+ 
+@@ -349,6 +357,18 @@ class DeepEPMoE(FusedMoE):
+             dispatch_output=dispatch_output,
+         )
+ 
++    def forward_deep_gemm_mxfp4_masked(
++        self,
++        dispatch_output: DeepEPLLDispatchOutput,
++    ):
++        """Run the DeepGEMM MXFP4 masked expert-parallel forward pass."""
++        assert self.moe_runner_config.activation == "silu"
++        assert isinstance(self.quant_method, Mxfp4MoEMethod)
++        return self.quant_method.apply_deepep_ll(
++            layer=self,
++            dispatch_output=dispatch_output,
++        )
++
+ 
+ def get_moe_impl_class(quant_config: Optional[QuantizationConfig]):
+     # [TODO] kk, temporary solution
+diff --git a/python/sglang/srt/layers/moe/moe_runner/runner.py b/python/sglang/srt/layers/moe/moe_runner/runner.py
+index 6aff7365ef..fc5d6282da 100644
+--- a/python/sglang/srt/layers/moe/moe_runner/runner.py
++++ b/python/sglang/srt/layers/moe/moe_runner/runner.py
+@@ -60,7 +60,7 @@ class MoeRunner:
+             self.runner_core = AscendRunnerCore(config)
+         elif runner_backend.is_triton_kernels():
+             self.runner_core = TritonKernelsRunnerCore(config)
+-        elif runner_backend.is_deep_gemm():
++        elif runner_backend.is_deep_gemm() or runner_backend.is_deepgemm_mxfp4():
+             self.runner_core = DeepGemmRunnerCore(config)
+         elif runner_backend.is_humming():
+             from sglang.srt.layers.moe.moe_runner.humming import HummingRunnerCore
+diff --git a/python/sglang/srt/layers/moe/token_dispatcher/deepep.py b/python/sglang/srt/layers/moe/token_dispatcher/deepep.py
+index f33c74f77e..bc5737c77d 100644
+--- a/python/sglang/srt/layers/moe/token_dispatcher/deepep.py
++++ b/python/sglang/srt/layers/moe/token_dispatcher/deepep.py
+@@ -734,16 +734,22 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
+         # round_scale / use_ue8m0 are FP8-DeepGEMM specific; they cause DeepEP
+         # to return int32-packed UE8M0 scales that don't feed the flashinfer
+         # cutedsl kernel.
+-        fp8_deepgemm_scale_opts = (
+-            dict(
++        use_mxfp8_for_sf = self.quant_config.get("use_mxfp8_for_sf", False)
++        if use_mxfp8_for_sf:
++            fp8_deepgemm_scale_opts = dict(
++                round_scale=False,
++                use_ue8m0=False,
++                use_mxfp8_for_sf=True,
++            )
++        elif self.use_fp8:
++            fp8_deepgemm_scale_opts = dict(
+                 round_scale=deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
+                 and deep_gemm_wrapper.DEEPGEMM_BLACKWELL,
+                 use_ue8m0=deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
+                 and deep_gemm_wrapper.DEEPGEMM_BLACKWELL,
+             )
+-            if self.use_fp8
+-            else dict()
+-        )
++        else:
++            fp8_deepgemm_scale_opts = {}
+ 
+         buffer = self._get_buffer()
+         _deepep_precompile_tp_barrier()
+diff --git a/python/sglang/srt/layers/moe/utils.py b/python/sglang/srt/layers/moe/utils.py
+index 9ecaec6714..eb93a09357 100644
+--- a/python/sglang/srt/layers/moe/utils.py
++++ b/python/sglang/srt/layers/moe/utils.py
+@@ -95,6 +95,7 @@ class MoeRunnerBackend(Enum):
+ 
+     AUTO = "auto"
+     DEEP_GEMM = "deep_gemm"
++    DEEP_GEMM_MXFP4 = "deep_gemm_mxfp4"
+     TRITON = "triton"
+     TRITON_KERNELS = "triton_kernel"
+     ASCEND = "ascend"
+@@ -120,6 +121,10 @@ class MoeRunnerBackend(Enum):
+     def is_deep_gemm(self):
+         return self == MoeRunnerBackend.DEEP_GEMM
+ 
++    def is_deepgemm_mxfp4(self):
++        """Return whether the DeepGEMM MXFP4 backend is selected."""
++        return self == MoeRunnerBackend.DEEP_GEMM_MXFP4
++
+     def is_triton(self):
+         return self == MoeRunnerBackend.TRITON
+ 
+diff --git a/python/sglang/srt/layers/quantization/base_config.py b/python/sglang/srt/layers/quantization/base_config.py
+index ccce6169f3..8d0c86827c 100644
+--- a/python/sglang/srt/layers/quantization/base_config.py
++++ b/python/sglang/srt/layers/quantization/base_config.py
+@@ -126,10 +126,11 @@ class FusedMoEMethodBase(QuantizeMethodBase):
+ class QuantizationConfig(ABC):
+     """Base class for quantization configs."""
+ 
+-    def __init__(self):
++    def __init__(self, moe_quant_method: Optional[str] = None):
+         super().__init__()
+         # mapping is updated by models as they initialize
+         self.packed_modules_mapping: Dict[str, List[str]] = dict()
++        self.moe_quant_method = moe_quant_method
+ 
+     def update_packed_modules_mapping(self, mapping: Dict[str, List[str]]) -> None:
+         self.packed_modules_mapping = mapping
+diff --git a/python/sglang/srt/layers/quantization/fp8.py b/python/sglang/srt/layers/quantization/fp8.py
+index 3e142d29d9..ff54fa4284 100644
+--- a/python/sglang/srt/layers/quantization/fp8.py
++++ b/python/sglang/srt/layers/quantization/fp8.py
+@@ -235,6 +235,7 @@ class Fp8Config(QuantizationConfig):
+         packed_modules_mapping: Optional[Dict[str, List[str]]] = None,
+         use_mxfp8: bool = False,
+         is_fp4_experts: bool = False,
++        quantized_layers: Optional[Dict[str, Dict[str, Any]]] = None,
+     ) -> None:
+         super().__init__()
+         # DSV4 mxfp4-packed (True) vs converted FP8 (False); injected by
+@@ -277,6 +278,11 @@ class Fp8Config(QuantizationConfig):
+             elif weight_block_size != [1, 32]:
+                 raise ValueError("MXFP8 requires weight_block_size=[1, 32].")
+         self.weight_block_size = weight_block_size
++        # W4A4 Attention (NVFP4): per-layer overrides parsed from config.json
++        # "quantized_layers" (e.g. self_attn.q_b_proj / o_proj). Empty on the
++        # legacy FP8 path so behavior is unchanged for existing checkpoints.
++        self.quantized_layers = quantized_layers or {}
++        self._nvfp4_linear_config = None
+ 
+     def get_name(self) -> str:
+         return "mxfp8" if self.use_mxfp8 else "fp8"
+@@ -295,7 +301,7 @@ class Fp8Config(QuantizationConfig):
+         if self.use_mxfp8 and _mxfp8_to_block_fp8_required:
+             return 94
+ 
+-        return 100 if self.use_mxfp8 else 80
++        return 100 if (self.use_mxfp8 or self.quantized_layers) else 80
+ 
+     @classmethod
+     def get_config_filenames(cls) -> List[str]:
+@@ -330,6 +336,7 @@ class Fp8Config(QuantizationConfig):
+                     weight_block_size,
+                 )
+             weight_block_size = [1, 32]
++        quantized_layers = config.get("quantized_layers", {}) or {}
+         return cls(
+             is_checkpoint_fp8_serialized=is_checkpoint_fp8_serialized,
+             activation_scheme=activation_scheme,
+@@ -337,6 +344,7 @@ class Fp8Config(QuantizationConfig):
+             weight_block_size=weight_block_size,
+             packed_modules_mapping=packed_modules_mapping,
+             use_mxfp8=use_mxfp8,
++            quantized_layers=quantized_layers,
+         )
+ 
+     def get_quant_method(
+@@ -347,6 +355,26 @@ class Fp8Config(QuantizationConfig):
+         from sglang.srt.layers.radix_attention import RadixAttention
+ 
+         if isinstance(layer, LinearBase):
++            # W4A4 Attention (NVFP4): the checkpoint keeps quant_method=fp8 at
++            # the top level, so q_b_proj/o_proj marked NVFP4 in "quantized_layers"
++            # must be dispatched to the ModelOpt FP4 linear method here.
++            layer_info = self.quantized_layers.get(prefix)
++            if (
++                isinstance(layer_info, dict)
++                and str(layer_info.get("quant_algo", "")).upper() == "NVFP4"
++            ):
++                from sglang.srt.layers.quantization.modelopt_quant import (
++                    ModelOptFp4Config,
++                    ModelOptFp4LinearMethod,
++                )
++
++                if self._nvfp4_linear_config is None:
++                    self._nvfp4_linear_config = ModelOptFp4Config(
++                        is_checkpoint_nvfp4_serialized=True,
++                        group_size=int(layer_info.get("group_size", 16)),
++                        exclude_modules=[],
++                    )
++                return ModelOptFp4LinearMethod(self._nvfp4_linear_config)
+             if is_layer_skipped(
+                 prefix, self.ignored_layers, fused_mapping=self.packed_modules_mapping
+             ):
+@@ -422,6 +450,12 @@ class Fp8Config(QuantizationConfig):
+             self.ignored_layers = list(
+                 dict.fromkeys(hf_to_sglang_mapper.apply_list(self.ignored_layers))
+             )
++        # Remap NVFP4 per-layer keys (HF names) to SGLang module prefixes so
++        # get_quant_method can match them against the runtime layer prefix.
++        if self.quantized_layers:
++            self.quantized_layers = hf_to_sglang_mapper.apply_dict(
++                self.quantized_layers
++            )
+ 
+ 
+ class Fp8LinearMethod(LinearMethodBase):
+@@ -1079,7 +1113,10 @@ class Fp8MoEMethod(FusedMoEMethodBase):
+         from sglang.srt.layers.moe.utils import get_moe_a2a_backend
+ 
+         moe_runner_backend = get_moe_runner_backend()
+-        if moe_runner_backend.is_deep_gemm():
++        if (
++            moe_runner_backend.is_deep_gemm()
++            or moe_runner_backend.is_deepgemm_mxfp4()
++        ):
+             return True
+         if moe_runner_backend.is_auto():
+             return deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM and (
+diff --git a/python/sglang/srt/layers/quantization/fp8_utils.py b/python/sglang/srt/layers/quantization/fp8_utils.py
+index 38a524beaf..3d1afd1aea 100755
+--- a/python/sglang/srt/layers/quantization/fp8_utils.py
++++ b/python/sglang/srt/layers/quantization/fp8_utils.py
+@@ -11,9 +11,10 @@ from sglang.kernels.ops.quantization.fp8_kernel import (
+     sglang_per_token_group_quant_fp8,
+     sglang_per_token_group_quant_fp8_row_padded,
+ )
++from sglang.srt.environ import envs
+ from sglang.srt.layers import deep_gemm_wrapper
+ from sglang.srt.layers.quantization.mxfp4_tensor import MXFP4QuantizeUtil
+-from sglang.srt.runtime_context import get_exec, get_parallel
++from sglang.srt.runtime_context import get_parallel
+ from sglang.srt.utils.common import torch_release
+ 
+ if TYPE_CHECKING:
+@@ -34,6 +35,7 @@ from sglang.kernels.ops.quantization.fp8_kernel import (
+     w8a8_block_fp8_matmul_deepgemm,
+     w8a8_block_fp8_matmul_triton,
+ )
++from sglang.srt.runtime_context import get_server_args
+ from sglang.srt.utils import (
+     ceil_align,
+     ceil_div,
+@@ -112,17 +114,6 @@ def materialize_bpreshuffle_fp8_scale(scale: torch.Tensor) -> torch.Tensor:
+     return scale.t().contiguous().t() if scale.dim() == 2 else scale
+ 
+ 
+-def view_aiter_fused_rms_transposed_fp8_scale(scale: torch.Tensor) -> torch.Tensor:
+-    """Expose AITER fused-RMS ``transpose_scale=True`` storage logically.
+-
+-    The fused-RMS op returns transposed physical bytes through a row-major-looking
+-    view. Restore logical ``[M, G]`` indexing without copying those bytes.
+-    """
+-    if scale.dim() != 2:
+-        return scale
+-    return torch.as_strided(scale, scale.shape, (1, scale.shape[0]))
+-
+-
+ def materialize_bpreshuffle_fp8_scale_tuple(
+     value: Tuple[torch.Tensor, ...],
+ ) -> Tuple[torch.Tensor, ...]:
+@@ -183,36 +174,6 @@ if _is_cuda:
+         N = mat_b.shape[-1]
+         return mat_a.new_empty((M, N), dtype=out_dtype)
+ 
+-    from flashinfer import bmm_fp8 as _raw_bmm_fp8_batched
+-
+-    @register_custom_op(op_name="flashinfer_bmm_fp8_batched", mutates_args=["out"])
+-    def _bmm_fp8_batched_op(
+-        A: torch.Tensor,
+-        B: torch.Tensor,
+-        out: torch.Tensor,
+-        A_scale: torch.Tensor,
+-        B_scale: torch.Tensor,
+-    ) -> None:
+-        _raw_bmm_fp8_batched(A, B, A_scale, B_scale, out.dtype, out)
+-
+-    def bmm_fp8(
+-        A: torch.Tensor,
+-        B: torch.Tensor,
+-        A_scale: torch.Tensor,
+-        B_scale: torch.Tensor,
+-        dtype: torch.dtype,
+-        out: Optional[torch.Tensor] = None,
+-    ) -> torch.Tensor:
+-        """Batched (3D) per-tensor-scale FP8 matmul, via flashinfer's cuBLAS backend."""
+-        if out is None:
+-            out = torch.empty(
+-                (A.shape[0], A.shape[1], B.shape[2]),
+-                device=A.device,
+-                dtype=dtype,
+-            )
+-        _bmm_fp8_batched_op(A, B, out, A_scale, B_scale)
+-        return out
+-
+ 
+ use_triton_w8a8_fp8_kernel = get_bool_env_var("USE_TRITON_W8A8_FP8_KERNEL")
+ 
+@@ -403,7 +364,6 @@ if is_blackwell_supported() and is_flashinfer_available():
+         input: torch.Tensor,
+         _is_sf_swizzled_layout: bool = True,
+         alignment: int = 32,
+-        backend: str = "cute-dsl",
+     ) -> Tuple[torch.Tensor, torch.Tensor]:
+         # Fake mode only needs dtypes and output rank to propagate compile graph.
+         # The scale tensor shape is not consumed before the following fake mm op.
+@@ -423,18 +383,12 @@ if is_blackwell_supported() and is_flashinfer_available():
+         input: torch.Tensor,
+         is_sf_swizzled_layout: bool = True,
+         alignment: int = 32,
+-        backend: str = "cute-dsl",
+     ) -> Tuple[torch.Tensor, torch.Tensor]:
+         return _raw_flashinfer_mxfp8_quantize(
+             input,
+             is_sf_swizzled_layout=is_sf_swizzled_layout,
+             alignment=alignment,
+-            backend=backend,
+-            sf_swizzle_layout=(
+-                SfLayout.layout_128x4
+-                if is_sf_swizzled_layout
+-                else SfLayout.layout_linear
+-            ),
++            sf_swizzle_layout=SfLayout.layout_128x4,
+         )
+ 
+     @register_custom_op(
+@@ -762,27 +716,7 @@ def flashinfer_deepgemm_w8a8_block_fp8_linear_with_fallback(
+     # fp8_blockscale_gemm_sm90 requires: N % 64 == 0, K % 128 == 0
+     shape_supported = weight.shape[0] % 64 == 0 and weight.shape[1] % 128 == 0
+ 
+-    # Keep this backend to 1 <= M < 32, mirroring vLLM's
+-    # FlashInferFp8DeepGEMMDynamicBlockScaledKernel. fp8_blockscale_gemm_sm90 is
+-    # one entry point over two kernels and only the M < 32 swapAB half is worth
+-    # taking:
+-    #   M >= 32 picks the non-swapAB kernel, which is slower than DeepGEMM (worst
+-    #     just above the threshold) and, on some checkpoints, less accurate.
+-    #   M == 0 hard-fails inside the kernel ("Check failed: (input_ptr !=
+-    #     nullptr)"). Empty batches are a normal steady-state input, not an edge
+-    #     case: DP attention hands an idle rank a zero-token forward so the
+-    #     collectives stay in sync (ScheduleBatch.prepare_for_idle).
+-    # Same shape of guard as the gfx95 CK M bound below.
+-    m_supported = 1 <= input.view(-1, input.shape[-1]).shape[0] < 32
+-
+-    if not m_supported and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM:
+-        # DeepGEMM covers both ends and falls back to triton on its own for
+-        # shapes it cannot serve.
+-        return deepgemm_w8a8_block_fp8_linear_with_fallback(
+-            input, weight, block_size, weight_scale, input_scale, bias
+-        )
+-
+-    if not (shape_supported and dtype_supported and m_supported):
++    if not (shape_supported and dtype_supported):
+         if weight_scale.dtype == torch.int32:
+             weight_scale = _unpack_ue8m0_scale_for_triton(
+                 weight_scale, weight.shape, block_size
+@@ -819,28 +753,11 @@ def cutlass_w8a8_block_fp8_linear_with_fallback(
+     input_scale: Optional[torch.Tensor] = None,
+     bias: Optional[torch.Tensor] = None,
+ ) -> torch.Tensor:
++    assert input_scale is None
++
+     # TODO: add more robust shape check here
+     shape_supported = weight.shape[0] % 128 == 0 and weight.shape[1] % 128 == 0
+ 
+-    if input_scale is not None:
+-        # Pre-quantized activation (SGLANG_OPT_MOE_QUANT_ONCE): ``input`` is
+-        # the fp8 per-token-group-128 q (rows possibly padded to a multiple
+-        # of 4), ``input_scale`` the matching column-major scales
+-        # (stride(0) == 1). Output keeps the (padded) row count; the caller
+-        # slices back to the true token count.
+-        assert shape_supported, (
+-            "pre-quantized fp8 input requires cutlass-supported weight shapes "
+-            f"(got {tuple(weight.shape)})"
+-        )
+-        assert input.dtype == torch.float8_e4m3fn
+-        input_2d = input.view(-1, input.shape[-1])
+-        output = fp8_blockwise_scaled_mm(
+-            input_2d, weight.T, input_scale, weight_scale.T, out_dtype=torch.bfloat16
+-        )
+-        if bias is not None:
+-            output += bias
+-        return output.view(*input.shape[:-1], weight.shape[0])
+-
+     if not shape_supported:
+         # fallback to triton
+         return triton_w8a8_block_fp8_linear(
+@@ -876,22 +793,19 @@ def deepgemm_w8a8_block_fp8_linear_with_fallback(
+     input_scale: Optional[torch.Tensor] = None,
+     bias: Optional[torch.Tensor] = None,
+ ) -> torch.Tensor:
++    # Pre-quantized FP8 activations come from fused RMSNorm+quant. In that
++    # case, the scale layout is prepared for DeepGEMM and we should not
++    # quantize the input a second time.
++    shape_supported = weight.shape[0] % 64 == 0 and weight.shape[1] % 128 == 0
++
+     if input_scale is not None:
+-        # Pre-quantized activation (SGLANG_OPT_MOE_QUANT_ONCE): ``input`` is
+-        # the fp8 per-token-group-128 q with rows padded to a multiple of 4
+-        # and ``input_scale`` the matching column-major fp32 scales
+-        # (stride == (1, padded_rows)) -- identical to the MN-major
+-        # TMA-aligned layout this path's own quant would produce below.
+-        # Output keeps the padded row count; the caller slices back.
+-        # UE8M0 packed scales (Blackwell DeepGEMM) use a different layout;
+-        # the caller gates on it.
+-        assert not deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
+-        assert input.dtype == torch.float8_e4m3fn
+-        assert weight.shape[0] % 64 == 0 and weight.shape[1] % 128 == 0, (
+-            "pre-quantized fp8 input requires DeepGEMM-supported weight shapes "
+-            f"(got {tuple(weight.shape)})"
++        assert shape_supported, (
++            "pre-quantized block fp8 input requires a DeepGEMM-supported shape, "
++            f"got weight.shape={weight.shape}"
+         )
+         input_2d = input.view(-1, input.shape[-1])
++        output_shape = [*input.shape[:-1], weight.shape[0]]
++
+         output = w8a8_block_fp8_matmul_deepgemm(
+             input_2d,
+             weight,
+@@ -902,13 +816,12 @@ def deepgemm_w8a8_block_fp8_linear_with_fallback(
+         )
+         if bias is not None:
+             output += bias
+-        return output.view(*input.shape[:-1], weight.shape[0])
++        return output.view(*output_shape)
+ 
+     output_dtype = input.dtype
+     dtype_supported = output_dtype == torch.bfloat16
+ 
+     # TODO: https://github.com/sgl-project/sglang/pull/6890#issuecomment-2943395737
+-    shape_supported = weight.shape[0] % 64 == 0 and weight.shape[1] % 128 == 0
+ 
+     if not (shape_supported and dtype_supported):
+         # fall back to triton
+@@ -1488,8 +1401,6 @@ def block_quant_dequant(
+     block_n, block_k = block_size[0], block_size[1]
+     *_, n, k = x_q_block.shape
+ 
+-    # NOTE: This is very memory inefficient, results in *16384 memory requirement for scales
+-    # with block_size = [128, 128].
+     # ... n_scale k_scale -> ... (n_scale block_n) (k_scale block_k)
+     x_scale_repeat = x_s.repeat_interleave(block_n, dim=-2).repeat_interleave(
+         block_k, dim=-1
+@@ -1578,7 +1489,38 @@ def requant_weight_ue8m0(
+ ):
+     assert weight_block_size == [128, 128]
+ 
+-    *_, n, k = weight.shape
++    *batch_dims, n, k = weight.shape
++
++    if envs.SGLANG_ENABLE_MOE_UE8M0_CHUNKED_REQUANT.get() and weight.dim() == 3:
++        num_experts = batch_dims[0]
++        chunk_size = max(1, min(8, num_experts))
++        out_w = torch.empty_like(weight)
++        out_s = torch.empty(
++            (
++                *batch_dims,
++                ceil_div(n, weight_block_size[0]),
++                ceil_div(k, weight_block_size[1]),
++            ),
++            dtype=torch.float32,
++            device=weight.device,
++        )
++
++        for start in range(0, num_experts, chunk_size):
++            end = min(start + chunk_size, num_experts)
++            weight_dequant = block_quant_dequant(
++                weight[start:end],
++                weight_scale_inv[start:end],
++                weight_block_size,
++                torch.bfloat16,
++            )
++            chunk_w, chunk_s = quant_weight_ue8m0(
++                weight_dequant=weight_dequant,
++                weight_block_size=weight_block_size,
++            )
++            out_w[start:end] = chunk_w
++            out_s[start:end] = chunk_s
++
++        return out_w, transform_scale_ue8m0(out_s, mn=out_w.shape[-2])
+ 
+     weight_dequant = block_quant_dequant(
+         weight,
+@@ -1820,7 +1762,7 @@ def apply_fp8_linear_bmm_flashinfer(
+     input_scale: torch.Tensor,
+     bias: Optional[torch.Tensor] = None,
+ ) -> torch.Tensor:
+-    """Per-tensor static fp8 linear via flashinfer bmm_fp8 (SM100/SM120 Blackwell)."""
++    """Per-tensor static fp8 linear via flashinfer bmm_fp8 (SM10X only)."""
+     output_shape = [*input.shape[:-1], weight.shape[1]]
+     input_2d = input.view(-1, input.shape[-1])
+     qinput, x_scale = static_quant_fp8(input_2d, input_scale, repeat_scale=False)
+@@ -1874,7 +1816,7 @@ def apply_fp8_linear(
+         if (
+             input_scale is not None
+             and input_scale.numel() == 1
+-            and get_exec().graph.cuda_graph_config.prefill.tc_compiler == "inductor"
++            and get_server_args().cuda_graph_config.prefill.tc_compiler == "inductor"
+         ):
+             qinput = (
+                 (input_2d * input_scale.reciprocal())
+diff --git a/python/sglang/srt/layers/quantization/kvfp4_tensor.py b/python/sglang/srt/layers/quantization/kvfp4_tensor.py
+index 553cb5f2ec..e0ef166c8c 100644
+--- a/python/sglang/srt/layers/quantization/kvfp4_tensor.py
++++ b/python/sglang/srt/layers/quantization/kvfp4_tensor.py
+@@ -16,6 +16,8 @@
+ from enum import Enum
+ 
+ import torch
++import triton
++import triton.language as tl
+ 
+ 
+ class FP4KVCacheRecipe(Enum):
+@@ -297,3 +299,620 @@ class NVFP4KVQuantizeUtil:
+             block_scales_float = block_scales.float().unsqueeze(-1)
+             scaled = reshaped * block_scales_float
+             return (scaled.view(b, m, n) * global_scale).to(dtype)
++
++
++# ============================================================================
++# C4: OCP MXFP4 (block-size 32, E8M0 scales) quantization for the DSA latent
++# KV cache. Ported from the 厂内 c4 branch. The optional CUDA fast paths live in
++# the sglang.jit_kernel package, which does NOT exist in this baseline; the
++# imports below are wrapped so the pure-Triton kernels in this file are used as
++# a correct fallback. A future jit_kernel drop-in re-enables the fast paths.
++# ============================================================================
++try:
++    from sglang.jit_kernel.mxfp4 import (  # type: ignore
++        mxfp4_dequantize_paged as _jit_mxfp4_dequantize_paged,
++        mxfp4_dequantize_paged_dedup as _jit_mxfp4_dequantize_paged_dedup,
++        mxfp4_dequantize_paged_dedup_latent as _jit_mxfp4_dequantize_paged_dedup_latent,
++        mxfp4_quantize_and_store_paged as _jit_mxfp4_quantize_and_store_paged,
++    )
++
++    _HAS_MXFP4_JIT = True
++except Exception:
++    _jit_mxfp4_dequantize_paged = None
++    _jit_mxfp4_dequantize_paged_dedup = None
++    _jit_mxfp4_dequantize_paged_dedup_latent = None
++    _jit_mxfp4_quantize_and_store_paged = None
++    _HAS_MXFP4_JIT = False
++
++
++class MXFP4KVQuantizeUtil:
++    """OCP MXFP4 quantization with 32-value blocks and E8M0 scales.
++
++    The packed data uses two E2M1 values per byte (the even element in the
++    low nibble). Scale factors are stored as raw E8M0 exponent bytes with a
++    bias of 127.
++    """
++
++    BLOCK_SIZE = 32
++
++    @staticmethod
++    def _validate_input(tensor: torch.Tensor):
++        if tensor.ndim != 3:
++            raise ValueError(
++                f"MXFP4 KV cache expects a 3-D [B, M, N] tensor, got {tensor.shape}"
++            )
++        b, m, n = tensor.shape
++        if n % MXFP4KVQuantizeUtil.BLOCK_SIZE != 0:
++            raise ValueError(f"MXFP4 last dimension must be divisible by 32, got {n}")
++        return b, m, n
++
++    @staticmethod
++    def _quantize_torch(tensor: torch.Tensor):
++        """Portable reference path used on CPU and as a CUDA fallback."""
++        b, m, n = MXFP4KVQuantizeUtil._validate_input(tensor)
++        blocks = tensor.reshape(-1, MXFP4KVQuantizeUtil.BLOCK_SIZE).float()
++        block_max = blocks.abs().amax(dim=-1, keepdim=True)
++
++        # E8M0 has exponents [-127, 127]. A zero block uses the minimum scale;
++        # all encoded values remain zero, so its exact scale is immaterial.
++        scale_exp = torch.ceil(torch.log2(block_max / E2M1_MAX)).clamp(-127, 127)
++        scale_exp = torch.where(
++            block_max == 0, torch.full_like(scale_exp, -127), scale_exp
++        )
++        scaled = blocks / torch.exp2(scale_exp)
++
++        bounds = tensor.new_tensor(E2M1_BOUNDS, dtype=torch.float32)
++        magnitude_bits = torch.sum(scaled.abs().unsqueeze(-1) > bounds, dim=-1).to(
++            torch.uint8
++        )
++        fp4_vals = magnitude_bits | ((scaled < 0).to(torch.uint8) << 3)
++        fp4_vals = fp4_vals.reshape(b, m, n)
++        packed = fp4_vals[..., 0::2] | (fp4_vals[..., 1::2] << 4)
++        scales = (
++            (scale_exp.squeeze(-1) + 127)
++            .to(torch.uint8)
++            .reshape(b, m, n // MXFP4KVQuantizeUtil.BLOCK_SIZE)
++        )
++        return packed, scales
++
++    @staticmethod
++    def batched_quantize(tensor: torch.Tensor):
++        """Quantize ``[B, M, N]`` BF16/FP16 data to linear-layout MXFP4."""
++        b, m, n = MXFP4KVQuantizeUtil._validate_input(tensor)
++        if not tensor.is_cuda:
++            return MXFP4KVQuantizeUtil._quantize_torch(tensor)
++        tensor = tensor.contiguous()
++        packed = torch.empty((b, m, n // 2), dtype=torch.uint8, device=tensor.device)
++        scales = torch.empty(
++            (b, m, n // MXFP4KVQuantizeUtil.BLOCK_SIZE),
++            dtype=torch.uint8,
++            device=tensor.device,
++        )
++        _launch_mxfp4_quantize_kernel(tensor, packed, scales)
++        return packed, scales
++
++    @staticmethod
++    def quantize_and_store_paged(
++        tensor: torch.Tensor,
++        bf16_tail: torch.Tensor,
++        locations: torch.Tensor,
++        quant_output: torch.Tensor,
++        scale_output: torch.Tensor,
++        tail_output: torch.Tensor,
++    ) -> None:
++        """Quantize and write DSA KV rows directly into paged cache buffers."""
++        _, head_num, head_dim = MXFP4KVQuantizeUtil._validate_input(tensor)
++        if bf16_tail.shape[:2] != tensor.shape[:2]:
++            raise ValueError(
++                "MXFP4 BF16 tail and latent tensor shapes are inconsistent"
++            )
++        if locations.numel() != tensor.shape[0]:
++            raise ValueError("MXFP4 cache locations must contain one entry per token")
++        expected_data_shape = (quant_output.shape[0], head_num, head_dim // 2)
++        expected_scale_shape = (
++            scale_output.shape[0],
++            head_num,
++            head_dim // MXFP4KVQuantizeUtil.BLOCK_SIZE,
++        )
++        if tuple(quant_output.shape) != expected_data_shape:
++            raise ValueError(
++                f"MXFP4 output must have shape {expected_data_shape}, got "
++                f"{tuple(quant_output.shape)}"
++            )
++        if tuple(scale_output.shape) != expected_scale_shape:
++            raise ValueError(
++                f"MXFP4 scale output must have shape {expected_scale_shape}, got "
++                f"{tuple(scale_output.shape)}"
++            )
++        if tail_output.shape[1:] != bf16_tail.shape[1:]:
++            raise ValueError("MXFP4 BF16 tail output shape is inconsistent")
++
++        if not tensor.is_cuda:
++            packed, scales = MXFP4KVQuantizeUtil._quantize_torch(tensor)
++            output_locations = locations.reshape(-1).long()
++            quant_output[output_locations] = packed
++            scale_output[output_locations] = scales
++            tail_output[output_locations] = bf16_tail.to(tail_output.dtype)
++            return
++
++        _launch_mxfp4_quantize_kernel(
++            tensor.contiguous(),
++            quant_output,
++            scale_output,
++            locations=locations,
++            bf16_tail=bf16_tail.contiguous(),
++            tail_output=tail_output,
++        )
++
++    @staticmethod
++    def batched_dequantize(
++        quant_tensor: torch.Tensor,
++        scale_factors: torch.Tensor,
++        dtype: torch.dtype = torch.bfloat16,
++    ) -> torch.Tensor:
++        """Dequantize a dense batch of linear-layout MXFP4 values."""
++        if quant_tensor.ndim != 3:
++            raise ValueError(
++                f"MXFP4 packed tensor must be 3-D, got {quant_tensor.shape}"
++            )
++        b, m, n_half = quant_tensor.shape
++        n = n_half * 2
++        expected_scales = (b, m, n // MXFP4KVQuantizeUtil.BLOCK_SIZE)
++        if tuple(scale_factors.shape) != expected_scales:
++            raise ValueError(
++                f"MXFP4 scales must have shape {expected_scales}, got "
++                f"{tuple(scale_factors.shape)}"
++            )
++
++        fp4_vals = torch.empty(b, m, n, dtype=torch.uint8, device=quant_tensor.device)
++        fp4_vals[..., 0::2] = quant_tensor & 0x0F
++        fp4_vals[..., 1::2] = (quant_tensor >> 4) & 0x0F
++        # baseline E2M1_VALUES is the full signed 16-entry table.
++        values = quant_tensor.new_tensor(E2M1_VALUES, dtype=torch.float32)
++        float_vals = values[fp4_vals.long()]
++        blocks = float_vals.reshape(-1, MXFP4KVQuantizeUtil.BLOCK_SIZE)
++        scale = torch.exp2(scale_factors.reshape(-1, 1).float() - 127)
++        return (blocks * scale).reshape(b, m, n).to(dtype)
++
++    @staticmethod
++    def dequantize_paged(
++        quant_tensor: torch.Tensor,
++        scale_factors: torch.Tensor,
++        locations: torch.Tensor,
++        dtype: torch.dtype = torch.bfloat16,
++        bf16_tail=None,
++        return_compact_page_table: bool = False,
++        separate_tail: bool = False,
++    ):
++        """Gather token locations and dequantize them into a compact tensor.
++
++        ``bf16_tail`` supports MLA/DSA layouts that keep the RoPE dimensions in
++        BF16. On CUDA, decoding the MXFP4 prefix and copying that tail are fused.
++        """
++        if locations.ndim != 1:
++            locations = locations.reshape(-1)
++        if quant_tensor.is_cuda:
++            return _mxfp4_dequantize_paged_cuda(
++                quant_tensor,
++                scale_factors,
++                locations,
++                dtype,
++                bf16_tail,
++                return_compact_page_table,
++                separate_tail,
++            )
++        valid = locations >= 0
++        gather_locations = (
++            locations.clamp_min(0) if return_compact_page_table else locations
++        )
++        output = MXFP4KVQuantizeUtil.batched_dequantize(
++            quant_tensor[gather_locations.long()],
++            scale_factors[gather_locations.long()],
++            dtype,
++        )
++        if bf16_tail is not None:
++            output = torch.cat(
++                [output, bf16_tail[gather_locations.long()].to(dtype)], dim=-1
++            )
++        if return_compact_page_table:
++            compact_page_table = torch.arange(
++                locations.numel(), dtype=torch.int32, device=locations.device
++            )
++            compact_page_table.masked_fill_(~valid, -1)
++            return output, compact_page_table
++        return output
++
++
++@triton.jit
++def _mxfp4_e2m1_code(x):
++    ax = tl.minimum(tl.abs(x), 6.0)
++    code = (ax > 0.25).to(tl.uint8)
++    code += (ax > 0.75).to(tl.uint8)
++    code += (ax > 1.25).to(tl.uint8)
++    code += (ax > 1.75).to(tl.uint8)
++    code += (ax > 2.5).to(tl.uint8)
++    code += (ax > 3.5).to(tl.uint8)
++    code += (ax > 5.0).to(tl.uint8)
++    sign = (x < 0).to(tl.uint8)
++    return code | (sign << 3)
++
++
++@triton.jit
++def _mxfp4_quantize_kernel(
++    input_ptr,
++    tail_input_ptr,
++    location_ptr,
++    data_output_ptr,
++    scale_output_ptr,
++    tail_output_ptr,
++    input_stride_token,
++    input_stride_head,
++    tail_input_stride_token,
++    tail_input_stride_head,
++    data_output_stride_token,
++    data_output_stride_head,
++    scale_output_stride_token,
++    scale_output_stride_head,
++    tail_output_stride_token,
++    tail_output_stride_head,
++    HEAD_NUM: tl.constexpr,
++    HEAD_DIM: tl.constexpr,
++    TAIL_DIM: tl.constexpr,
++    BLOCK_SIZE: tl.constexpr,
++    HAS_LOCATIONS: tl.constexpr,
++    HAS_TAIL: tl.constexpr,
++):
++    source_token = tl.program_id(0)
++    head = tl.program_id(1)
++    block_id = tl.program_id(2)
++    pair_offsets = tl.arange(0, BLOCK_SIZE // 2)
++    pair_input_base = (
++        input_ptr
++        + source_token * input_stride_token
++        + head * input_stride_head
++        + block_id * BLOCK_SIZE
++    )
++    value0 = tl.load(pair_input_base + pair_offsets * 2).to(tl.float32)
++    value1 = tl.load(pair_input_base + pair_offsets * 2 + 1).to(tl.float32)
++
++    amax = tl.maximum(tl.max(tl.abs(value0), axis=0), tl.max(tl.abs(value1), axis=0))
++    min_normal = 1.1754943508222875e-38
++    scale_log2 = tl.ceil(tl.log2(tl.maximum(amax / 6.0, min_normal)))
++    scale_byte = tl.minimum(tl.maximum(scale_log2 + 127.0, 1.0), 254.0).to(tl.int32)
++    scale_byte = tl.where(amax == 0.0, 0, scale_byte)
++    scale = (scale_byte << 23).to(tl.float32, bitcast=True)
++    inv_scale = tl.where(amax == 0.0, 0.0, 1.0 / scale)
++
++    code0 = _mxfp4_e2m1_code(value0 * inv_scale)
++    code1 = _mxfp4_e2m1_code(value1 * inv_scale)
++    packed = (code0 & 0x0F) | ((code1 & 0x0F) << 4)
++
++    output_token = source_token
++    if HAS_LOCATIONS:
++        output_token = tl.load(location_ptr + source_token).to(tl.int64)
++    tl.store(
++        data_output_ptr
++        + output_token * data_output_stride_token
++        + head * data_output_stride_head
++        + block_id * (BLOCK_SIZE // 2)
++        + pair_offsets,
++        packed,
++    )
++    tl.store(
++        scale_output_ptr
++        + output_token * scale_output_stride_token
++        + head * scale_output_stride_head
++        + block_id,
++        scale_byte,
++    )
++
++    if HAS_TAIL and block_id == 0:
++        tail_offsets = tl.arange(0, TAIL_DIM)
++        tail = tl.load(
++            tail_input_ptr
++            + source_token * tail_input_stride_token
++            + head * tail_input_stride_head
++            + tail_offsets,
++        )
++        tl.store(
++            tail_output_ptr
++            + output_token * tail_output_stride_token
++            + head * tail_output_stride_head
++            + tail_offsets,
++            tail,
++        )
++
++
++def _launch_mxfp4_quantize_kernel(
++    tensor: torch.Tensor,
++    packed: torch.Tensor,
++    scales: torch.Tensor,
++    locations=None,
++    bf16_tail=None,
++    tail_output=None,
++) -> None:
++    b, head_num, head_dim = tensor.shape
++    has_locations = locations is not None
++    has_tail = bf16_tail is not None
++    if has_tail != (tail_output is not None):
++        raise ValueError("MXFP4 tail input and output must be provided together")
++
++    use_cuda_dsa_kernel = (
++        _HAS_MXFP4_JIT
++        and has_locations
++        and has_tail
++        and tensor.dtype == torch.bfloat16
++        and head_num == 1
++        and head_dim == 512
++        and bf16_tail.shape[-1] == 64
++        and locations.dtype in (torch.int32, torch.int64)
++        and locations.is_contiguous()
++        and packed.is_contiguous()
++        and scales.is_contiguous()
++        and tail_output.is_contiguous()
++    )
++    if use_cuda_dsa_kernel:
++        _jit_mxfp4_quantize_and_store_paged(
++            tensor,
++            bf16_tail,
++            locations,
++            packed,
++            scales,
++            tail_output,
++            warps_per_block=16 if tensor.shape[0] <= 512 else 4,
++        )
++        return
++
++    location_arg = locations if locations is not None else tensor
++    tail_input_arg = bf16_tail if bf16_tail is not None else tensor
++    tail_output_arg = tail_output if tail_output is not None else packed
++    _mxfp4_quantize_kernel[(b, head_num, head_dim // MXFP4KVQuantizeUtil.BLOCK_SIZE)](
++        tensor,
++        tail_input_arg,
++        location_arg,
++        packed,
++        scales,
++        tail_output_arg,
++        tensor.stride(0),
++        tensor.stride(1),
++        bf16_tail.stride(0) if bf16_tail is not None else 0,
++        bf16_tail.stride(1) if bf16_tail is not None else 0,
++        packed.stride(0),
++        packed.stride(1),
++        scales.stride(0),
++        scales.stride(1),
++        tail_output.stride(0) if tail_output is not None else 0,
++        tail_output.stride(1) if tail_output is not None else 0,
++        HEAD_NUM=head_num,
++        HEAD_DIM=head_dim,
++        TAIL_DIM=bf16_tail.shape[-1] if bf16_tail is not None else 0,
++        BLOCK_SIZE=MXFP4KVQuantizeUtil.BLOCK_SIZE,
++        HAS_LOCATIONS=has_locations,
++        HAS_TAIL=has_tail,
++        num_warps=1,
++    )
++
++
++def _mxfp4_dequantize_paged_cuda(
++    quant_tensor: torch.Tensor,
++    scale_factors: torch.Tensor,
++    locations: torch.Tensor,
++    dtype: torch.dtype,
++    bf16_tail,
++    return_compact_page_table: bool,
++    separate_tail: bool,
++):
++    if dtype not in (torch.bfloat16, torch.float16):
++        raise ValueError(f"MXFP4 dequantization only supports BF16/FP16, got {dtype}")
++    if quant_tensor.ndim != 3 or scale_factors.ndim != 3:
++        raise ValueError("MXFP4 paged buffers must have shape [tokens, heads, dim]")
++
++    num_tokens = locations.numel()
++    head_num = quant_tensor.shape[1]
++    packed_dim = quant_tensor.shape[2]
++    head_dim = packed_dim * 2
++    if head_dim % MXFP4KVQuantizeUtil.BLOCK_SIZE != 0:
++        raise ValueError(
++            f"MXFP4 head dimension must be divisible by 32, got {head_dim}"
++        )
++    if scale_factors.shape != (
++        quant_tensor.shape[0],
++        head_num,
++        head_dim // MXFP4KVQuantizeUtil.BLOCK_SIZE,
++    ):
++        raise ValueError("MXFP4 data and scale buffer shapes are inconsistent")
++
++    tail_dim = 0
++    if bf16_tail is not None:
++        if bf16_tail.ndim != 3 or bf16_tail.shape[:2] != quant_tensor.shape[:2]:
++            raise ValueError("MXFP4 BF16 tail shape is inconsistent with data buffer")
++        if bf16_tail.dtype != torch.bfloat16:
++            raise ValueError(f"MXFP4 tail must be BF16, got {bf16_tail.dtype}")
++        tail_dim = bf16_tail.shape[-1]
++
++    use_cuda_dsa_kernel = (
++        _HAS_MXFP4_JIT
++        and dtype == torch.bfloat16
++        and head_num == 1
++        and head_dim == 512
++        and tail_dim == 64
++        and locations.dtype == torch.int32
++    )
++
++    # Target verification can contain several highly overlapping top-k tables
++    # per request. Once occurrences exceed the physical cache capacity, claim
++    # each source row once and keep its original page number.
++    if (
++        use_cuda_dsa_kernel
++        and return_compact_page_table
++        and num_tokens > quant_tensor.shape[0]
++    ):
++        assert bf16_tail is not None
++        output = torch.empty(
++            (
++                quant_tensor.shape[0],
++                head_num,
++                head_dim if separate_tail else head_dim + tail_dim,
++            ),
++            dtype=dtype,
++            device=quant_tensor.device,
++        )
++        page_table = torch.empty(
++            num_tokens, dtype=torch.int32, device=quant_tensor.device
++        )
++        claimed = torch.zeros(
++            quant_tensor.shape[0], dtype=torch.int32, device=quant_tensor.device
++        )
++        dequantize = (
++            _jit_mxfp4_dequantize_paged_dedup_latent
++            if separate_tail
++            else _jit_mxfp4_dequantize_paged_dedup
++        )
++        dequantize(
++            quant_tensor,
++            scale_factors,
++            bf16_tail,
++            locations,
++            output,
++            page_table,
++            claimed,
++        )
++        if separate_tail:
++            return output, bf16_tail, page_table
++        return output, page_table
++
++    output = torch.empty(
++        (num_tokens, head_num, head_dim + tail_dim),
++        dtype=dtype,
++        device=quant_tensor.device,
++    )
++    compact_page_table = torch.empty(
++        num_tokens, dtype=torch.int32, device=quant_tensor.device
++    )
++
++    if use_cuda_dsa_kernel:
++        assert bf16_tail is not None
++        _jit_mxfp4_dequantize_paged(
++            quant_tensor,
++            scale_factors,
++            bf16_tail,
++            locations,
++            output,
++            compact_page_table,
++            warps_per_block=4,
++        )
++        if return_compact_page_table:
++            return output, compact_page_table
++        return output
++
++    tail_arg = bf16_tail if bf16_tail is not None else quant_tensor
++    _mxfp4_dequantize_paged_kernel[(num_tokens, head_num)](
++        quant_tensor,
++        scale_factors,
++        tail_arg,
++        locations,
++        output,
++        compact_page_table,
++        quant_tensor.stride(0),
++        quant_tensor.stride(1),
++        scale_factors.stride(0),
++        scale_factors.stride(1),
++        bf16_tail.stride(0) if bf16_tail is not None else 0,
++        bf16_tail.stride(1) if bf16_tail is not None else 0,
++        output.stride(0),
++        output.stride(1),
++        HEAD_DIM=head_dim,
++        TAIL_DIM=tail_dim,
++        SCALE_BLOCK_SIZE=MXFP4KVQuantizeUtil.BLOCK_SIZE,
++        HAS_TAIL=bf16_tail is not None,
++        WRITE_COMPACT_PAGE_TABLE=return_compact_page_table,
++        num_warps=1,
++    )
++    if return_compact_page_table:
++        return output, compact_page_table
++    return output
++
++
++@triton.jit
++def _mxfp4_dequantize_paged_kernel(
++    data_ptr,
++    scale_ptr,
++    tail_ptr,
++    location_ptr,
++    output_ptr,
++    compact_page_table_ptr,
++    data_stride_token,
++    data_stride_head,
++    scale_stride_token,
++    scale_stride_head,
++    tail_stride_token,
++    tail_stride_head,
++    output_stride_token,
++    output_stride_head,
++    HEAD_DIM: tl.constexpr,
++    TAIL_DIM: tl.constexpr,
++    SCALE_BLOCK_SIZE: tl.constexpr,
++    HAS_TAIL: tl.constexpr,
++    WRITE_COMPACT_PAGE_TABLE: tl.constexpr,
++):
++    output_token = tl.program_id(0)
++    head = tl.program_id(1)
++    source_token_raw = tl.load(location_ptr + output_token).to(tl.int64)
++    source_token = tl.maximum(source_token_raw, 0)
++    if WRITE_COMPACT_PAGE_TABLE:
++        tl.store(
++            compact_page_table_ptr + output_token,
++            tl.where(source_token_raw >= 0, output_token, -1),
++            mask=head == 0,
++        )
++    offsets = tl.arange(0, SCALE_BLOCK_SIZE)
++    for block_id in tl.static_range(HEAD_DIM // SCALE_BLOCK_SIZE):
++        packed_offsets = block_id * (SCALE_BLOCK_SIZE // 2) + offsets // 2
++        packed = tl.load(
++            data_ptr
++            + source_token * data_stride_token
++            + head * data_stride_head
++            + packed_offsets
++        ).to(tl.int32)
++        nibble = tl.where((offsets & 1) == 0, packed & 0xF, (packed >> 4) & 0xF)
++        magnitude = nibble & 0x7
++        value = tl.where(
++            magnitude < 4,
++            magnitude.to(tl.float32) * 0.5,
++            tl.exp2(((magnitude - 2) // 2).to(tl.float32))
++            * (1.0 + (magnitude & 1).to(tl.float32) * 0.5),
++        )
++        value = tl.where((nibble & 0x8) != 0, -value, value)
++
++        scale_byte = tl.load(
++            scale_ptr
++            + source_token * scale_stride_token
++            + head * scale_stride_head
++            + block_id
++        ).to(tl.int32)
++        value *= tl.exp2((scale_byte - 127).to(tl.float32))
++        tl.store(
++            output_ptr
++            + output_token * output_stride_token
++            + head * output_stride_head
++            + block_id * SCALE_BLOCK_SIZE
++            + offsets,
++            value,
++        )
++
++    if HAS_TAIL:
++        tail_offsets = tl.arange(0, TAIL_DIM)
++        tail = tl.load(
++            tail_ptr
++            + source_token * tail_stride_token
++            + head * tail_stride_head
++            + tail_offsets,
++        )
++        tl.store(
++            output_ptr
++            + output_token * output_stride_token
++            + head * output_stride_head
++            + HEAD_DIM
++            + tail_offsets,
++            tail,
++        )
+diff --git a/python/sglang/srt/layers/quantization/mxfp4.py b/python/sglang/srt/layers/quantization/mxfp4.py
+index 131bec476d..ab046cdaa5 100644
+--- a/python/sglang/srt/layers/quantization/mxfp4.py
++++ b/python/sglang/srt/layers/quantization/mxfp4.py
+@@ -33,13 +33,13 @@ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
+     use_symmetric_memory,
+ )
+ from sglang.srt.environ import envs
+-from sglang.srt.layers import zero_copy_context
+ from sglang.srt.layers.amx_utils import (
+     CPUQuantMethod,
+     _amx_process_weight_after_loading,
+ )
+ from sglang.srt.layers.dp_attention import is_allocation_symmetric
+ from sglang.srt.layers.moe import MoeRunner, MoeRunnerBackend, MoeRunnerConfig
++from sglang.srt.layers.moe.moe_runner.marlin import MarlinMoeQuantInfo
+ from sglang.srt.layers.moe.moe_runner.triton import TritonMoeQuantInfo
+ from sglang.srt.layers.moe.utils import get_moe_a2a_backend, get_moe_runner_backend
+ from sglang.srt.layers.quantization.base_config import (
+@@ -48,7 +48,7 @@ from sglang.srt.layers.quantization.base_config import (
+     QuantizeMethodBase,
+ )
+ from sglang.srt.layers.quantization.utils import is_layer_skipped
+-from sglang.srt.runtime_context import get_exec
++from sglang.srt.runtime_context import get_server_args
+ from sglang.srt.utils import (
+     cpu_has_amx_support,
+     is_cpu,
+@@ -70,13 +70,10 @@ from sglang.srt.utils.custom_op import register_custom_op
+ 
+ has_triton_kernels = is_triton_kernels_available()
+ 
+-# Serialized MXFP4 scales use raw UE8M0 bytes. Keep fresh parameters valid for
+-# post-load transforms and dummy initialization; 127 is the neutral scale (1.0).
+-_UE8M0_ONE = 127
+-
+ 
+ if is_flashinfer_available():
+     from flashinfer import (
++        mxfp8_quantize,
+         nvfp4_block_scale_interleave,
+         trtllm_fp4_block_scale_moe,
+     )
+@@ -141,15 +138,16 @@ def _get_flashinfer_mxfp4_device_permute_indices(
+ 
+ 
+ if TYPE_CHECKING:
++    from sglang.srt.layers.moe.ep_moe.layer import DeepEPMoE
+     from sglang.srt.layers.moe.token_dispatcher import (
+         CombineInput,
++        DeepEPLLDispatchOutput,
+         StandardDispatchOutput,
+     )
+ 
+ _is_cpu = is_cpu()
+ _is_hip = is_hip()
+ _use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
+-_aiter_k3_opt = _use_aiter and get_bool_env_var("SGLANG_AITER_K3_OPT")
+ _is_shuffle_moe_mxfp4 = is_gfx95_supported()
+ _is_cpu_amx_available = cpu_has_amx_support()
+ 
+@@ -337,25 +335,37 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
+         self.with_bias = False
+         self.use_flashinfer = get_moe_runner_backend().is_flashinfer_mxfp4()
+         self.use_marlin = get_moe_runner_backend().is_marlin()
+-        # True W4A8: DeepGEMM fp8_fp4 grouped GEMM (SM100 MXF8F6F4 UMMA).
+-        # Weights stay MXFP4 (e2m1 + ue8m0 g32, zero requantization);
+-        # activations are quantized to fp8 per-token-group-128.
+-        self.use_deep_gemm = get_moe_runner_backend().is_deep_gemm()
++        self.use_deepgemm_mxfp4 = (
++            get_moe_runner_backend().is_deepgemm_mxfp4()
++        )
++        if self.use_deepgemm_mxfp4:
++            from sglang.srt.layers import deep_gemm_wrapper
++            from sglang.srt.layers.moe import get_deepep_mode
++
++            if not deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM:
++                raise RuntimeError(
++                    "moe_runner_backend=deep_gemm_mxfp4 requires JIT DeepGEMM."
++                )
++            if not (
++                get_moe_a2a_backend().is_deepep()
++                and get_deepep_mode().enable_low_latency()
++            ):
++                raise ValueError(
++                    "moe_runner_backend=deep_gemm_mxfp4 requires DeepEP "
++                    "low-latency mode."
++                )
+         self.flashinfer_mxfp4_moe_precision = (
+-            get_exec().moe.flashinfer_mxfp4_moe_precision
++            get_server_args().flashinfer_mxfp4_moe_precision
+         )
+-        # When `flashinfer_mxfp4` is enabled, dispatch to one of three FlashInfer
++        # When `flashinfer_mxfp4` is enabled, dispatch to one of two FlashInfer
+         # entry points depending on the GPU:
+         #   - SM100 (Blackwell)  -> trtllm_fp4_block_scale_moe (existing)
+-        #   - SM120 (Blackwell)  -> cutlass_fused_moe(MXFP8 x MXFP4)
+         #   - SM90  (Hopper)     -> cutlass_fused_moe(use_w4_group_scaling=True)
+         #                           (FlashInfer PR #3084, post-0.6.10)
+         self._fi_kernel: Optional[str] = None
+         if self.use_flashinfer:
+             if is_sm100_supported():
+                 self._fi_kernel = "trtllm_sm100"
+-            elif is_sm120_supported():
+-                self._fi_kernel = "cutlass_sm120"
+             elif is_sm90_supported():
+                 if not _FI_HAS_SM90_CUTLASS_MXFP4:
+                     raise RuntimeError(
+@@ -367,8 +377,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
+                 self._fi_kernel = "cutlass_sm90"
+             else:
+                 raise NotImplementedError(
+-                    "moe_runner_backend=flashinfer_mxfp4 requires SM90, SM100, "
+-                    "or SM120."
++                    "moe_runner_backend=flashinfer_mxfp4 requires SM90 or SM100."
+                 )
+ 
+     def create_weights(
+@@ -401,30 +410,22 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
+                 intermediate_size_per_partition_after_pad
+                 - layer.intermediate_size_per_partition
+             )
+-        elif self.use_deep_gemm:
+-            # DeepGEMM fp8_fp4 grouped GEMM consumes the checkpoint layout
+-            # directly (packed e2m1 K-major + ue8m0 g32 scales); no padding.
+-            pass
+         elif is_sm100_supported():
+             if self.use_flashinfer:
+-                # FlashInfer trtllm-gen FP4 kernel actual alignment:
+-                # intermediate: scale shuffle needs M%128==0 → intermediate%64==0
+-                # hidden: finalize kernel needs K%32==0, block quant needs K%32==0
+-                # Using 128 alignment (not 256) since 256 was overly conservative
+-                # and causes 60GB/GPU waste for models like K3 (384 intermediate).
+                 intermediate_size_per_partition_after_pad = round_up(
+-                    intermediate_size_per_partition, 128
++                    intermediate_size_per_partition, 256
+                 )
+-                hidden_size = round_up(hidden_size, 128)
++                hidden_size = round_up(hidden_size, 256)
+             else:
+                 intermediate_size_per_partition_after_pad = round_up(
+                     intermediate_size_per_partition, triton_kernels_padding_alignment
+                 )
+-        elif self._fi_kernel in ("cutlass_sm90", "cutlass_sm120"):
+-            # CUTLASS mixed-input GEMM dimensions must be % 128 == 0. The
+-            # kernels also expect ``fc1_expert_weights`` in halved
+-            # ``[up; gate]`` layout, which means the padding boundary must
+-            # fall on the gate / up split.
++        elif self._fi_kernel == "cutlass_sm90":
++            # cutlass mixed-input GEMM contraction dim K must be % 128 == 0
++            # (interleave factor for MXFP4 group_size=32 is 4). The kernel
++            # also expects ``fc1_expert_weights`` in halved ``[up; gate]``
++            # layout, which means the padding boundary must fall on the
++            # gate / up split.
+             #
+             # The mxfp4 weight loader (FusedMoE.weight_loader fast path) does
+             # a NAIVE copy of HF's ``[2*intermediate_size, hidden_packed]``
+@@ -432,21 +433,17 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
+             # buffer here would push the gate/up boundary, so HF's "up"
+             # rows would land in the buffer's "gate" half and vice versa.
+             # Marlin sidesteps this by not padding; we do the same and
+-            # rebuild a properly-padded buffer in the architecture-specific
+-            # CUTLASS post-load processor after the load completes.
++            # rebuild a properly-padded buffer in
++            # ``_process_weights_for_sm90_cutlass`` after the load completes.
+             self._padded_intermediate = round_up(intermediate_size_per_partition, 128)
+             self._padded_hidden = round_up(hidden_size, 128)
+             # create_weights below uses the *unpadded* sizes so the loader's
+             # naive-copy fast path is correct.
+             intermediate_size_per_partition_after_pad = intermediate_size_per_partition
+         elif _use_aiter:
+-            # Expert intermediate is padded to 128 or 256. On K3 (TP8) the 256
+-            # default costs +33% mem (3072/8=384 -> 512). K3 FlyDSL MoE works with
+-            # 128 padding, so relaxing to 128 saves that memory and lets the TP8
+-            # decode CUDA graph range grow from 20 to 120.
+-            _inter_align = 128 if _aiter_k3_opt else 256
++
+             intermediate_size_per_partition_after_pad = round_up(
+-                intermediate_size_per_partition, _inter_align
++                intermediate_size_per_partition, 256
+             )
+ 
+             hidden_size = round_up(hidden_size, 256)
+@@ -477,33 +474,27 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
+         set_weight_attrs(w13_weight, extra_weight_attrs)
+ 
+         w13_weight_scale = torch.nn.Parameter(
+-            torch.full(
+-                (
+-                    layer.num_local_experts,
+-                    2 * intermediate_size_per_partition_after_pad,
+-                    hidden_size // mxfp4_block,
+-                ),
+-                fill_value=_UE8M0_ONE,
++            torch.zeros(
++                layer.num_local_experts,
++                2 * intermediate_size_per_partition_after_pad,
++                hidden_size // mxfp4_block,
+                 dtype=scale_dtype,
+             ),
+             requires_grad=False,
+         )
+         layer.register_parameter("w13_weight_scale", w13_weight_scale)
+         set_weight_attrs(w13_weight_scale, extra_weight_attrs)
+-        w13_weight_scale.quant_method = "group"
+-
+-        create_bias = with_bias or not _is_hip
+-        if create_bias:
+-            w13_weight_bias = torch.nn.Parameter(
+-                torch.zeros(
+-                    layer.num_local_experts,
+-                    2 * intermediate_size_per_partition_after_pad,
+-                    dtype=torch.bfloat16,
+-                ),
+-                requires_grad=False,
+-            )
+-            layer.register_parameter("w13_weight_bias", w13_weight_bias)
+-            set_weight_attrs(w13_weight_bias, extra_weight_attrs)
++
++        w13_weight_bias = torch.nn.Parameter(
++            torch.zeros(
++                layer.num_local_experts,
++                2 * intermediate_size_per_partition_after_pad,
++                dtype=torch.bfloat16,
++            ),
++            requires_grad=False,
++        )
++        layer.register_parameter("w13_weight_bias", w13_weight_bias)
++        set_weight_attrs(w13_weight_bias, extra_weight_attrs)
+ 
+         # down_proj (row parallel)
+         w2_weight = torch.nn.Parameter(
+@@ -519,28 +510,29 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
+         set_weight_attrs(w2_weight, extra_weight_attrs)
+ 
+         w2_weight_scale = torch.nn.Parameter(
+-            torch.full(
+-                (
+-                    layer.num_local_experts,
+-                    hidden_size,
+-                    intermediate_size_per_partition_after_pad // mxfp4_block,
+-                ),
+-                fill_value=_UE8M0_ONE,
++            torch.zeros(
++                layer.num_local_experts,
++                hidden_size,
++                intermediate_size_per_partition_after_pad // mxfp4_block,
+                 dtype=scale_dtype,
+             ),
+             requires_grad=False,
+         )
+         layer.register_parameter("w2_weight_scale", w2_weight_scale)
+         set_weight_attrs(w2_weight_scale, extra_weight_attrs)
+-        w2_weight_scale.quant_method = "group"
+ 
+-        if create_bias:
+-            w2_weight_bias = torch.nn.Parameter(
+-                torch.zeros(layer.num_local_experts, hidden_size, dtype=torch.bfloat16),
+-                requires_grad=False,
++        w2_weight_bias = torch.nn.Parameter(
++            torch.zeros(layer.num_local_experts, hidden_size, dtype=torch.bfloat16),
++            requires_grad=False,
++        )
++        layer.register_parameter("w2_weight_bias", w2_weight_bias)
++        set_weight_attrs(w2_weight_bias, extra_weight_attrs)
++        if self.use_deepgemm_mxfp4:
++            self.workspace = torch.zeros(
++                (4 * 1024 * 1024,),
++                dtype=torch.uint8,
++                device=w2_weight_scale.device,
+             )
+-            layer.register_parameter("w2_weight_bias", w2_weight_bias)
+-            set_weight_attrs(w2_weight_bias, extra_weight_attrs)
+ 
+     def process_weights_after_loading(self, layer):
+         if self.use_marlin:
+@@ -552,116 +544,55 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
+                 prepare_moe_mxfp4_layer_for_marlin,
+             )
+ 
+-            if (
+-                not is_sm90_supported()
+-                and not is_sm100_supported()
+-                and not is_sm120_supported()
+-            ):
+-                raise RuntimeError("MXFP4 Marlin requires SM90+.")
++            if not is_sm90_supported() and not is_sm120_supported():
++                raise RuntimeError("MXFP4 Marlin requires SM90 or SM120.")
+             if not check_moe_marlin_supports_layer(layer, 32, allow_tile_padding=True):
+                 raise RuntimeError(
+                     "Current MXFP4 MoE layer is not supported by Marlin."
+                 )
+ 
+-            if self.moe_runner_config.gemm1_alpha is not None and getattr(
+-                self.moe_runner_config, "gate_up_interleaved", True
+-            ):
++            if self.moe_runner_config.gemm1_alpha is not None:
+                 deinterleave_moe_mxfp4_w13_for_marlin(layer)
+             prepare_moe_mxfp4_layer_for_marlin(layer)
+             layer._mxfp4_backend = "marlin"
+             return
+ 
+-        if self.use_deep_gemm:
+-            from deep_gemm import transform_sf_into_required_layout
+-
+-            # Packed fp4 (e2m1 x2 per byte) weights: DeepGEMM expects int8.
+-            layer.w13_weight.data = layer.w13_weight.data.view(torch.int8)
+-            layer.w2_weight.data = layer.w2_weight.data.view(torch.int8)
+-            # Checkpoint scales are uint8 e8m0 (biased exponents). DeepGEMM
+-            # SM100 needs them in packed-UE8M0 TMA-aligned MN-major layout.
+-            # Round-trip through fp32 is exact (values are powers of two).
+-            for scale_name, weight in (
+-                ("w13_weight_scale", layer.w13_weight),
+-                ("w2_weight_scale", layer.w2_weight),
+-            ):
+-                scale = getattr(layer, scale_name)
+-                num_experts, n, _ = scale.data.shape
+-                k = weight.shape[2] * 2
+-                scale_f32 = scale.data.view(torch.float8_e8m0fnu).to(torch.float32)
+-                scale.data = transform_sf_into_required_layout(
+-                    scale_f32,
+-                    mn=n,
+-                    k=k,
+-                    recipe=(1, 32),
+-                    num_groups=num_experts,
+-                    disable_ue8m0_cast=False,
+-                )
+-            if get_moe_a2a_backend().is_megamoe():
+-                # MegaMoE consumes the same transformed sf, plus its own
+-                # interleaved/UTCCP weight layout. K3 routes EVERY batch
+-                # through mega (the megamoe backend has no a2a fallback), so
+-                # the contig-layout originals are dead weight — repoint the
+-                # params at the mega tensors to reclaim ~1.9GB/layer/rank
+-                # (keeping both layouts OOMs: 92 layers double the experts).
+-                from deep_gemm import transform_weights_for_mega_moe
+-
+-                l1_pair, l2_pair = transform_weights_for_mega_moe(
+-                    (layer.w13_weight.data, layer.w13_weight_scale.data),
+-                    (layer.w2_weight.data, layer.w2_weight_scale.data),
+-                )
+-                layer.mega_l1_weights = l1_pair
+-                layer.mega_l2_weights = l2_pair
+-                layer.w13_weight.data = l1_pair[0]
+-                layer.w13_weight_scale.data = l1_pair[1]
+-                layer.w2_weight.data = l2_pair[0]
+-                layer.w2_weight_scale.data = l2_pair[1]
+-                layer._mega_moe_weights_built = True
+-            layer._mxfp4_backend = "deep_gemm"
+-            return
+-
+         if self._fi_kernel == "cutlass_sm90":
+             self._process_weights_for_sm90_cutlass(layer)
+             return
+-        if self._fi_kernel == "cutlass_sm120":
+-            self._process_weights_for_sm120_cutlass(layer)
+-            return
+         if self.use_flashinfer:
+-            # Per-expert buffers are local (create_weights uses num_local_experts);
+-            # the global self.num_experts here breaks EP>1. Mirrors the SM90 path.
+-            E = layer.num_local_experts
+-            _alpha = getattr(layer.moe_runner_config, "gemm1_alpha", None) or 1.702
+-            _limit = getattr(layer.moe_runner_config, "gemm1_clamp_limit", None) or 7.0
++            # TODO: these values are hardcoded for now, we need to get them from the model
+             layer.gemm1_alpha = Parameter(
+-                torch.tensor([_alpha] * E, dtype=torch.float32).cuda(),
++                torch.tensor([1.702] * self.num_experts, dtype=torch.float32).cuda(),
+                 requires_grad=False,
+             )
+             layer.gemm1_beta = Parameter(
+-                torch.tensor([1.0] * E, dtype=torch.float32).cuda(),
++                torch.tensor([1.0] * self.num_experts, dtype=torch.float32).cuda(),
+                 requires_grad=False,
+             )
+             layer.gemm1_clamp_limit = Parameter(
+-                torch.tensor([_limit] * E, dtype=torch.float32).cuda(),
++                torch.tensor([7.0] * self.num_experts, dtype=torch.float32).cuda(),
+                 requires_grad=False,
+             )
+             sf_block_size = 32  # mxfp4 block size
+ 
+             assert (
+                 layer.w13_weight.dim() == 3
+-                and layer.w13_weight.shape[0] == E
++                and layer.w13_weight.shape[0] == self.num_experts
+                 and layer.w13_weight.shape[1]
+                 == self.intermediate_size_per_partition * 2
+                 and layer.w13_weight.shape[2] == self.hidden_size // 2
+             )
+             assert (
+                 layer.w13_weight_scale.dim() == 3
+-                and layer.w13_weight_scale.shape[0] == E
++                and layer.w13_weight_scale.shape[0] == self.num_experts
+                 and layer.w13_weight_scale.shape[1]
+                 == self.intermediate_size_per_partition * 2
+                 and layer.w13_weight_scale.shape[2] == self.hidden_size // sf_block_size
+             )
+             assert (
+                 layer.w2_weight.dim() == 3
+-                and layer.w2_weight.shape[0] == E
++                and layer.w2_weight.shape[0] == self.num_experts
+                 and layer.w2_weight.shape[1] == self.hidden_size
+                 and layer.w2_weight.shape[2]
+                 == self.intermediate_size_per_partition // 2
+@@ -674,13 +605,13 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
+             )
+             assert (
+                 layer.w13_weight_bias.dim() == 2
+-                and layer.w13_weight_bias.shape[0] == E
++                and layer.w13_weight_bias.shape[0] == self.num_experts
+                 and layer.w13_weight_bias.shape[1]
+                 == self.intermediate_size_per_partition * 2
+             )
+             assert (
+                 layer.w2_weight_bias.dim() == 2
+-                and layer.w2_weight_bias.shape[0] == E
++                and layer.w2_weight_bias.shape[0] == self.num_experts
+                 and layer.w2_weight_bias.shape[1] == self.hidden_size
+             )
+ 
+@@ -709,26 +640,9 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
+                 new_shape = list(shape)
+                 return x.reshape(*new_shape)
+ 
+-            if getattr(layer.moe_runner_config, "gate_up_interleaved", True):
+-                w13_weight_scale = swap_every_two_rows(w13_weight_scale, -2)
+-                w13_weight = swap_every_two_rows(w13_weight, -2)
+-                w13_bias = swap_every_two_rows(w13_bias, -1)
+-            else:
+-                # Non-interleaved layout (e.g. K3 Latent MoE): first half = gate
+-                # (w1), second half = up (w3). The trtllm-gen fused gated-act
+-                # epilogue wants rows interleaved as (up_i, gate_i) PAIRS -
+-                # the layout get_reorder_rows_for_gated_act_gemm_row_indices
+-                # produces from [linear; gate] halves, and what the
+-                # interleaved branch above arrives at via swap_every_two_rows.
+-                # A plain halves swap keeps rows blocked and pairs up_i with
+-                # up_{i+1}, which scrambles the gated activation.
+-                half = w13_weight.shape[-2] // 2
+-                pair_idx = torch.empty(2 * half, dtype=torch.long)
+-                pair_idx[0::2] = torch.arange(half) + half  # up (w3)
+-                pair_idx[1::2] = torch.arange(half)  # gate (w1)
+-                w13_weight = w13_weight[..., pair_idx, :].contiguous()
+-                w13_weight_scale = w13_weight_scale[..., pair_idx, :].contiguous()
+-                w13_bias = w13_bias[..., pair_idx].contiguous()
++            w13_weight_scale = swap_every_two_rows(w13_weight_scale, -2)
++            w13_weight = swap_every_two_rows(w13_weight, -2)
++            w13_bias = swap_every_two_rows(w13_bias, -1)
+ 
+             # Shuffle weights and scaling factors for transposed mma output
+             gemm1_weights_mxfp4_shuffled = []
+@@ -766,7 +680,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
+                 epilogue_tile_m,
+             )
+ 
+-            for i in range(E):
++            for i in range(self.num_experts):
+                 gemm1_weights_mxfp4_shuffled.append(
+                     w13_weight[i]
+                     .view(torch.uint8)[w13_weight_permute_indices]
+@@ -807,7 +721,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
+             w13_weight_scale = (
+                 torch.stack(gemm1_scales_mxfp4_shuffled)
+                 .reshape(
+-                    E,
++                    self.num_experts,
+                     2 * self.intermediate_size_per_partition,
+                     self.hidden_size // sf_block_size,
+                 )
+@@ -818,7 +732,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
+             w2_weight_scale = (
+                 torch.stack(gemm2_scales_mxfp4_shuffled)
+                 .reshape(
+-                    E,
++                    self.num_experts,
+                     self.hidden_size,
+                     self.intermediate_size_per_partition // sf_block_size,
+                 )
+@@ -830,57 +744,80 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
+             layer.w2_weight = Parameter(w2_weight, requires_grad=False)
+             layer.w2_weight_scale = Parameter(w2_weight_scale, requires_grad=False)
+             layer.w13_weight_bias = Parameter(
+-                torch.stack(gemm1_bias_shuffled).reshape(E, -1),
++                torch.stack(gemm1_bias_shuffled).reshape(self.num_experts, -1),
+                 requires_grad=False,
+             )
+             layer.w2_weight_bias = Parameter(
+-                torch.stack(gemm2_bias_shuffled).reshape(E, -1),
++                torch.stack(gemm2_bias_shuffled).reshape(self.num_experts, -1),
+                 requires_grad=False,
+             )
+             return
++        if self.use_deepgemm_mxfp4:
++            from sglang.srt.layers.quantization.mxfp4_tensor import swizzle_sf_triton
++
++            if not hasattr(torch, "float4_e2m1fn_x2"):
++                raise RuntimeError(
++                    "DeepGEMM MXFP4 requires torch.float4_e2m1fn_x2 support."
++                )
++
++            layer.w13_weight_scale = Parameter(
++                torch.stack(
++                    [
++                        swizzle_sf_triton(scale.view(torch.uint8))
++                        for scale in layer.w13_weight_scale.data
++                    ]
++                ).view(torch.float8_e8m0fnu),
++                requires_grad=False,
++            )
++            layer.w2_weight_scale = Parameter(
++                torch.stack(
++                    [
++                        swizzle_sf_triton(scale.view(torch.uint8))
++                        for scale in layer.w2_weight_scale.data
++                    ]
++                ).view(torch.float8_e8m0fnu),
++                requires_grad=False,
++            )
++            layer.w13_weight = Parameter(
++                layer.w13_weight.data.view(torch.float4_e2m1fn_x2),
++                requires_grad=False,
++            )
++            layer.w2_weight = Parameter(
++                layer.w2_weight.data.view(torch.float4_e2m1fn_x2),
++                requires_grad=False,
++            )
++            layer.dispatcher.set_quant_config({"use_mxfp8_for_sf": True})
++            return
+         if _use_aiter:
+-            if getattr(layer, "w13_weight_bias", None) is not None:
++            if layer.w13_weight_bias is not None:
+                 layer.w13_weight_bias.data = layer.w13_weight_bias.data.to(
+                     torch.float32
+                 )
+-            if getattr(layer, "w2_weight_bias", None) is not None:
++            if layer.w2_weight_bias is not None:
+                 layer.w2_weight_bias.data = layer.w2_weight_bias.data.to(torch.float32)
+ 
+             e, n, k = layer.w13_weight.shape
+-            gate_up_interleaved = getattr(
+-                layer.moe_runner_config, "gate_up_interleaved", True
++            layer.w13_weight.view(torch.uint8).copy_(
++                layer.w13_weight.data.view(torch.uint8)
++                .view(e, n // 2, 2, k)
++                .permute(0, 2, 1, 3)
++                .contiguous()
++                .view(e, n, k)
+             )
+-
+-            if gate_up_interleaved:
+-                layer.w13_weight.view(torch.uint8).copy_(
+-                    layer.w13_weight.data.view(torch.uint8)
+-                    .view(e, n // 2, 2, k)
+-                    .permute(0, 2, 1, 3)
+-                    .contiguous()
+-                    .view(e, n, k)
+-                )
+-                layer.w13_weight_scale.data = (
+-                    layer.w13_weight_scale.data.view(e, n // 2, 2, -1)
+-                    .permute(0, 2, 1, 3)
+-                    .contiguous()
+-                    .view(e, n, -1)
+-                )
+-                if getattr(layer, "w13_weight_bias", None) is not None:
+-                    layer.w13_weight_bias.data = (
+-                        layer.w13_weight_bias.data.view(-1, n // 2, 2)
+-                        .permute(0, 2, 1)
+-                        .contiguous()
+-                        .view(-1, n)
+-                    )
+-
+-            k3_situ_a8w4 = (
+-                os.environ.get("AITER_SITUV2_A8W4", "0") == "1"
+-                and getattr(layer.moe_runner_config, "activation", None) == "situ"
++            layer.w13_weight_scale.data = (
++                layer.w13_weight_scale.data.view(e, n // 2, 2, -1)
++                .permute(0, 2, 1, 3)
++                .contiguous()
++                .view(e, n, -1)
+             )
+-            use_aiter_gu_interleave = k3_situ_a8w4 or (
+-                envs.SGLANG_USE_AITER_MOE_GU_ITLV.get() and gate_up_interleaved
++            layer.w13_weight_bias.data = (
++                layer.w13_weight_bias.data.view(-1, n // 2, 2)
++                .permute(0, 2, 1)
++                .contiguous()
++                .view(-1, n)
+             )
+-            if use_aiter_gu_interleave:
++
++            if envs.SGLANG_USE_AITER_MOE_GU_ITLV.get():
+                 layer.w13_weight.data = shuffle_weight_a16w4(layer.w13_weight, 16, True)
+                 shuffled_w13_scale = shuffle_scale_a16w4(
+                     layer.w13_weight_scale.view(-1, layer.w13_weight_scale.shape[-1]),
+@@ -983,6 +920,29 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
+                     layer.w2_weight_bias = Parameter(
+                         layer.w2_weight_bias.float(), requires_grad=False
+                     )
++                return
++            # Fallback if the TP-sharded layer cannot be AMX-packed
++            from sglang.srt.layers.quantization.mxfp4_tensor import MXFP4QuantizeUtil
++
++            w13_weight = MXFP4QuantizeUtil.dequantize(
++                quantized_data=layer.w13_weight,
++                dtype=torch.bfloat16,
++                scale=layer.w13_weight_scale,
++                block_sizes=[32],
++            )
++            w2_weight = MXFP4QuantizeUtil.dequantize(
++                quantized_data=layer.w2_weight,
++                dtype=torch.bfloat16,
++                scale=layer.w2_weight_scale,
++                block_sizes=[32],
++            )
++            del layer.w13_weight
++            del layer.w2_weight
++            del layer.w13_weight_scale
++            del layer.w2_weight_scale
++            layer.w13_weight = Parameter(w13_weight, requires_grad=False)
++            layer.w2_weight = Parameter(w2_weight, requires_grad=False)
++
+             return
+         else:
+             from triton_kernels.numerics_details.mxfp import upcast_from_mxfp
+@@ -1046,18 +1006,11 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
+         # half along its row dim (N) from N_un to N_pad with zeros, and along
+         # its last dim (K) from K_un (or K_un / sf_block_size) to K_pad.
+ 
+-        _interleaved = getattr(layer.moe_runner_config, "gate_up_interleaved", True)
+-
+         def _stack_up_gate_w13(unpadded_w13, last_pad, last_un):
+             # unpadded_w13: [E, 2*N_un, last_un]
+             # Returns: [E, 2*N_pad, last_pad] in [up_padded; gate_padded] order.
+-            if _interleaved:
+-                gate_rows = unpadded_w13[:, 0::2, :]  # [E, N_un, last_un]
+-                up_rows = unpadded_w13[:, 1::2, :]  # [E, N_un, last_un]
+-            else:
+-                # Non-interleaved: first half=gate, second half=up
+-                gate_rows = unpadded_w13[:, :N_un, :]
+-                up_rows = unpadded_w13[:, N_un:, :]
++            gate_rows = unpadded_w13[:, 0::2, :]  # [E, N_un, last_un]
++            up_rows = unpadded_w13[:, 1::2, :]  # [E, N_un, last_un]
+             out = torch.zeros(
+                 E, 2 * N_pad, last_pad, dtype=unpadded_w13.dtype, device=device
+             )
+@@ -1076,12 +1029,8 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
+             K_un // sf_block_size,
+         )
+         # Bias: same de-interleave on dim=-1.
+-        if _interleaved:
+-            w13_bias_gate = layer.w13_weight_bias.data[:, 0::2]  # [E, N_un]
+-            w13_bias_up = layer.w13_weight_bias.data[:, 1::2]  # [E, N_un]
+-        else:
+-            w13_bias_gate = layer.w13_weight_bias.data[:, :N_un]
+-            w13_bias_up = layer.w13_weight_bias.data[:, N_un:]
++        w13_bias_gate = layer.w13_weight_bias.data[:, 0::2]  # [E, N_un]
++        w13_bias_up = layer.w13_weight_bias.data[:, 1::2]  # [E, N_un]
+         w13_bias_padded = torch.zeros(E, 2 * N_pad, dtype=bias_dtype, device=device)
+         w13_bias_padded[:, :N_un] = w13_bias_up
+         w13_bias_padded[:, N_pad : N_pad + N_un] = w13_bias_gate
+@@ -1103,11 +1052,9 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
+         w2_bias_padded = torch.zeros(E, K_pad, dtype=bias_dtype, device=device)
+         w2_bias_padded[:, :K_un] = layer.w2_weight_bias.data
+ 
+-        # ---- Per-expert SwiGLU scalars (read from runner config, fallback to GPT-OSS defaults)
+-        _sm90_alpha = getattr(layer.moe_runner_config, "gemm1_alpha", None) or 1.702
+-        _sm90_limit = getattr(layer.moe_runner_config, "gemm1_clamp_limit", None) or 7.0
++        # ---- Per-expert SwiGLU scalars (GPT-OSS defaults) ------------------
+         layer.swiglu_alpha = Parameter(
+-            torch.full((E,), _sm90_alpha, dtype=torch.float32, device=device),
++            torch.full((E,), 1.702, dtype=torch.float32, device=device),
+             requires_grad=False,
+         )
+         layer.swiglu_beta = Parameter(
+@@ -1115,7 +1062,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
+             requires_grad=False,
+         )
+         layer.swiglu_limit = Parameter(
+-            torch.full((E,), _sm90_limit, dtype=torch.float32, device=device),
++            torch.full((E,), 7.0, dtype=torch.float32, device=device),
+             requires_grad=False,
+         )
+ 
+@@ -1147,99 +1094,6 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
+ 
+         torch.cuda.empty_cache()
+ 
+-    def _process_weights_for_sm120_cutlass(self, layer):
+-        """Prepare GPT-OSS MXFP4 experts for FlashInfer CUTLASS on SM120.
+-
+-        GPT-OSS stores gate/up rows pair-wise as
+-        ``[gate_0, up_0, gate_1, up_1, ...]``. FlashInfer's fused MoE consumes
+-        two contiguous halves in ``[up; gate]`` order. Build that layout after
+-        checkpoint loading so padding cannot move the split, pad both GEMMs to
+-        CUTLASS's 128-element alignment, and swizzle the native E8M0 scales for
+-        the SM120 MXFP8-by-MXFP4 kernels. Packed FP4 weight bytes themselves do
+-        not need an SM120 permutation.
+-        """
+-        from flashinfer import block_scale_interleave
+-
+-        sf_block_size = 32
+-        N_un = layer.w13_weight.shape[1] // 2
+-        K_un = layer.w13_weight.shape[2] * 2
+-        N_pad = self._padded_intermediate
+-        K_pad = self._padded_hidden
+-        E = layer.num_local_experts
+-        device = layer.w13_weight.device
+-
+-        def _stack_up_gate_w13(unpadded, last_pad, last_un):
+-            gate_rows = unpadded[:, 0::2, :]
+-            up_rows = unpadded[:, 1::2, :]
+-            out = torch.zeros(
+-                E, 2 * N_pad, last_pad, dtype=unpadded.dtype, device=device
+-            )
+-            out[:, :N_un, :last_un] = up_rows
+-            out[:, N_pad : N_pad + N_un, :last_un] = gate_rows
+-            return out
+-
+-        w13_padded = _stack_up_gate_w13(layer.w13_weight.data, K_pad // 2, K_un // 2)
+-        w13_scale_padded = _stack_up_gate_w13(
+-            layer.w13_weight_scale.data,
+-            K_pad // sf_block_size,
+-            K_un // sf_block_size,
+-        )
+-
+-        bias_dtype = layer.w13_weight_bias.dtype
+-        w13_bias_padded = torch.zeros(E, 2 * N_pad, dtype=bias_dtype, device=device)
+-        w13_bias_padded[:, :N_un] = layer.w13_weight_bias.data[:, 1::2]
+-        w13_bias_padded[:, N_pad : N_pad + N_un] = layer.w13_weight_bias.data[:, 0::2]
+-
+-        def _pad_w2_3d(unpadded, last_pad, last_un):
+-            out = torch.zeros(E, K_pad, last_pad, dtype=unpadded.dtype, device=device)
+-            out[:, :K_un, :last_un] = unpadded[:, :K_un, :]
+-            return out
+-
+-        w2_padded = _pad_w2_3d(layer.w2_weight.data, N_pad // 2, N_un // 2)
+-        w2_scale_padded = _pad_w2_3d(
+-            layer.w2_weight_scale.data,
+-            N_pad // sf_block_size,
+-            N_un // sf_block_size,
+-        )
+-        w2_bias_padded = torch.zeros(E, K_pad, dtype=bias_dtype, device=device)
+-        w2_bias_padded[:, :K_un] = layer.w2_weight_bias.data
+-
+-        w13_scale_interleaved = block_scale_interleave(w13_scale_padded)
+-        w2_scale_interleaved = block_scale_interleave(w2_scale_padded)
+-
+-        layer.w13_weight = Parameter(w13_padded, requires_grad=False)
+-        layer.w2_weight = Parameter(w2_padded, requires_grad=False)
+-        layer.w13_weight_scale = Parameter(
+-            w13_scale_interleaved.reshape_as(w13_scale_padded),
+-            requires_grad=False,
+-        )
+-        layer.w2_weight_scale = Parameter(
+-            w2_scale_interleaved.reshape_as(w2_scale_padded),
+-            requires_grad=False,
+-        )
+-        layer.w13_weight_bias = Parameter(w13_bias_padded, requires_grad=False)
+-        layer.w2_weight_bias = Parameter(w2_bias_padded, requires_grad=False)
+-
+-        layer.swiglu_alpha = Parameter(
+-            torch.full((E,), 1.702, dtype=torch.float32, device=device),
+-            requires_grad=False,
+-        )
+-        layer.swiglu_beta = Parameter(
+-            torch.ones(E, dtype=torch.float32, device=device),
+-            requires_grad=False,
+-        )
+-        layer.swiglu_limit = Parameter(
+-            torch.full((E,), 7.0, dtype=torch.float32, device=device),
+-            requires_grad=False,
+-        )
+-        # The MXFP4 ABI uses a neutral global weight scale for each GEMM.
+-        layer.mxfp4_weight_global_scale = Parameter(
+-            torch.ones(E, dtype=torch.float32, device=device),
+-            requires_grad=False,
+-        )
+-        layer._mxfp4_backend = "flashinfer_cutlass_sm120"
+-        torch.cuda.empty_cache()
+-
+     def create_moe_runner(
+         self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig
+     ):
+@@ -1255,23 +1109,21 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
+                 moe_runner_backend = MoeRunnerBackend.TRITON
+ 
+         if moe_runner_backend.is_aiter():
+-            # MXFP4 hard-codes Swiglu in the AITER kernel path, so the
+-            # checkpoint's "silu" has to be translated. K3's SiTU is the one
+-            # activation the kernel selects on its own -- leave it alone.
+-            aiter_config = moe_runner_config
+-            if aiter_config.activation != "situ":
+-                aiter_config = replace(aiter_config, activation="swiglu")
+-            self.runner = MoeRunner(moe_runner_backend, aiter_config)
++            # MXFP4 hard-codes Swiglu in the AITER kernel path.
++            self.runner = MoeRunner(
++                moe_runner_backend, replace(moe_runner_config, activation="swiglu")
++            )
++        elif moe_runner_backend.is_deepgemm_mxfp4():
++            self.runner = MoeRunner(moe_runner_backend, moe_runner_config)
+         elif (
+             moe_runner_backend.is_triton_kernels()
+             or moe_runner_backend.is_triton()
+             or moe_runner_backend.is_marlin()
+-            or moe_runner_backend.is_deep_gemm()
+         ):
+             self.runner = MoeRunner(moe_runner_backend, moe_runner_config)
+-        elif moe_runner_backend.is_flashinfer_mxfp4() and self._fi_kernel in (
+-            "cutlass_sm90",
+-            "cutlass_sm120",
++        elif (
++            moe_runner_backend.is_flashinfer_mxfp4()
++            and self._fi_kernel == "cutlass_sm90"
+         ):
+             # Register the fused func at runner construction so the FusedOpPool
+             # lookup at `MoeRunner.__init__` finds it.
+@@ -1310,52 +1162,39 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
+         )
+         return self.runner.run(dispatch_output, quant_info)
+ 
+-    def _apply_marlin(self, layer, dispatch_output):
+-        """MXFP4 x BF16 MoE via the Marlin runner. The quant_info (incl. the
+-        dispatcher's EP mapping) is shared with
+-        :class:`~sglang.srt.layers.quantization.mxfp4_marlin_moe.Mxfp4MarlinMoEMethod`;
+-        only the input padding is local (``hidden_size`` is pre-rounded to the
+-        Marlin-padded width at create_weights)."""
+-        from sglang.srt.layers.quantization.mxfp4_marlin_moe import (
+-            build_marlin_moe_quant_info,
+-        )
+-
+-        x = dispatch_output.hidden_states
+-        if x.shape[-1] == self.hidden_size:
+-            x_padded = x
+-        else:
+-            x_padded = torch.nn.functional.pad(
+-                x, (0, self.hidden_pad), mode="constant", value=0.0
++    def apply_deepep_ll(
++        self,
++        layer: DeepEPMoE,
++        dispatch_output: DeepEPLLDispatchOutput,
++    ) -> torch.Tensor:
++        """Apply the DeepEP low-latency MXFP4 expert-parallel implementation."""
++        if not self.use_deepgemm_mxfp4:
++            raise RuntimeError(
++                "apply_deepep_ll is only valid for deep_gemm_mxfp4."
+             )
+-        quant_info = build_marlin_moe_quant_info(layer)
+-        return self.runner.run(
+-            dispatch_output._replace(hidden_states=x_padded), quant_info
+-        )
+-
+-    def _apply_sm120_cutlass(self, layer, dispatch_output):
+-        """SM120 GPT-OSS MXFP8 x MXFP4 MoE via FlashInfer CUTLASS."""
+-        from sglang.srt.layers.moe.moe_runner.flashinfer_cutlass import (
+-            FlashInferCutlassMxfp4MoeQuantInfo,
++        from sglang.srt.layers.moe.deep_gemm_mxfp4_moe import (
++            deep_gemm_mxfp4_moe_deepep_ll,
+         )
+ 
+-        quant_info = FlashInferCutlassMxfp4MoeQuantInfo(
+-            w13_weight=layer.w13_weight,
+-            w2_weight=layer.w2_weight,
+-            w13_weight_scale=layer.w13_weight_scale,
+-            w2_weight_scale=layer.w2_weight_scale,
+-            mxfp4_weight_global_scale=layer.mxfp4_weight_global_scale,
+-            w13_bias=layer.w13_weight_bias,
+-            w2_bias=layer.w2_weight_bias,
+-            swiglu_alpha=layer.swiglu_alpha,
+-            swiglu_beta=layer.swiglu_beta,
+-            swiglu_limit=layer.swiglu_limit,
+-            moe_tp_size=layer.moe_tp_size,
+-            moe_tp_rank=layer.moe_tp_rank,
+-            moe_ep_size=layer.moe_ep_size,
+-            moe_ep_rank=layer.moe_ep_rank,
+-            padded_hidden=self._padded_hidden,
++        (
++            hidden_states,
++            hidden_states_scale,
++            _topk_ids,
++            _topk_weights,
++            masked_m,
++            expected_m,
++        ) = dispatch_output
++        return deep_gemm_mxfp4_moe_deepep_ll(
++            hidden_states,
++            hidden_states_scale,
++            layer.w13_weight,
++            layer.w13_weight_scale,
++            layer.w2_weight,
++            layer.w2_weight_scale,
++            masked_m,
++            expected_m,
++            self.workspace,
+         )
+-        return self.runner.run(dispatch_output, quant_info)
+ 
+     def apply(
+         self,
+@@ -1366,24 +1205,6 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
+         from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
+         from sglang.srt.layers.moe.topk import TopKOutputChecker
+ 
+-        if self.use_deep_gemm:
+-            # Handles standard AND deepep_ll/deepep_normal dispatch formats via
+-            # the runner's registered pre/post-permute functions. Must run
+-            # before the `.topk_output` unpack below: deepep dispatch outputs
+-            # carry topk_ids/topk_weights directly and have no `.topk_output`.
+-            from sglang.srt.layers.moe.moe_runner.deep_gemm import DeepGemmMoeQuantInfo
+-
+-            quant_info = DeepGemmMoeQuantInfo(
+-                w13_weight=layer.w13_weight,
+-                w2_weight=layer.w2_weight,
+-                use_fp8=True,
+-                w13_scale=layer.w13_weight_scale,
+-                w2_scale=layer.w2_weight_scale,
+-                block_shape=[128, 128],
+-                is_fp4_experts=True,
+-            )
+-            return self.runner.run(dispatch_output, quant_info)
+-
+         x = dispatch_output.hidden_states
+         topk_output = dispatch_output.topk_output
+         if _is_cpu:
+@@ -1426,20 +1247,35 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
+ 
+         if self.use_marlin:
+             assert TopKOutputChecker.format_is_standard(topk_output)
+-            return self._apply_marlin(layer, dispatch_output)
++            if x.shape[-1] == self.hidden_size:
++                x_padded = x
++            else:
++                x_padded = torch.nn.functional.pad(
++                    x, (0, self.hidden_pad), mode="constant", value=0.0
++                )
++            quant_info = MarlinMoeQuantInfo(
++                w13_qweight=layer.w13_weight,
++                w2_qweight=layer.w2_weight,
++                w13_scales=layer.w13_weight_scale,
++                w2_scales=layer.w2_weight_scale,
++                w13_g_idx_sort_indices=None,
++                w2_g_idx_sort_indices=None,
++                weight_bits=4,
++                is_k_full=True,
++                w13_bias=getattr(layer, "w13_weight_bias", None),
++                w2_bias=getattr(layer, "w2_weight_bias", None),
++            )
++            return self.runner.run(
++                dispatch_output._replace(hidden_states=x_padded), quant_info
++            )
+ 
+         if self._fi_kernel == "cutlass_sm90":
+             return self._apply_sm90_cutlass(layer, dispatch_output)
+-        if self._fi_kernel == "cutlass_sm120":
+-            return self._apply_sm120_cutlass(layer, dispatch_output)
+         if self.use_flashinfer:
+             # When bf16 mode is enabled, we don't need to quantize the input,
+             # TRT-LLM automatically handles quantization in the kernel implementation and pipelines it with GEMM operations,
+             # which can theoretically improve performance
+             origin_hidden_states_dim = x.shape[-1]
+-            # Filled by the staged K3 route+pack+quant fusion below; the pack
+-            # site further down falls back to PackTopkIds when it is None.
+-            prepared_packed_topk = None
+             if self.flashinfer_mxfp4_moe_precision == "bf16":
+                 assert x.dtype == torch.bfloat16
+                 x_quant = x
+@@ -1454,200 +1290,25 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
+                         value=0.0,
+                     )
+             elif self.flashinfer_mxfp4_moe_precision == "default":
+-                if x.shape[-1] == self.hidden_size:
+-                    if x.dim() > 2:
+-                        x = x.view(-1, x.shape[-1])
+-                    # K3 staged fusion (route_quant_handoff): the routing
+-                    # dispatch already quantized these rows and packed the
+-                    # topk ids in the fused route launch — consume both and
+-                    # skip the two standalone kernels. Identity-verified;
+-                    # a miss runs the unfused chain below.
+-                    from sglang.srt.layers.moe import route_quant_handoff
+-
+-                    prepared = route_quant_handoff.take(x)
+-                    if prepared is not None:
+-                        prepared_packed_topk, x_quant, x_scale = prepared
+-                        x_scale = x_scale.view(torch.float8_e4m3fn)
+-                    else:
+-                        from sglang.kernels.ops.quantization.per_token_group_quant import (
+-                            per_token_group_quant,
+-                        )
+-
+-                        x_quant, x_scale = per_token_group_quant(
+-                            x, group_size=32, scale_ue8m0=True
+-                        )
+-                        x_scale = x_scale.view(torch.float8_e4m3fn)
+-                else:
+-                    from sglang.srt.layers.quantization.fp8_utils import (
+-                        flashinfer_mxfp8_quantize,
+-                    )
+-
+-                    x_quant, x_scale = flashinfer_mxfp8_quantize(
+-                        x, False, alignment=self.hidden_size
+-                    )
+-                    x_scale = x_scale.view(torch.float8_e4m3fn).reshape(
+-                        *x.shape[:-1], -1
+-                    )
++                x_quant, x_scale = mxfp8_quantize(x, False, alignment=self.hidden_size)
++                x_scale = x_scale.view(torch.float8_e4m3fn).reshape(*x.shape[:-1], -1)
+             else:
+                 raise NotImplementedError()
+ 
+             assert x_quant.shape[-1] == self.hidden_size
+-            is_standard = TopKOutputChecker.format_is_standard(topk_output)
+-            # The situ path accepts precomputed (standard) routing; the
+-            # public path below is logits-only.
+-            assert is_standard or TopKOutputChecker.format_is_bypassed(
+-                topk_output
+-            ), f"unsupported topk format: {topk_output.format}"
+-            if is_standard:
+-                assert (
+-                    self.moe_runner_config.activation == "situ"
+-                ), "standard topk output only wired for the situ path"
+-                top_k = topk_output.topk_ids.shape[1]
+-                router_logits = None
+-            else:
+-                top_k = topk_output.topk_config.top_k
+-                router_logits = topk_output.router_logits
+-
+-            num_tokens = x_quant.shape[0]
+-            hidden_size = origin_hidden_states_dim
+-            # The K3 fused-front path publishes its [latent | shared] buffer
+-            # slice as the output destination (zero_copy_context); writing
+-            # the finalize output there directly skips this allocation and
+-            # the copy_ back in _forward_fused. The slice lives in the same
+-            # symmetric buffer the caller all-reduces.
+-            symm_output = zero_copy_context.get_moe_output_spec(
+-                torch.Size((num_tokens, hidden_size)),
+-                torch.bfloat16,
+-                x_quant.device,
+-            )
+-            if symm_output is None:
+-                with use_symmetric_memory(
+-                    get_tp_group(), disabled=not is_allocation_symmetric()
+-                ):
+-                    symm_output = torch.empty(
+-                        num_tokens,
+-                        hidden_size,
+-                        dtype=torch.bfloat16,
+-                        device=x_quant.device,
+-                    )
+-
+-            if self.moe_runner_config.activation == "situ":
+-                # SiTU is only in the private trtllm-gen cubin pool (the
+-                # public artifact bakes swiglu into the fused-act cubins and
+-                # silently computes the wrong activation). Routing must also
+-                # be noaux_tc (sigmoid + correction bias, DeepSeekV3 method),
+-                # not the renormalize-softmax default below.
+-                from sglang.kernels.ops.moe import trtllm_gen_moe as situ_moe
++            assert TopKOutputChecker.format_is_bypassed(topk_output)
+ 
+-                if not situ_moe.available():
+-                    raise RuntimeError(
+-                        "activation='situ' with the flashinfer_mxfp4 runner "
+-                        "needs the SiTU cubin pool: set "
+-                        "SGLANG_TRTLLM_GEN_MOE_CUBIN_POOL (see "
+-                        "sglang/kernels/ops/moe/trtllm_gen_moe.py)."
+-                    )
+-                # EP is cubin-internal: each rank computes its local expert slice
+-                # [offset, +num_local) and the caller all-reduces. ep=1 -> TP path.
+-                local_expert_offset = layer.moe_ep_rank * layer.num_local_experts
+-                if TopKOutputChecker.format_is_standard(topk_output):
+-                    # Precomputed routing (radix router upstream): skip the
+-                    # in-op routing kernels entirely. At small T the in-op
+-                    # single-CTA routing costs ~22 us/layer vs ~6 us for the
+-                    # external radix router.
+-                    if prepared_packed_topk is not None:
+-                        packed_topk = prepared_packed_topk
+-                    else:
+-                        from sglang.kernels.ops.moe.pack_topk_ids import PackTopkIds
+-
+-                        packed_topk = PackTopkIds.execute(
+-                            topk_output.topk_ids, topk_output.topk_weights
+-                        )
+-                    # Deferred finalize (K3 forward_deferred_finalize): return
+-                    # the finalize inputs instead of the finalized output.
+-                    from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
+-                        _deferred_finalize_enabled,
+-                    )
++            top_k = topk_output.topk_config.top_k
++            router_logits = topk_output.router_logits
+ 
+-                    defer_finalize = _deferred_finalize_enabled.get()
+-                    result = situ_moe.trtllm_fp4_block_scale_routed_moe(
+-                        packed_topk_ids=packed_topk,
+-                        hidden_states=x_quant,
+-                        hidden_states_scale=x_scale,
+-                        gemm1_weights=layer.w13_weight,
+-                        gemm1_weights_scale=layer.w13_weight_scale,
+-                        gemm1_alpha=layer.gemm1_alpha,
+-                        # SiTuGlu: gatedActBeta is the linear-half tanh
+-                        # clip; K3 stores it in gemm1_clamp_limit.
+-                        gemm1_beta=layer.gemm1_clamp_limit,
+-                        gemm2_weights=layer.w2_weight,
+-                        gemm2_weights_scale=layer.w2_weight_scale,
+-                        output1_scale_scalar=None,
+-                        output1_scale_gate_scalar=None,
+-                        output2_scale_scalar=None,
+-                        num_experts=layer.num_experts,
+-                        top_k=packed_topk.shape[1],
+-                        intermediate_size=self.intermediate_size_per_partition,
+-                        activation_type=situ_moe.ACTIVATION_SITU,
+-                        local_expert_offset=local_expert_offset,
+-                        local_num_experts=layer.num_local_experts,
+-                        output=symm_output,
+-                        do_finalize=not defer_finalize,
+-                    )
+-                    if defer_finalize:
+-                        from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
+-                            FlashInferTrtllmDeferredFinalizeOutput,
+-                        )
+-
+-                        gemm2_out, topk_weights, expanded_idx = result
+-                        result = FlashInferTrtllmDeferredFinalizeOutput(
+-                            gemm2_out=gemm2_out,
+-                            expert_weights=topk_weights,
+-                            expanded_idx_to_permuted_idx=expanded_idx,
+-                            top_k=packed_topk.shape[1],
+-                        )
+-                    return StandardCombineInput(hidden_states=result)
+-
+-                # Bypassed topk: route from logits inside the op.
+-                correction_bias = topk_output.topk_config.correction_bias
+-                bias_bf16 = getattr(layer, "_situ_routing_bias_bf16", None)
+-                if bias_bf16 is None and correction_bias is not None:
+-                    bias_bf16 = correction_bias.to(torch.bfloat16)
+-                    layer._situ_routing_bias_bf16 = bias_bf16
+-                situ_moe.trtllm_fp4_block_scale_moe(
+-                    # router_logits is a row-strided slice of the K3 fused
+-                    # front GEMM output; the FFI reads it as dense.
+-                    routing_logits=router_logits.to(torch.bfloat16).contiguous(),
+-                    routing_bias=bias_bf16,
+-                    hidden_states=x_quant,
+-                    hidden_states_scale=x_scale,
+-                    gemm1_weights=layer.w13_weight,
+-                    gemm1_weights_scale=layer.w13_weight_scale,
+-                    gemm1_alpha=layer.gemm1_alpha,
+-                    # SiTuGlu: gatedActBeta is the linear-half tanh clip;
+-                    # K3 stores it in gemm1_clamp_limit (situ_linear_beta).
+-                    gemm1_beta=layer.gemm1_clamp_limit,
+-                    gemm2_weights=layer.w2_weight,
+-                    gemm2_weights_scale=layer.w2_weight_scale,
+-                    output1_scale_scalar=None,
+-                    output1_scale_gate_scalar=None,
+-                    output2_scale_scalar=None,
+-                    num_experts=layer.num_experts,
+-                    top_k=top_k,
+-                    n_group=topk_output.topk_config.num_expert_group,
+-                    topk_group=topk_output.topk_config.topk_group,
+-                    intermediate_size=self.intermediate_size_per_partition,
+-                    routed_scaling_factor=(
+-                        topk_output.topk_config.routed_scaling_factor or 1.0
+-                    ),
+-                    routing_method_type=situ_moe.ROUTING_DEEPSEEK_V3,
+-                    activation_type=situ_moe.ACTIVATION_SITU,
+-                    norm_topk_prob=topk_output.topk_config.renormalize,
+-                    local_expert_offset=local_expert_offset,
+-                    local_num_experts=layer.num_local_experts,
+-                    output=symm_output,
++            with use_symmetric_memory(
++                get_tp_group(), disabled=not is_allocation_symmetric()
++            ):
++                num_tokens = x_quant.shape[0]
++                hidden_size = origin_hidden_states_dim
++                symm_output = torch.empty(
++                    num_tokens, hidden_size, dtype=torch.bfloat16, device=x_quant.device
+                 )
+-                return StandardCombineInput(hidden_states=symm_output)
+-
+             trtllm_gen_output = trtllm_fp4_block_scale_moe(
+                 router_logits.to(torch.bfloat16),
+                 None,  # routing_bias
+@@ -1715,23 +1376,22 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
+                 quant_type=AiterQuantType.PER_1X32,
+                 w13_scale=layer.w13_weight_scale,
+                 w2_scale=layer.w2_weight_scale,
+-                b13=layer.w13_weight_bias if self.with_bias else None,
+-                b2=layer.w2_weight_bias if self.with_bias else None,
++                b13=layer.w13_weight_bias,
++                b2=layer.w2_weight_bias,
+                 expert_mask=layer.dispatcher.expert_mask_gpu,
+                 doweight_stage1=self.moe_runner_config.apply_router_weight_on_input,
+                 hidden_pad=self.hidden_pad,
+                 intermediate_pad=self.intermediate_pad,
+-                # Applies swiglu clamp for GPT-OSS-style activations. K3 SiTU
+-                # uses gemm1_clamp_limit as linear_beta, which is forwarded by
+-                # the AITER runner and must not be treated as swiglu_limit.
++                # Triggers aiter's INTERLEAVE gate_mode dispatch (required for our
++                # preshuffled gate/up-interleaved weight layout) and applies the
++                # model's swiglu clamp. Models populate the same scalar under
++                # different MoeRunnerConfig fields: gpt-oss uses `gemm1_clamp_limit`
++                # (renamed in `models/gpt_oss.py` from `config.swiglu_limit`); DSv4
++                # / FP8 uses `swiglu_limit` directly. Accept either.
+                 swiglu_limit=(
+-                    0.0
+-                    if self.moe_runner_config.activation == "situ"
+-                    else (
+-                        self.moe_runner_config.gemm1_clamp_limit
+-                        or self.moe_runner_config.swiglu_limit
+-                        or 0.0
+-                    )
++                    self.moe_runner_config.gemm1_clamp_limit
++                    or self.moe_runner_config.swiglu_limit
++                    or 0.0
+                 ),
+             )
+             return self.runner.run(
+diff --git a/python/sglang/srt/layers/quantization/mxfp4_flashinfer_trtllm_moe.py b/python/sglang/srt/layers/quantization/mxfp4_flashinfer_trtllm_moe.py
+index dbdcc713b5..efa20add09 100644
+--- a/python/sglang/srt/layers/quantization/mxfp4_flashinfer_trtllm_moe.py
++++ b/python/sglang/srt/layers/quantization/mxfp4_flashinfer_trtllm_moe.py
+@@ -58,9 +58,6 @@ class Mxfp4FlashinferTrtllmMoEMethod:
+         self.moe_runner_config = moe_runner_config
+ 
+         swiglu_limit = moe_runner_config.swiglu_limit
+-        assert (
+-            swiglu_limit is not None
+-        ), f"swiglu_limit must be non-None for DeepSeek V4 (got {swiglu_limit!r})"
+         self._gemm1_clamp_limit_tensor = (
+             torch.full(
+                 (layer.num_local_experts,),
+diff --git a/python/sglang/srt/layers/quantization/mxfp4_tensor.py b/python/sglang/srt/layers/quantization/mxfp4_tensor.py
+index 76cb92c544..3dcdc8b373 100644
+--- a/python/sglang/srt/layers/quantization/mxfp4_tensor.py
++++ b/python/sglang/srt/layers/quantization/mxfp4_tensor.py
+@@ -16,7 +16,8 @@
+ from typing import Optional
+ 
+ import torch
+-
++import triton
++import triton.language as tl
+ 
+ # https://github.com/NVIDIA/TensorRT-Model-Optimizer/blob/main/modelopt/torch/quantization/qtensor/mxfp4_tensor.py
+ class MXFP4QuantizeUtil:
+@@ -133,3 +134,386 @@ class MXFP4QuantizeUtil:
+ 
+         # Reshape back to the original shape
+         return x_float.reshape(original_shape).to(dtype)
++
++
++@triton.jit
++def _swizzle_sf_kernel(
++    x_ptr, y_ptr,
++    N: tl.constexpr,              # total elements = R*C
++    C: tl.constexpr,              # original_col
++    num_k_tiles: tl.constexpr,    # C // 4
++    stride_x0: tl.constexpr,      # x row stride (elements)
++    stride_x1: tl.constexpr,      # x col stride (elements)
++    stride_y0: tl.constexpr,      # y row stride (elements)
++    stride_y1: tl.constexpr,      # y col stride (elements)
++    BLOCK: tl.constexpr,
++):
++    pid = tl.program_id(0)
++    offs = pid * BLOCK + tl.arange(0, BLOCK)
++    mask = offs < N
++
++    # L = r_out * C + c_out (output is row-major contiguous)
++    L = offs.to(tl.int64)
++
++    # Unravel L into T[m_tile, k_tile, b, a, d] where
++    # shape is (R/128, C/4, 32, 4, 4)
++    d = (L % 4).to(tl.int32)
++    L1 = L // 4
++    a = (L1 % 4).to(tl.int32)
++    L2 = L1 // 4
++    b = (L2 % 32).to(tl.int32)
++    L3 = L2 // 32
++    k_tile = (L3 % num_k_tiles).to(tl.int32)
++    m_tile = (L3 // num_k_tiles).to(tl.int32)
++
++    # Map back to input (unswizzled) indices:
++    # input is sf_reshaped[m_tile, a, b, k_tile, d]  => unswizzled[r_in, c_in]
++    r_in = m_tile * 128 + a * 32 + b
++    c_in = k_tile * 4 + d
++
++    # Convert 2D -> linear with strides (elements)
++    x_offs = r_in.to(tl.int64) * stride_x0 + c_in.to(tl.int64) * stride_x1
++    y_offs = offs.to(tl.int64)  # output contiguous => linear
++
++    x = tl.load(x_ptr + x_offs, mask=mask, other=0)
++    tl.store(y_ptr + y_offs, x, mask=mask)
++
++
++def swizzle_sf_triton(unswizzled_sf: torch.Tensor) -> torch.Tensor:
++    """Swizzle scale factor tensor using Triton kernel."""
++    if unswizzled_sf.ndim != 2:
++        raise ValueError(f"not support unswizzled_sf's shape {unswizzled_sf.shape}, ndim: {unswizzled_sf.ndim}")
++
++    x = unswizzled_sf
++    if not x.is_cuda:
++        raise ValueError("unswizzled_sf must be a CUDA tensor")
++
++    # match your original behavior
++    x = x.contiguous()
++
++    R, C = x.shape
++    factor = 4
++    if R % 128 != 0:
++        raise ValueError(f"R must be multiple of 128, got R={R}")
++    if C % factor != 0:
++        raise ValueError(f"C must be multiple of {factor}, got C={C}")
++
++    num_k_tiles = C // factor
++    y = torch.empty((R, C), device=x.device, dtype=x.dtype)  # final is contiguous
++
++    # strides in elements
++    stride_x0, stride_x1 = x.stride()
++    stride_y0, stride_y1 = y.stride()
++
++    N = R * C
++    BLOCK = 1024
++    grid = (triton.cdiv(N, BLOCK),)
++
++    _swizzle_sf_kernel[grid](
++        x, y,
++        N=N,
++        C=C,
++        num_k_tiles=num_k_tiles,
++        stride_x0=stride_x0, stride_x1=stride_x1,
++        stride_y0=stride_y0, stride_y1=stride_y1,
++        BLOCK=BLOCK,
++        num_warps=4,
++    )
++    return y
++
++
++@triton.jit
++def _repeat_interleave_lastdim_kernel(
++    x_ptr, y_ptr,
++    M: tl.constexpr,         # rows (product of prefix dims)
++    K: tl.constexpr,         # last dim of input
++    stride_xm: tl.constexpr, # x stride for row dim (in elements)
++    stride_xk: tl.constexpr, # x stride for col dim (in elements)
++    stride_ym: tl.constexpr, # y stride for row dim (in elements)
++    stride_yk: tl.constexpr, # y stride for col dim (in elements)
++    BLOCK: tl.constexpr,     # number of output elements processed per program
++    factor: tl.constexpr,    # number of times to repeat each element along last dim
++):
++    pid_m = tl.program_id(0)     # which row
++    pid_b = tl.program_id(1)     # which block along last dim (output)
++
++    # output column indices this program handles: [pid_b*BLOCK, pid_b*BLOCK+BLOCK)
++    out_cols = pid_b * BLOCK + tl.arange(0, BLOCK)
++
++    # map output col -> input col (repeat factor R=4)
++    in_cols = out_cols // factor
++
++    # bounds: out_cols < K*4  <=> in_cols < K
++    mask = in_cols < K
++
++    # base pointers for this row
++    x_row = x_ptr + pid_m * stride_xm
++    y_row = y_ptr + pid_m * stride_ym
++
++    # load x[in_cols], store to y[out_cols]
++    x_vals = tl.load(x_row + in_cols * stride_xk, mask=mask, other=0)
++    tl.store(y_row + out_cols * stride_yk, x_vals, mask=mask)
++
++
++def repeat_interleave_lastdim(x: torch.Tensor, repeats: int) -> torch.Tensor:
++    """
++    Equivalent to torch.repeat_interleave(x, repeats=repeats, dim=-1)
++    Only for CUDA tensors. Works for any rank >= 1.
++    """
++    assert x.ndim >= 1, "x must have at least 1 dimension"
++
++    # Flatten prefix dims -> [M, K]
++    K = x.shape[-1]
++    M = x.numel() // K
++    x2 = x.reshape(-1, K)
++    M = x2.shape[0]
++
++    # Allocate output [M, K*repeats], then reshape back
++    # y2 = torch.empty((M, K * repeats), device=x.device, dtype=x.dtype)
++    y2 = torch.zeros((M, K * repeats), device=x.device, dtype=x.dtype)
++
++    # Strides in elements (not bytes)
++    stride_xm, stride_xk = x2.stride()
++    stride_ym, stride_yk = y2.stride()
++
++    # Launch config
++    BLOCK = 1024  # output elements per program; tune if needed
++    grid = (M, triton.cdiv(K * repeats, BLOCK))
++
++    _repeat_interleave_lastdim_kernel[grid](
++        x2, y2,
++        M=M, K=K,
++        stride_xm=stride_xm, stride_xk=stride_xk,
++        stride_ym=stride_ym, stride_yk=stride_yk,
++        BLOCK=BLOCK,
++        num_warps=8, # hard code here, only for bzz2
++        factor=repeats,
++    )
++    return y2.reshape(*x.shape[:-1], K * repeats)
++
++
++@triton.jit
++def _fused_repeat_swizzle_kernel(
++    x_ptr,            # input scale [R, C_in_elem]
++    y_ptr,            # output swizzled scale [R, C_out] (uint8)
++    N: tl.constexpr,              # total output elements = R * C_out
++    C_out: tl.constexpr,          # output columns (needed_sf)
++    num_k_tiles: tl.constexpr,    # C_out // 4
++    stride_x0: tl.constexpr,      # input row stride (in elements)
++    stride_x1: tl.constexpr,      # input col stride (in elements)
++    repeat_factor: tl.constexpr,  # C_out // C_in_uint8
++    is_int32_packed: tl.constexpr, # whether input is int32 (4 uint8 per element)
++    BLOCK: tl.constexpr,
++):
++    """Fused int32-unpack + repeat_interleave + swizzle kernel.
++
++    For each output position in the swizzled layout, this kernel:
++    1. Decomposes the linear index into swizzle 5D coordinates
++    2. Maps the swizzled column back through repeat_interleave to the source column
++    3. If int32 packed: loads int32 and extracts the correct byte
++    4. Otherwise: loads uint8 directly
++    """
++    pid = tl.program_id(0)
++    offs = pid * BLOCK + tl.arange(0, BLOCK)
++    valid = offs < N
++
++    L = offs.to(tl.int64)
++
++    # Decompose into swizzle 5D: T[m_tile, k_tile, b, a, d]
++    d = (L % 4).to(tl.int32)
++    L1 = L // 4
++    a = (L1 % 4).to(tl.int32)
++    L2 = L1 // 4
++    b = (L2 % 32).to(tl.int32)
++    L3 = L2 // 32
++    k_tile = (L3 % num_k_tiles).to(tl.int32)
++    m_tile = (L3 // num_k_tiles).to(tl.int32)
++
++    r_in = m_tile * 128 + a * 32 + b
++    c_out = k_tile * 4 + d
++    src_col = c_out // repeat_factor  # uint8-equivalent column index
++
++    if is_int32_packed:
++        int32_col = src_col // 4
++        byte_idx = src_col % 4
++        x_offs = r_in.to(tl.int64) * stride_x0 + int32_col.to(tl.int64) * stride_x1
++        x_val_i32 = tl.load(x_ptr + x_offs, mask=valid, other=0)
++        x_val = ((x_val_i32 >> (byte_idx.to(tl.int32) * 8)) & 0xFF).to(tl.uint8)
++    else:
++        x_offs = r_in.to(tl.int64) * stride_x0 + src_col.to(tl.int64) * stride_x1
++        x_val = tl.load(x_ptr + x_offs, mask=valid, other=0)
++
++    tl.store(y_ptr + offs.to(tl.int64), x_val, mask=valid)
++
++
++def mxfp8_quantize(
++    scale_factor: torch.Tensor,
++    repeats: int,
++    is_int32_packed: bool = False,
++) -> torch.Tensor:
++    """Fused int32-unpack + repeat_interleave + swizzle for MXFP8 scale factors.
++
++    Args:
++        scale_factor: scale tensor (uint8 or int32 packed)
++        repeats: repeat factor for last dim (needed_sf // actual_sf_uint8)
++        is_int32_packed: if True, input is int32 with 4 packed uint8 bytes per element
++
++    Returns:
++        Swizzled scale tensor as float8_e8m0fnu
++    """
++    C_in_elem = scale_factor.shape[-1]
++    C_in_uint8 = C_in_elem * 4 if is_int32_packed else C_in_elem
++    C_out = C_in_uint8 * repeats
++    prefix_shape = scale_factor.shape[:-1]
++    R = scale_factor.numel() // C_in_elem
++
++    # Explicit contiguous() to avoid implicit copy inside reshape,
++    # which can break CUDA graph capture.
++    x = scale_factor.contiguous().reshape(R, C_in_elem)
++    y = torch.empty((R, C_out), device=x.device, dtype=torch.uint8)
++
++    assert R % 128 == 0, f"R must be multiple of 128, got R={R}"
++    assert C_out % 4 == 0, f"C_out must be multiple of 4, got C_out={C_out}"
++
++    N = R * C_out
++    num_k_tiles = C_out // 4
++    BLOCK = 1024
++    grid = (triton.cdiv(N, BLOCK),)
++
++    _fused_repeat_swizzle_kernel[grid](
++        x, y,
++        N=N, C_out=C_out,
++        num_k_tiles=num_k_tiles,
++        stride_x0=x.stride(0), stride_x1=x.stride(1),
++        repeat_factor=repeats,
++        is_int32_packed=is_int32_packed,
++        BLOCK=BLOCK,
++        num_warps=4,
++    )
++    return y.reshape(*prefix_shape, C_out).view(torch.float8_e8m0fnu)
++
++
++@triton.jit
++def _fused_repeat_swizzle_masked_kernel(
++    x_ptr,            # input scale [R, C_in_elem]
++    y_ptr,            # output swizzled scale [R, C_out] (uint8)
++    masked_m_ptr,     # [num_experts] actual token count per expert
++    M_STRIDE,         # actual per-expert row stride in flattened tensor (may be TMA-aligned)
++    N: tl.constexpr,              # total output elements = R * C_out
++    C_out: tl.constexpr,          # output columns (needed_sf)
++    num_k_tiles: tl.constexpr,    # C_out // 4
++    stride_x0: tl.constexpr,      # input row stride (in elements)
++    stride_x1: tl.constexpr,      # input col stride (in elements)
++    repeat_factor: tl.constexpr,  # C_out // C_in_uint8
++    is_int32_packed: tl.constexpr, # whether input is int32 (4 uint8 per element)
++    BLOCK: tl.constexpr,
++):
++    """Fused int32-unpack + repeat_interleave + swizzle kernel with per-expert token masking.
++
++    For each output position in the swizzled layout, this kernel:
++    1. Decomposes the linear index into swizzle 5D coordinates
++    2. Checks if the row belongs to an active token (token_idx < masked_m[expert])
++    3. Maps the swizzled column back through repeat_interleave to the source column
++    4. If int32 packed: loads int32 and extracts the correct byte
++    5. Otherwise: loads uint8 directly
++    """
++    pid = tl.program_id(0)
++    offs = pid * BLOCK + tl.arange(0, BLOCK)
++    valid = offs < N
++
++    L = offs.to(tl.int64)
++
++    # Decompose into swizzle 5D: T[m_tile, k_tile, b, a, d]
++    d = (L % 4).to(tl.int32)
++    L1 = L // 4
++    a = (L1 % 4).to(tl.int32)
++    L2 = L1 // 4
++    b = (L2 % 32).to(tl.int32)
++    L3 = L2 // 32
++    k_tile = (L3 % num_k_tiles).to(tl.int32)
++    m_tile = (L3 // num_k_tiles).to(tl.int32)
++
++    # Map to source row
++    r_in = m_tile * 128 + a * 32 + b
++
++    # Mask check: determine expert and token index using actual tensor stride
++    expert_id = r_in // M_STRIDE
++    token_idx = r_in % M_STRIDE
++    expert_m = tl.load(masked_m_ptr + expert_id, mask=valid, other=0)
++    is_active = token_idx < expert_m
++
++    # Fused repeat_interleave reverse mapping: swizzled col -> source col
++    c_out = k_tile * 4 + d
++    src_col = c_out // repeat_factor  # uint8-equivalent column index
++
++    combined_mask = valid & is_active
++
++    if is_int32_packed:
++        int32_col = src_col // 4
++        byte_idx = src_col % 4
++        x_offs = r_in.to(tl.int64) * stride_x0 + int32_col.to(tl.int64) * stride_x1
++        x_val_i32 = tl.load(x_ptr + x_offs, mask=combined_mask, other=0)
++        x_val = ((x_val_i32 >> (byte_idx.to(tl.int32) * 8)) & 0xFF).to(tl.uint8)
++    else:
++        x_offs = r_in.to(tl.int64) * stride_x0 + src_col.to(tl.int64) * stride_x1
++        x_val = tl.load(x_ptr + x_offs, mask=combined_mask, other=0)
++
++    # Always store: active rows get real values, inactive rows get 0
++    tl.store(y_ptr + offs.to(tl.int64), x_val, mask=valid)
++
++
++def mxfp8_quantize_masked(
++    scale_factor: torch.Tensor,
++    repeats: int,
++    masked_m: torch.Tensor,
++    is_int32_packed: bool = False,
++) -> torch.Tensor:
++    """Fused int32-unpack + repeat_interleave + swizzle + mask for MXFP8 scale factors.
++
++    Optimized for decode phase where many experts have few or zero tokens.
++    Combines all operations into a single Triton kernel, eliminates intermediate
++    tensor allocation, and skips computation for masked-out token rows.
++
++    Args:
++        scale_factor: scale tensor [num_experts, m, C] (uint8 or int32 packed)
++        repeats: repeat factor for last dim (needed_sf // actual_sf_uint8)
++        masked_m: [num_experts] actual token count per expert
++        is_int32_packed: if True, input is int32 with 4 packed uint8 bytes per element
++
++    Returns:
++        Swizzled scale tensor as float8_e8m0fnu
++    """
++    C_in_elem = scale_factor.shape[-1]
++    C_in_uint8 = C_in_elem * 4 if is_int32_packed else C_in_elem
++    C_out = C_in_uint8 * repeats
++    prefix_shape = scale_factor.shape[:-1]
++    R = scale_factor.numel() // C_in_elem
++
++    # Per-expert row stride derived directly from tensor shape.
++    m_stride = scale_factor.shape[-2]
++
++    # Explicit contiguous() to avoid implicit copy inside reshape,
++    # which can break CUDA graph capture.
++    x = scale_factor.contiguous().reshape(R, C_in_elem)
++    y = torch.zeros((R, C_out), device=x.device, dtype=torch.uint8)
++
++    assert R % 128 == 0, f"R must be multiple of 128, got R={R}"
++    assert C_out % 4 == 0, f"C_out must be multiple of 4, got C_out={C_out}"
++
++    N = R * C_out
++    num_k_tiles = C_out // 4
++    BLOCK = 1024
++    grid = (triton.cdiv(N, BLOCK),)
++
++    _fused_repeat_swizzle_masked_kernel[grid](
++        x, y, masked_m,
++        M_STRIDE=m_stride,
++        N=N, C_out=C_out,
++        num_k_tiles=num_k_tiles,
++        stride_x0=x.stride(0), stride_x1=x.stride(1),
++        repeat_factor=repeats,
++        is_int32_packed=is_int32_packed,
++        BLOCK=BLOCK,
++        num_warps=4,
++    )
++    return y.reshape(*prefix_shape, C_out).view(torch.float8_e8m0fnu)

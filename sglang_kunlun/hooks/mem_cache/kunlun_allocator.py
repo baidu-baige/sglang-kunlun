@@ -1,3 +1,5 @@
+# Copyright 2026 Baidu, Inc.
+# Licensed under the Apache License, Version 2.0.
 """Kunlun paged KV pool allocator selected by platform factory.
 
 Main-line ``SWATokenToKVPoolAllocator`` now uses
@@ -7,10 +9,12 @@ customization can be expressed as a subclass instead of REPLACE hooks.
 
 from __future__ import annotations
 
+import os
+
 import torch
 
 from sglang.srt.mem_cache.allocator import PagedTokenToKVPoolAllocator
-from sglang.srt.utils import get_bool_env_var, get_num_new_pages, next_power_of_2
+from sglang.srt.utils import get_num_new_pages, next_power_of_2
 
 
 def _alloc_extend_kunlun_xdnn(
@@ -75,36 +79,8 @@ def _alloc_extend_kunlun_kernel(
     return out_indices, ret_value
 
 
-def _alloc_extend_kunlun_torch(
-    page_size,
-    free_pages,
-    prefix_lens,
-    seq_lens,
-    last_loc,
-    extend_num_tokens,
-):
-    """Torch reference path, sharing the port of upstream's alloc_extend contract."""
-    from sglang_kunlun.kernels.kernel_ops import _dsv4_alloc_extend_torch
-
-    out_indices = torch.zeros(
-        extend_num_tokens, dtype=torch.int64, device=free_pages.device
-    )
-    _dsv4_alloc_extend_torch(
-        prefix_lens, seq_lens, last_loc, free_pages, out_indices, page_size
-    )
-    pages_after = -(-seq_lens.to(torch.int64) // page_size)
-    pages_before = -(-prefix_lens.to(torch.int64) // page_size)
-    num_new_pages = int((pages_after - pages_before).clamp_min(0).sum().item())
-    # alloc_extend packs the page count into the high half of the returned scalar.
-    return out_indices, torch.tensor(
-        [num_new_pages << 32], dtype=torch.int64, device=free_pages.device
-    )
-
-
 def _select_alloc_extend_func():
-    if get_bool_env_var("DSV4_TORCH_ALLOC_EXTEND", "false"):
-        return _alloc_extend_kunlun_torch
-    if get_bool_env_var("USE_FAST_ALLOC_EXTEND_KUNLUN", "true"):
+    if os.environ.get("USE_FAST_ALLOC_EXTEND_KUNLUN", "1") != "0":
         return _alloc_extend_kunlun_xdnn
     return _alloc_extend_kunlun_kernel
 
@@ -120,6 +96,7 @@ class KunlunPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
         seq_lens_cpu: torch.Tensor,
         last_loc: torch.Tensor,
         extend_num_tokens: int,
+        num_new_pages: int = None,
     ):
         """Allocate pages for extend tokens using the selected backend kernel."""
         if self.debug_mode:
@@ -135,6 +112,14 @@ class KunlunPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
             self.free_pages
         ):
             self.merge_and_sort_free()
+        # The xdnn/xspeedgate kernels read free_pages as a raw buffer and abort
+        # the whole process with [ASSERT-FAIL] "0 Tensor length" when it is
+        # empty (observed after a PD prefill retry loop filled the pool to
+        # 100%).  Report the allocation failure the way upstream does instead:
+        # return None, which the caller turns into an explicit
+        # "Prefill out of memory" RuntimeError.
+        if len(self.free_pages) == 0:
+            return None
 
         alloc_fn = _select_alloc_extend_func()
         out_indices, origin_num_new_pages = alloc_fn(

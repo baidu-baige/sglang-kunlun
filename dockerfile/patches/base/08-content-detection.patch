@@ -1,0 +1,613 @@
+Subject: [PATCH 08/21] glm53: content-detection
+
+Provide detection, configuration and recording for chat serving. Check streaming and non-streaming integration in openai-serving.
+
+diff --git a/python/sglang/srt/content_detection/__init__.py b/python/sglang/srt/content_detection/__init__.py
+new file mode 100644
+index 0000000000..e69de29bb2
+diff --git a/python/sglang/srt/content_detection/config.py b/python/sglang/srt/content_detection/config.py
+new file mode 100644
+index 0000000000..fe774fdd52
+--- /dev/null
++++ b/python/sglang/srt/content_detection/config.py
+@@ -0,0 +1,85 @@
++"""Configuration module for content detection, reading parameters from environment variables."""
++
++from __future__ import annotations
++
++import os
++from typing import Any, Dict, List, Optional
++
++
++def _env_int(name: str, default: int) -> int:
++    try:
++        return int(os.environ[name])
++    except (KeyError, ValueError):
++        return default
++
++
++def _env_bool(name: str, default: bool) -> bool:
++    v = os.environ.get(name, "").lower()
++    if v in ("1", "true", "yes"):
++        return True
++    if v in ("0", "false", "no"):
++        return False
++    return default
++
++
++def _env_str(name: str, default: str) -> str:
++    return os.environ.get(name, default)
++
++
++class ContentDetectionConfig:
++    """Singleton that reads all content-detection parameters from env vars."""
++
++    def __init__(self) -> None:
++        self.reload()
++
++    def reload(self) -> None:
++        """Re-read every parameter from environment variables."""
++
++        # --- Feature switch ---
++        self.enable_detection: bool = _env_bool("CD_ENABLE_DETECTION", False)
++
++        # --- DetectionScheduler ---
++        self.detection_interval: int = _env_int("CD_DETECTION_INTERVAL", 64)
++        self.detection_window: int = _env_int("CD_DETECTION_WINDOW", 128)
++
++        # --- TokenRepeatDetector ---
++        self.tr_min_pattern_len: int = _env_int("CD_TR_MIN_PATTERN_LEN", 4)
++        self.tr_max_pattern_len: int = _env_int("CD_TR_MAX_PATTERN_LEN", 64)
++        self.tr_repeat_times: int = _env_int("CD_TR_REPEAT_TIMES", 3)
++
++        # --- Trace config ---
++        self.enable_trace: bool = _env_bool(
++            "CD_ENABLE_TRACE", False
++        )
++        _dump_dir = _env_str("CD_TRACE_DUMP_DIR", "/workspace/sgl-trace")
++        self.trace_dump_dir: Optional[str] = _dump_dir if _dump_dir else None
++
++    def build_trace_config(self) -> Dict[str, Any]:
++        """Build trace configuration dictionary from current settings."""
++        cfg: Dict[str, Any] = {
++            "enable_trace": self.enable_trace,
++            "trace_type": "all" if self.enable_detection and self.enable_trace else None,
++            "trigger": "on_finish",
++            "action": "warn",
++            "fixed_patterns": [],
++            "detectors": None,
++        }
++        if self.enable_detection and self.enable_trace:
++            cfg["action"] = "trace"
++        if self.trace_dump_dir is not None:
++            cfg["dump_dir"] = self.trace_dump_dir
++        return cfg
++
++    def __repr__(self) -> str:
++        return (
++            f"ContentDetectionConfig("
++            f"detection={self.enable_detection}, "
++            f"interval={self.detection_interval}, window={self.detection_window}, "
++            f"tr=[min={self.tr_min_pattern_len}, max={self.tr_max_pattern_len}, "
++            f"repeat={self.tr_repeat_times}], "
++            f"trace={self.enable_trace}, "
++            f"dump_dir={self.trace_dump_dir}"
++        )
++
++
++DETECTION_CONFIG = ContentDetectionConfig()
+diff --git a/python/sglang/srt/content_detection/detectors.py b/python/sglang/srt/content_detection/detectors.py
+new file mode 100644
+index 0000000000..e7a67da34c
+--- /dev/null
++++ b/python/sglang/srt/content_detection/detectors.py
+@@ -0,0 +1,219 @@
++"""Content detection detectors for identifying problematic output patterns."""
++
++from __future__ import annotations
++import asyncio
++from dataclasses import dataclass, field
++from enum import Enum
++from typing import Any, Optional, List, Dict, Iterable
++from abc import ABC, abstractmethod
++from .recorder import RequestContext, ChunkInfo
++import logging
++
++logger = logging.getLogger(__name__)
++
++
++class DetectionAction(Enum):
++    """Actions that can be taken when content is detected."""
++
++    WARN = "warn"
++    TRACE = "trace"
++    ABORT = "abort"
++
++
++@dataclass
++class DetectionResult:
++    """Result of a detection check."""
++
++    detector_name: str
++    triggered: bool
++    message: str
++    action: DetectionAction
++    rid: Optional[str] = None
++    metadata: dict[str, Any] = field(default_factory=dict)
++
++    def to_dict(self) -> dict[str, Any]:
++        """Convert result to dictionary representation."""
++        return {
++            "rid": self.rid,
++            "detector_name": self.detector_name,
++            "triggered": self.triggered,
++            "message": self.message,
++            "action": self.action.value,
++            "metadata": self.metadata,
++        }
++
++
++class BaseDetector(ABC):
++    """Abstract base class for content detectors."""
++
++    name = "base"
++    priority = 0
++
++    @abstractmethod
++    def detect(
++        self,
++        ctx: RequestContext,
++        window_chunks: list[ChunkInfo],
++    ) -> DetectionResult | None:
++        """Detect problematic content in the given chunks."""
++        raise NotImplementedError
++
++    def reset(self) -> None:
++        """Reset detector state."""
++        pass
++
++
++class TokenRepeatDetector(BaseDetector):
++    """Detector for repeated text patterns in output."""
++
++    name = "token_repeat"
++    priority = 100
++
++    def __init__(
++        self,
++        min_pattern_len: int = 4,
++        max_pattern_len: int = 64,
++        pattern_repeat_times: int = 3,
++    ):
++        self.min_pattern_len = min_pattern_len
++        self.max_pattern_len = max_pattern_len
++        self.pattern_repeat_times = pattern_repeat_times
++
++    def detect(
++        self,
++        ctx: RequestContext,
++        window_chunks: list[ChunkInfo],
++    ) -> DetectionResult | None:
++        """Detect repeated text patterns in chunks."""
++        text = "".join(chunk.text for chunk in window_chunks)
++        if not text:
++            return None
++
++        pattern_result = self._detect_repeated_text_pattern(text)
++        if pattern_result:
++            pattern_result.rid = ctx.rid
++            return pattern_result
++
++        return None
++
++    def _detect_repeated_text_pattern(
++        self, text: str,
++    ) -> DetectionResult | None:
++        compact_text = "".join(text.split())
++        if len(compact_text) < self.min_pattern_len * self.pattern_repeat_times:
++            return None
++
++        max_pattern_len = min(
++            self.max_pattern_len, len(compact_text) // self.pattern_repeat_times
++        )
++        for pattern_len in range(self.min_pattern_len, max_pattern_len + 1):
++            repeat_count, pattern = self._suffix_repeat(compact_text, pattern_len)
++            if repeat_count >= self.pattern_repeat_times:
++                return DetectionResult(
++                    detector_name=self.name,
++                    triggered=True,
++                    message=f"text pattern {pattern!r} repeated {repeat_count} times",
++                    action=DetectionAction.WARN,
++                    metadata={"repeat_count": repeat_count, "pattern": pattern},
++                )
++        return None
++
++    def _suffix_repeat(self, text: str, pattern_len: int) -> tuple[int, str]:
++        pattern = text[-pattern_len:]
++        if len(set(pattern)) == 1:
++            return 0, pattern
++
++        repeat_count = 0
++        cursor = len(text)
++        while cursor >= pattern_len and text[cursor - pattern_len : cursor] == pattern:
++            repeat_count += 1
++            cursor -= pattern_len
++        return repeat_count, pattern
++
++
++class FixedPatternDetector(BaseDetector):
++    """Detector for fixed string patterns in output."""
++
++    name = "fixed_pattern"
++    priority = 200
++
++    def __init__(
++        self,
++        patterns: Iterable[str] = None,
++        action: DetectionAction = DetectionAction.WARN,
++    ):
++        self.patterns = [pattern for pattern in patterns if pattern] if patterns else []
++        self.action = action
++
++    def detect(
++        self,
++        ctx: RequestContext,
++        window_chunks: list[ChunkInfo],
++    ) -> DetectionResult | None:
++        """Detect fixed patterns in chunk text."""
++
++        text = "".join(chunk.text for chunk in window_chunks)
++        trace_config = ctx.trace_config or {}
++        patterns = trace_config.get("fixed_patterns", None) or self.patterns
++
++        if not text or not patterns:
++            return None
++
++        for pattern in patterns:
++            if pattern in text:
++                return DetectionResult(
++                    detector_name=self.name,
++                    triggered=True,
++                    message=f"fixed pattern {pattern!r} matched",
++                    action=self.action,
++                    rid=ctx.rid,
++                    metadata={"pattern": pattern},
++                )
++        return None
++
++
++class ContentDetector:
++    """Orchestrates multiple detectors to check content."""
++
++    def __init__(self, detectors: list[BaseDetector]):
++        self.detectors = sorted(
++            detectors, key=lambda detector: detector.priority, reverse=True
++        )
++
++    async def detect(
++        self,
++        ctx: RequestContext,
++        window_chunks: list[ChunkInfo],
++    ) -> list[DetectionResult]:
++        """Run all enabled detectors concurrently and return triggered results."""
++        trace_config = ctx.trace_config or {}
++        allowed_detectors = trace_config.get("detectors", None)
++        detectors = self.detectors
++        if allowed_detectors is not None:
++            allowed_set = set(allowed_detectors)
++            detectors = [d for d in detectors if d.name in allowed_set]
++
++        detector_tasks = [
++            asyncio.create_task(asyncio.to_thread(detector.detect, ctx, window_chunks))
++            for detector in detectors
++        ]
++        if not detector_tasks:
++            return []
++
++        task_results = await asyncio.gather(*detector_tasks, return_exceptions=True)
++        results: list[DetectionResult] = []
++        for detector, result in zip(detectors, task_results):
++            if isinstance(result, Exception):
++                logger.exception(
++                    f"detector {detector.__class__.__name__} detection failed",
++                    exc_info=result,
++                )
++                continue
++            if result is not None:
++                logger.info(
++                    f"detector {detector.__class__.__name__} detection result "
++                    f"{result.to_dict() if result else None}"
++                )
++            if result and result.triggered:
++                results.append(result)
++        return results
+diff --git a/python/sglang/srt/content_detection/pipeline.py b/python/sglang/srt/content_detection/pipeline.py
+new file mode 100644
+index 0000000000..6abb5e7ced
+--- /dev/null
++++ b/python/sglang/srt/content_detection/pipeline.py
+@@ -0,0 +1,172 @@
++"""Content detection pipeline that orchestrates scheduling, detection, and action execution."""
++
++from __future__ import annotations
++import asyncio
++from dataclasses import dataclass, field
++from enum import Enum
++from typing import Any, List, Dict
++from .config import DETECTION_CONFIG
++from .recorder import RequestContext, ChunkInfo
++from sglang.srt.server_args import (
++    ServerArgs,
++)
++from .detectors import (
++    DetectionResult,
++    DetectionAction,
++    ContentDetector,
++    FixedPatternDetector,
++    TokenRepeatDetector,
++)
++import logging
++
++logger = logging.getLogger(__name__)
++
++
++@dataclass
++class DetectionScheduler:
++    """Scheduler that determines when and how to trigger detection."""
++
++    interval: int = 128
++    window: int = 128
++
++    def should_detect(self, ctx: RequestContext, chunk: ChunkInfo | None = None) -> bool:
++        """Determine whether detection should run at the current step."""
++        if chunk is None:
++            return False
++        step = ctx.step
++        if step <= 0:
++            return False
++        return step % self.interval == 0
++
++    def detection_window(self, ctx: RequestContext) -> int:
++        """Return the detection window size."""
++        return self.window
++
++
++class DetectionActionExecutor:
++    """Executes actions based on detection results."""
++
++    def _resolve_action(
++        self,
++        ctx: RequestContext,
++        action: DetectionAction,
++    ) -> DetectionAction:
++        trace_config = ctx.trace_config or {}
++        config_action = trace_config.get("action", None)
++        if config_action is None:
++            return action
++
++        if isinstance(config_action, DetectionAction):
++            return config_action
++
++        if isinstance(config_action, list):
++            if action.value in config_action:
++                return DetectionAction.TRACE
++            return action
++
++        if config_action == DetectionAction.TRACE.value:
++            return DetectionAction.TRACE
++        if config_action == DetectionAction.ABORT.value:
++            return DetectionAction.ABORT
++        if config_action == DetectionAction.WARN.value:
++            return DetectionAction.WARN
++        return action
++
++    async def execute(
++        self,
++        ctx: RequestContext,
++        result: DetectionResult,
++    ):
++        """Execute the resolved action for a detection result."""
++        ctx.metadata.setdefault("detections", []).append(result.to_dict())
++        action = self._resolve_action(ctx, result.action)
++
++        if action == DetectionAction.WARN:
++            logger.warning(f"req {ctx.rid} detected by {result.detector_name} return message {result.message}")
++
++        if action == DetectionAction.TRACE:
++            ctx.trace_request(ctx.rid)
++
++        if action == DetectionAction.ABORT:
++            ctx.abort_request(ctx.rid)
++
++
++class DetectionPipeline:
++    """Main pipeline that processes chunks through detection and action execution."""
++
++    def __init__(
++        self,
++        scheduler: DetectionScheduler,
++        detector: ContentDetector,
++        executor: DetectionActionExecutor,
++    ):
++        self.scheduler = scheduler
++        self.detector = detector
++        self.executor = executor
++
++    async def process(self, ctx: RequestContext, chunk: ChunkInfo):
++        """Process a chunk through the detection pipeline.
++
++        Trace is checked before detection so explicit trace requests still work without
++        recording chunks when detection is disabled.
++        """
++        if ctx.is_abort:
++            return
++
++        ctx.record(chunk)
++        if not self.scheduler.should_detect(ctx, chunk):
++            return
++
++        if ctx.detection_task is not None and not ctx.detection_task.done():
++            return
++
++        window_chunks = ctx.get_chunks(
++            self.scheduler.detection_window(ctx),
++        )
++        ctx.detection_task = asyncio.create_task(
++            self._run_detection(ctx, window_chunks)
++        )
++
++    async def _run_detection(
++        self,
++        ctx: RequestContext,
++        window_chunks: list[ChunkInfo],
++    ) -> None:
++        try:
++            results = await self.detector.detect(ctx, window_chunks)
++            for result in results:
++                await self.executor.execute(ctx, result)
++        except Exception:
++            logger.exception(f"req {ctx.rid} detection pipeline failed")
++
++
++def build_detection_pipeline(
++    server_args: ServerArgs,
++) -> DetectionPipeline:
++    """Build the default detection pipeline from server arguments and config."""
++    enabled_detectors = set(
++        [
++            FixedPatternDetector.name,
++            TokenRepeatDetector.name,
++        ]
++    )
++    detectors = []
++    if FixedPatternDetector.name in enabled_detectors:
++        detectors.append(
++            FixedPatternDetector()
++        )
++    if TokenRepeatDetector.name in enabled_detectors:
++        detectors.append(TokenRepeatDetector(
++            min_pattern_len=DETECTION_CONFIG.tr_min_pattern_len,
++            max_pattern_len=DETECTION_CONFIG.tr_max_pattern_len,
++            pattern_repeat_times=DETECTION_CONFIG.tr_repeat_times,
++        ))
++
++    return DetectionPipeline(
++        scheduler=DetectionScheduler(
++            interval=DETECTION_CONFIG.detection_interval,
++            window=DETECTION_CONFIG.detection_window,
++        ),
++        detector=ContentDetector(detectors=detectors),
++        executor=DetectionActionExecutor(),
++    )
+diff --git a/python/sglang/srt/content_detection/recorder.py b/python/sglang/srt/content_detection/recorder.py
+new file mode 100644
+index 0000000000..33ac44c5d0
+--- /dev/null
++++ b/python/sglang/srt/content_detection/recorder.py
+@@ -0,0 +1,106 @@
++"""Content detection recorder module for tracking request chunks and context."""
++
++from __future__ import annotations
++import asyncio
++from dataclasses import dataclass, field
++from typing import Any, Optional, List, Dict, Union
++import logging
++logger = logging.getLogger(__name__)
++
++
++@dataclass
++class ChunkInfo:
++    """Information about a single output chunk."""
++
++    text: str
++    logprob: Optional[List[float]] = field(default_factory=list)
++    token_ids: list[int] | None = None
++    top_logprobs: Optional[List[Dict[str, float]]] = field(default_factory=list)
++    timestamp: Optional[float] = None
++
++
++@dataclass
++class RequestRecorder:
++    """Records chunks for a single request with a sliding window."""
++
++    max_window_size: int = 4096
++    chunk_list: List[ChunkInfo] = field(default_factory=list)
++
++    def append(self, chunk: ChunkInfo) -> None:
++        """Append a chunk and trim if exceeding max window size."""
++        self.chunk_list.append(chunk)
++        if len(self.chunk_list) > self.max_window_size:
++            self.chunk_list = self.chunk_list[-self.max_window_size :]
++
++    def get_recent_chunks(self, window: int) -> list[ChunkInfo]:
++        """Return the most recent chunks up to the given window size."""
++        return self.chunk_list[-window:]
++
++    def get_recent_text(self, window: int = 512) -> str:
++        """Return concatenated text from recent chunks."""
++        chunk_list = self.get_recent_chunks(window)
++        return "".join(chunk.text for chunk in chunk_list)
++
++
++@dataclass
++class RequestContext:
++    """Context for a single request, managing recording, abort, and trace."""
++
++    rid: Optional[Union[str, List[str]]]
++    step: int = 0
++    recorder: RequestRecorder = field(default_factory=RequestRecorder)
++    metadata: dict[str, Any] = field(default_factory=dict)
++    is_abort: bool = field(default=False)
++    is_trace: bool = field(default=False)
++    detection_task: Optional[asyncio.Task] = None
++    tokenizer_manager: Optional[Any] = None
++    trace_config: Optional[Dict[str, Any]] = None
++
++    def record(self, chunk: ChunkInfo) -> None:
++        """Record a chunk and increment step counter."""
++        if self.is_abort:
++            return
++        if self.recorder is None:
++            return
++        self.recorder.append(chunk)
++        self.step += 1
++
++    def get_text(self, window: int) -> str:
++        """Get recent text within the given window."""
++        return self.recorder.get_recent_text(window)
++
++    def get_chunks(self, window: int) -> list[ChunkInfo]:
++        """Get recent chunks within the given window."""
++        return self.recorder.get_recent_chunks(window)
++
++    def abort_request(self, rid: Optional[Union[str, List[str]]] = None) -> None:
++        """Abort the request via tokenizer_manager."""
++        if self.is_abort:
++            return
++        self.is_abort = True
++        target_rid = rid if rid is not None else self.rid
++        logger.info(f"Abort request by content detection for rid: {target_rid}")
++        if self.tokenizer_manager is None:
++            return
++        try:
++            self.tokenizer_manager.abort_request(rid=target_rid)
++        except Exception:
++            logger.exception(f"abort request failed for rid={target_rid}")
++
++    def trace_request(self, rid: Optional[Union[str, List[str]]] = None) -> None:
++        """Trigger trace request via tokenizer_manager.
++
++        Only sends the rid signal. Scheduler will parse trace_config from Req
++        and assemble a full TraceReq with trace_type/dump_dir/trigger/payload.
++        """
++        if self.is_trace:
++            return
++
++        target_rid = rid if rid is not None else self.rid
++        if self.tokenizer_manager is None:
++            return
++        self.is_trace = True
++        try:
++            self.tokenizer_manager.trace_request(rid=target_rid)
++        except Exception:
++            logger.exception(f"trace request failed for rid={target_rid}")

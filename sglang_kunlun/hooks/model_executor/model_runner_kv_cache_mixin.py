@@ -1,3 +1,5 @@
+# Copyright 2026 Baidu, Inc.
+# Licensed under the Apache License, Version 2.0.
 """Hooks for ``sglang.srt.model_executor.model_runner_kv_cache_mixin``.
 
 Kunlun out-of-tree platform path in ``_init_pools`` creates non-SWA pools even

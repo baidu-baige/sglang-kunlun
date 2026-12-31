@@ -1,3 +1,5 @@
+# Copyright 2026 Baidu, Inc.
+# Licensed under the Apache License, Version 2.0.
 """Hooks for ``sglang.srt.parser.reasoning_parser``.
 
 One AROUND hook that makes the DeepSeek-V4 *reasoning* parser tolerate this

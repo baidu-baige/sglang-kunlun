@@ -1,11 +1,11 @@
+# Copyright 2026 Baidu, Inc.
+# Licensed under the Apache License, Version 2.0.
 """Kunlun attention backend implementation adapted from the validated FlashAttention hook implementation."""
 from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
-import json
-import logging
 import os
 import numpy as np
 import torch
@@ -33,26 +33,45 @@ from sgl_kernel.flash_attn import flash_attn_with_kvcache as flash_attn_with_kvc
 flash_attn_varlen_func = flash_attn_varlen_func_fa3
 flash_attn_with_kvcache = flash_attn_with_kvcache_fa3
 
-from sglang.kernels.ops.attention.flash_attention_v4 import (
+from sglang.jit_kernel.flash_attention_v4 import (
     flash_attn_varlen_func as flash_attn_varlen_func_fa4,
 )
-from sglang.kernels.ops.attention.flash_attention_v4 import (
+from sglang.jit_kernel.flash_attention_v4 import (
     flash_attn_with_kvcache as flash_attn_with_kvcache_fa4,
 )
 
 import kunlun_ops
 
-logger = logging.getLogger(__name__)
-if os.environ.get("DSV4_C4_ATTN_METADATA_LOG") == "1":
-    print(
-        "[DSV4_C4_ATTN_BACKEND_IMPORT] "
-        f"file={__file__} pid={os.getpid()} "
-        f"TP_RANK={os.environ.get('TP_RANK')} "
-        f"LOCAL_RANK={os.environ.get('LOCAL_RANK')} "
-        f"RANK={os.environ.get('RANK')} "
-        f"flag={os.environ.get('DSV4_C4_ATTN_METADATA_LOG')}",
-        flush=True,
-    )
+# ---- MLA 路径观测（SGLANG_KUNLUN_MLA_TRACE=1 打开；纯日志，不改行为）----
+import logging as _mla_logging
+
+_mla_trace_logger = _mla_logging.getLogger("sglang_kunlun.mla_trace")
+_MLA_TRACE = os.environ.get("SGLANG_KUNLUN_MLA_TRACE", "0") == "1"
+_MLA_TRACE_SEEN = set()
+
+
+def _mla_trace(tag, layer=None, fb=None, **tensors):
+    if not _MLA_TRACE:
+        return
+    try:
+        lid = getattr(layer, "layer_id", None)
+        key = (tag, lid)
+        first = key not in _MLA_TRACE_SEEN
+        _MLA_TRACE_SEEN.add(key)
+        desc = {}
+        for k, v in tensors.items():
+            if hasattr(v, "shape"):
+                desc[k] = (tuple(v.shape), str(getattr(v, "dtype", "")))
+            else:
+                desc[k] = v
+        _mla_trace_logger.info(
+            "[mla_trace] %s layer=%s mode=%s first=%s tp_head=%s %s",
+            tag, lid,
+            getattr(getattr(fb, "forward_mode", None), "name", None),
+            first, getattr(layer, "tp_q_head_num", None), desc,
+        )
+    except Exception as exc:  # 观测本身绝不能影响主流程
+        _mla_trace_logger.warning("[mla_trace] log failed: %s", exc)
 
 
 @dataclass
@@ -330,6 +349,329 @@ def make_local_attention_virtual_batches(
 def cdiv(a: int, b: int) -> int:
     """Ceiling division."""
     return -(a // -b)
+
+
+def _expand_kv_heads(x: torch.Tensor, query_heads: int) -> torch.Tensor:
+    kv_heads = x.shape[1]
+    if kv_heads == query_heads:
+        return x
+    if query_heads % kv_heads != 0:
+        raise ValueError(
+            f"query heads ({query_heads}) must be divisible by KV heads ({kv_heads})"
+        )
+    return x.repeat_interleave(query_heads // kv_heads, dim=1)
+
+
+def _torch_paged_mla_attention(
+    q_rope: torch.Tensor,
+    q_nope: torch.Tensor,
+    kv_cache_page: torch.Tensor,
+    page_table: torch.Tensor,
+    cache_seqlens: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    *,
+    softmax_scale: float,
+    causal: bool,
+    v_head_dim: int,
+    rope_head_dim: int,
+    softcap: float = 0.0,
+    return_softmax_lse: bool = False,
+):
+    """Torch correctness path for absorbed MLA over a paged latent cache.
+
+    ``kv_cache_page`` is the *combined* latent cache reshaped to
+    ``[num_pages, page_size, 1, v_head_dim + rope_head_dim]`` (nope latent
+    followed by rope), i.e. the contiguous pool layout *before* splitting into
+    separate nope/rope views. Selecting pages on this combined layout then
+    splitting keeps ``index_select`` operating on a small number of pages
+    instead of implicitly materializing the whole pool (which happens when
+    ``index_select`` receives a non-contiguous nope-only slice).
+    """
+    supported_cache_dtypes = {torch.float16, torch.bfloat16, torch.float32}
+    if kv_cache_page.dtype not in supported_cache_dtypes:
+        raise NotImplementedError(
+            "Torch paged MLA fallback supports only FP16/BF16/FP32 KV caches"
+        )
+    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        raise RuntimeError(
+            "Torch paged MLA fallback cannot run during CUDA graph capture"
+        )
+    q_bounds = cu_seqlens_q.to(device="cpu", dtype=torch.int64).tolist()
+    key_lengths = cache_seqlens.to(device="cpu", dtype=torch.int64).tolist()
+    if len(q_bounds) != len(key_lengths) + 1:
+        raise ValueError("Q cumulative lengths and cache lengths must describe one batch")
+
+    page_size = kv_cache_page.shape[1]
+    query_heads = q_rope.shape[1]
+    # Blocked online-softmax: never materialize the full [heads, q, kv] score
+    # matrix (quadratic in context); score each block of keys then rescale and
+    # accumulate. Matches flash attention numerics up to softmax sum ordering.
+    block_size = 256
+    outputs = []
+    lse_parts = []
+    for batch_idx, (q_start, q_end, key_len) in enumerate(
+        zip(q_bounds[:-1], q_bounds[1:], key_lengths)
+    ):
+        if key_len <= 0:
+            raise ValueError("absorbed MLA attention requires a non-empty cache")
+        num_pages = (key_len + page_size - 1) // page_size
+        page_ids = page_table[batch_idx, :num_pages].to(
+            device=kv_cache_page.device, dtype=torch.int64
+        )
+        # Select the pages for this sequence first (small, contiguous), then
+        # split into rope / latent.  [key_len, 1, v+rope]
+        kv_selected = kv_cache_page.index_select(0, page_ids).flatten(0, 1)[:key_len]
+        rope_keys = kv_selected[..., v_head_dim:]
+        latent_values = kv_selected[..., :v_head_dim]
+
+        query_len = q_end - q_start
+        rope_queries = q_rope[q_start:q_end].transpose(0, 1).float()  # [H, q, rope]
+        latent_queries = q_nope[q_start:q_end].transpose(0, 1).float()  # [H, q, v]
+
+        # Online softmax accumulators: [H, q] and [H, q, v].
+        running_max = torch.full(
+            (query_heads, query_len),
+            float("-inf"),
+            dtype=torch.float32,
+            device=q_rope.device,
+        )
+        running_sum = torch.zeros(
+            (query_heads, query_len),
+            dtype=torch.float32,
+            device=q_rope.device,
+        )
+        acc = torch.zeros(
+            (query_heads, query_len, v_head_dim),
+            dtype=torch.float32,
+            device=q_rope.device,
+        )
+        causal_offset = key_len - query_len
+        _mla_no_expand = os.environ.get("SGLANG_KUNLUN_MLA_NOEXPAND", "0") == "1"
+        for col_start in range(0, key_len, block_size):
+            col_end = min(col_start + block_size, key_len)
+            if _mla_no_expand:
+                # KV 由 head 共享：expand(stride-0) 代替 repeat_interleave 的物理复制；
+                # fp32 转换只在小张量 [blk, 1, D] 上做（原实现对 [H, blk, 512] 物化 6.3MB/block）
+                rope_keys_blk = (
+                    rope_keys[col_start:col_end]
+                    .float()
+                    .expand(-1, query_heads, -1)
+                    .transpose(0, 1)
+                )
+                latent_values_blk = (
+                    latent_values[col_start:col_end]
+                    .float()
+                    .expand(-1, query_heads, -1)
+                    .transpose(0, 1)
+                )
+            else:
+                rope_keys_blk = _expand_kv_heads(
+                    rope_keys[col_start:col_end], query_heads
+                ).transpose(0, 1).float()
+                latent_values_blk = _expand_kv_heads(
+                    latent_values[col_start:col_end], query_heads
+                ).transpose(0, 1).float()
+
+            scores = (
+                torch.matmul(rope_queries, rope_keys_blk.transpose(-1, -2))
+                + torch.matmul(
+                    latent_queries, latent_values_blk.transpose(-1, -2)
+                )
+            ) * softmax_scale
+            if softcap and softcap > 0:
+                scores = torch.tanh(scores / softcap) * softcap
+            if causal:
+                row_idx = torch.arange(query_len, device=q_rope.device)
+                col_idx = torch.arange(col_start, col_end, device=q_rope.device)
+                # token i attends key j iff j <= i + (key_len - query_len)
+                block_mask = col_idx[None, :] > row_idx[:, None] + causal_offset
+                scores = scores.masked_fill(block_mask[None, :, :], float("-inf"))
+
+            block_max = torch.amax(scores, dim=-1)
+            new_max = torch.maximum(running_max, block_max)
+            scale = torch.exp(running_max - new_max)
+            if _mla_no_expand:
+                _p = torch.exp(scores - new_max.unsqueeze(-1))
+                running_sum = running_sum * scale + torch.sum(_p, dim=-1)
+                acc = acc * scale.unsqueeze(-1) + torch.matmul(
+                    _p, latent_values_blk
+                )
+            else:
+                running_sum = running_sum * scale + torch.sum(
+                    torch.exp(scores - new_max.unsqueeze(-1)), dim=-1
+                )
+                acc = acc * scale.unsqueeze(-1) + torch.matmul(
+                    torch.exp(scores - new_max.unsqueeze(-1)), latent_values_blk
+                )
+            running_max = new_max
+
+        output = (acc / running_sum.unsqueeze(-1)).transpose(0, 1).to(q_nope.dtype)
+        outputs.append(output)
+        if return_softmax_lse:
+            lse_parts.append(running_max + torch.log(running_sum))
+
+    output = torch.cat(outputs, dim=0)
+    if not return_softmax_lse:
+        return output
+    return output, torch.cat(lse_parts, dim=-1)
+
+
+
+
+_MLA_DUMPED = False
+
+
+def _mla_dump_once(q_rope, q_nope, kv_cache_page, page_table, cache_seqlens, cu_seqlens_q,
+                   *, causal, softmax_scale, v_head_dim):
+    """首次 MLA 调用时把真实输入落到 /workspace（env 门控），供离线对参数口径。"""
+    global _MLA_DUMPED
+    if os.environ.get("SGLANG_KUNLUN_MLA_DUMP", "0") != "1" or _MLA_DUMPED:
+        return
+    _MLA_DUMPED = True
+    path = os.environ.get("SGLANG_KUNLUN_MLA_DUMP_PATH", "/workspace/mla_dump.pt")
+    try:
+        ps = int(kv_cache_page.shape[1])
+        kvc = cache_seqlens.to(device="cpu", dtype=torch.int64)
+        mb = int(-(-int(kvc.max().item()) // ps))
+        pt = page_table[:, :mb].to(device="cpu", dtype=torch.int64).reshape(-1)
+        uniq, inv = torch.unique(pt, return_inverse=True)
+        sub = kv_cache_page.index_select(0, uniq.to(kv_cache_page.device))
+        torch.save({
+            "q_rope": q_rope.detach().to("cpu").clone(),
+            "q_nope": q_nope.detach().to("cpu").clone(),
+            "kv_sub": sub.detach().to("cpu").clone(),
+            "block_table": inv.reshape(page_table.shape[0], mb).to(torch.int32),
+            "cache_seqlens": kvc.to(torch.int32),
+            "cu_seqlens_q": cu_seqlens_q.to(device="cpu", dtype=torch.int32),
+            "page_size": ps,
+            "causal": bool(causal),
+            "softmax_scale": float(softmax_scale),
+            "v_head_dim": int(v_head_dim),
+        }, path)
+        _mla_trace_logger.info(
+            "[mla_dump] saved %s q=%s pages=%d cache_seqlens=%s",
+            path, tuple(q_nope.shape), int(uniq.numel()), kvc.tolist())
+    except Exception as exc:  # noqa: BLE001
+        _mla_trace_logger.warning("[mla_dump] failed: %s", exc)
+
+
+def _mla_prefill_attention(
+    q_rope,
+    q_nope,
+    kv_cache_page,
+    page_table,
+    cache_seqlens,
+    cu_seqlens_q,
+    *,
+    softmax_scale,
+    causal,
+    v_head_dim,
+    rope_head_dim,
+    softcap=0.0,
+    return_softmax_lse=False,
+    kv_head_num=1,
+):
+    """MLA prefill 的算子接线入口（env: SGLANG_KUNLUN_MLA_FLASH_PREFILL）。
+
+    0=原 torch fallback；1=kunlun_ops.flash_mla_with_kvcache；2=两边都跑并 log 差值（返回 fallback）。
+    任何异常都会回落 fallback，保证服务不被打挂。
+    """
+    _mla_dump_once(
+        q_rope, q_nope, kv_cache_page, page_table, cache_seqlens, cu_seqlens_q,
+        causal=causal, softmax_scale=softmax_scale, v_head_dim=v_head_dim,
+    )
+    mode = os.environ.get("SGLANG_KUNLUN_MLA_FLASH_PREFILL", "0")
+    fallback = lambda: _torch_paged_mla_attention(
+        q_rope,
+        q_nope,
+        kv_cache_page,
+        page_table,
+        cache_seqlens,
+        cu_seqlens_q,
+        softmax_scale=softmax_scale,
+        causal=causal,
+        v_head_dim=v_head_dim,
+        rope_head_dim=rope_head_dim,
+        softcap=softcap,
+        return_softmax_lse=return_softmax_lse,
+    )
+    if mode not in ("1", "2"):
+        return fallback()
+    try:
+        import kunlun_ops as _kl_ops
+
+        # MLA_PREFILL_OP_WIRED
+        # 布局依据 wrapper/kernel/attention/prefill_attention.cpp:93-97：page attn 时
+        #   kv_head_num = k.size(-3)，block_size = k.size(-2)  ⇒ k/v 必须是
+        #   [block_num, kv_head(=1), page_size, head_dim] 且**内存连续**（wrapper 只吃
+        #   data_ptr + shape，create_xops_tensor 不带 stride）。
+        # MLA latent pool 是 [tokens, 1, 576] 连续内存，`view(-1, 1, page, 576)` 与
+        # `reshape(-1, page, 1, 576)` 是同一块内存的两种解释（零拷贝）。
+        # 严禁 permute+contiguous：整池 32973 block × 128 × 576 × 2B = 4.9 GB/层/次。
+        # V = latent（每行前 512 列）。单独切 [..., :512] 是非连续视图，op 只认 data_ptr
+        # ⇒ 直接把 576 宽的 k 当 v 传（零拷贝、多算 64 列无用输出），最后取前 512 列。
+        # 口径：causal=True + is_prefix_cache=True(paged) + context_kvlen_lod=累积 +
+        # alpha=softmax_scale（离线对拍 scripts/mla_prefill_attn_bisect.py，max_abs=0.0186）。
+        # 该 op 没有 softcap / softmax_lse 口径 ⇒ 这两种情况强制回落。
+        if softcap and softcap > 0:
+            _mla_trace_logger.warning("[mla_op] softcap=%s >0, 该 op 不支持 ⇒ 回落 fallback", softcap)
+            return fallback()
+        if return_softmax_lse:
+            _mla_trace_logger.warning("[mla_op] return_softmax_lse=True，该 op 不支持 ⇒ 回落 fallback")
+            return fallback()
+        page_size = kv_cache_page.shape[1]
+        head_dim_full = kv_cache_page.shape[-1]
+        q_view = torch.cat([q_nope, q_rope], dim=-1).contiguous()          # [T, H, 576]
+        kv_paged = kv_cache_page.view(-1, 1, page_size, head_dim_full)      # [blocks,1,page,576]
+        out_full = torch.empty(
+            q_view.shape[0], q_view.shape[1], head_dim_full,
+            dtype=q_view.dtype, device=q_view.device,
+        )
+        # 注意：torch.cumsum 对 int32 会**提升到 int64**（accumulate dtype），wrapper 里
+        # create_vp<int32_t> 会直接 CHECK 失败（ValueError: left operand=long int）
+        # ⇒ 末尾必须显式 .to(torch.int32)。
+        kv_lod = torch.nn.functional.pad(
+            torch.cumsum(cache_seqlens.to(torch.int32), dim=0), (1, 0)
+        ).to(torch.int32)
+        q_lod = cu_seqlens_q.to(torch.int32)
+        _kl_ops.prefill_attention(
+            q=q_view,
+            k=kv_paged,
+            v=kv_paged,
+            out=out_full,
+            is_causal=causal,
+            is_prefix_cache=True,
+            alpha=softmax_scale,
+            use_xfa_boost=False,
+            context_qlen_lod_cpu=q_lod.to("cpu"),
+            context_qlen_lod_xpu=q_lod,
+            context_kvlen_lod_cpu=kv_lod.to("cpu"),
+            context_kvlen_lod_xpu=kv_lod,
+            block_table=page_table,
+        )
+        out = out_full[..., :v_head_dim].contiguous()
+        if mode == "2":
+            ref = fallback()
+            ref_o = ref[0] if isinstance(ref, tuple) else ref
+            try:
+                d = (out.float() - ref_o.float()).abs()
+                rel = d.max().item() / max(ref_o.float().abs().max().item(), 1e-6)
+                _mla_trace_logger.info(
+                    "[mla_op_check] prefill_attention vs fallback: max_abs=%.6g rel=%.3g "
+                    "out=%s ref=%s q=%s cache_seqlens=%s bt=%s",
+                    d.max().item(), rel, tuple(out.shape), tuple(ref_o.shape),
+                    tuple(q_nope.shape), cache_seqlens.tolist(), tuple(page_table.shape),
+                )
+            except Exception as exc:
+                _mla_trace_logger.warning("[mla_op_check] diff failed: %s", exc)
+            return ref
+        return out
+    except Exception as exc:
+        _mla_trace_logger.warning(
+            "[mla_flash_prefill] op failed (%s: %s), falling back to torch path",
+            type(exc).__name__, exc,
+        )
+        return fallback()
 
 
 # TODO(hebiao064): remove this once we have a better way to handle the merge_state_v2 torch.compile issue
@@ -914,66 +1256,6 @@ class KunlunAttentionBackend(AttentionBackend):
                 )
                 self.forward_metadata_spec_decode_expand.page_table = expand_page_table
 
-        if (
-            os.environ.get("DSV4_C4_ATTN_METADATA_LOG") == "1"
-            and batch_size > 1
-            and forward_batch.forward_mode.is_extend()
-        ):
-            def summarize_tensor(value):
-                if value is None:
-                    return None
-                if not isinstance(value, torch.Tensor):
-                    return repr(value)
-                flat = value.detach().cpu().reshape(-1)
-                return {
-                    "shape": list(value.shape),
-                    "dtype": str(value.dtype),
-                    "head": flat[:8].tolist(),
-                    "tail": flat[-8:].tolist() if flat.numel() else [],
-                }
-
-            logger.warning(
-                "[DSV4_C4_ATTN_METADATA] %s",
-                json.dumps(
-                    {
-                        "forward_mode": str(forward_batch.forward_mode),
-                        "batch_size": batch_size,
-                        "input_ids": summarize_tensor(forward_batch.input_ids),
-                        "positions": summarize_tensor(forward_batch.positions),
-                        "req_pool_indices": summarize_tensor(
-                            forward_batch.req_pool_indices
-                        ),
-                        "seq_lens": summarize_tensor(forward_batch.seq_lens),
-                        "seq_lens_cpu": summarize_tensor(forward_batch.seq_lens_cpu),
-                        "extend_seq_lens_cpu": repr(
-                            forward_batch.extend_seq_lens_cpu
-                        ),
-                        "extend_prefix_lens_cpu": repr(
-                            forward_batch.extend_prefix_lens_cpu
-                        ),
-                        "out_cache_loc": summarize_tensor(
-                            forward_batch.out_cache_loc
-                        ),
-                        "page_table": summarize_tensor(metadata.page_table),
-                        "cu_seqlens_q": summarize_tensor(metadata.cu_seqlens_q),
-                        "cu_seqlens_k": summarize_tensor(metadata.cu_seqlens_k),
-                        "cu_seqlens_q_cpu": summarize_tensor(
-                            metadata.extra_attn_metadata.cu_seqlens_q_cpu
-                        ),
-                        "kv_lod_cpu": summarize_tensor(
-                            metadata.extra_attn_metadata.kv_lod_cpu
-                        ),
-                        "cum_q_lod_cpu": summarize_tensor(
-                            getattr(self, "cum_q_lod_cpu", None)
-                        ),
-                        "cum_kv_lod_cpu": summarize_tensor(
-                            getattr(self, "cum_kv_lod_cpu", None)
-                        ),
-                    },
-                    ensure_ascii=True,
-                ),
-            )
-
         self.forward_metadata = metadata
 
     def forward_extend(
@@ -1012,12 +1294,29 @@ class KunlunAttentionBackend(AttentionBackend):
                         layer.k_scale,
                         layer.v_scale,
                     )
-                else:
+                elif k_rope is not None:
                     self.token_to_kv_pool.set_mla_kv_buffer(
                         layer,
                         cache_loc,
                         k,
                         k_rope,
+                    )
+                else:
+                    # Upstream MLA convention (e.g. flashinfer_mla_backend):
+                    # k_rope None means k already carries the combined
+                    # latent+rope [B, 1, kv_lora+rope] payload (the
+                    # attn_mqa MQA-style call); MLATokenToKVPool.set_kv_buffer
+                    # writes it into the pool slot directly.
+                    self.token_to_kv_pool.set_kv_buffer(
+                        layer,
+                        KVWriteLoc(
+                            cache_loc,
+                            getattr(
+                                self.forward_metadata, "swa_out_cache_loc", None
+                            ),
+                        ),
+                        k,
+                        v,
                     )
 
         # Use precomputed metadata across all layers
@@ -1124,7 +1423,20 @@ class KunlunAttentionBackend(AttentionBackend):
             cu_seqlens_k_cpu = metadata.extra_attn_metadata.cu_seqlens_k_cpu
 
         # Use Flash Attention for prefill
-        if not self.use_mla:
+        # Kimi-K3's MLA full-attn layers run the non-absorbed "normal core":
+        # the model materializes per-head k/v (attn_mha, save_kv_cache=False)
+        # and calls this backend with an explicit MHA-style payload. Detect
+        # that (heads dim > 1 on k) and take the plain MHA path instead of the
+        # weight-absorbed MLA path, whose pool views assume the compressed
+        # latent layout and would misinterpret these tensors.
+        mha_style_kv = (
+            self.use_mla
+            and k is not None
+            and v is not None
+            and k.dim() >= 3
+            and k.shape[-2] > 1
+        )
+        if not self.use_mla or mha_style_kv:
             # Do multi-head attention
             key_cache, value_cache = self.token_to_kv_pool.get_kv_buffer(
                 layer.layer_id
@@ -1277,7 +1589,7 @@ class KunlunAttentionBackend(AttentionBackend):
                     out=o_,
                     is_causal=False,
                     is_prefix_cache=True,
-                    block_table=page_table.to(torch.int32).contiguous(),
+                    block_table=page_table,
                     context_qlen_lod_cpu=context_seq_lod_cpu,
                     context_qlen_lod_xpu=context_seq_lod_xpu,
                     context_kvlen_lod_cpu=context_kvlen_lod_cpu,
@@ -1351,6 +1663,11 @@ class KunlunAttentionBackend(AttentionBackend):
             else:
                 o = result
         else:
+            _mla_trace(
+                "branch", layer, forward_batch,
+                attend_prefix_cache=forward_batch.attn_attend_prefix_cache,
+                mha_one_shot=getattr(forward_batch, "mha_one_shot", None),
+            )
             if (
                 forward_batch.attn_attend_prefix_cache is not None
                 and not forward_batch.forward_mode.is_target_verify()
@@ -1417,17 +1734,22 @@ class KunlunAttentionBackend(AttentionBackend):
                 kv_cache = self.token_to_kv_pool.get_key_buffer(
                     layer.layer_id
                 ).to(q.dtype)
-                k_rope = kv_cache[:, :, layer.v_head_dim :]
-                c_kv = kv_cache[:, :, : layer.v_head_dim]
-                k_rope_cache = k_rope.view(
-                    -1,
-                    self.page_size,
-                    layer.tp_k_head_num,
-                    layer.head_dim - layer.v_head_dim,
+                # Combined latent cache, reshaped to a *contiguous* page layout
+                # [num_pages, page_size, 1, v_head_dim + rope_head_dim]. Keep the
+                # nope|rope combined so the fallback selects pages on a small
+                # contiguous slice instead of a non-contiguous nope-only view
+                # (which would force index_select to copy the whole pool).
+                kv_cache_page = kv_cache.reshape(
+                    -1, self.page_size, 1, layer.head_dim
                 )
-                c_kv_cache = c_kv.view(
-                    -1, self.page_size, layer.tp_v_head_num, layer.v_head_dim
-                )
+                if _MLA_TRACE:
+                    _mla_trace(
+                        "absorbed_torch_fallback", layer, forward_batch,
+                        q=q, kv_cache_page=kv_cache_page, page_table=page_table,
+                        cache_seqlens=cache_seqlens, cu_seqlens_q=cu_seqlens_q,
+                        kv_blocks=int(-(-int(cache_seqlens.max().item()) // 256)),
+                        cache_seqlens_vals=cache_seqlens.tolist(),
+                    )
                 if q_rope is not None:
                     q_nope = q.view(-1, layer.tp_q_head_num, layer.v_head_dim)
                     q_rope = q_rope.view(
@@ -1438,46 +1760,35 @@ class KunlunAttentionBackend(AttentionBackend):
                     q_nope = q_all[:, :, : layer.v_head_dim]
                     q_rope = q_all[:, :, layer.v_head_dim :]
 
-                result = flash_attn_with_kvcache(
-                    q=q_rope,
-                    k_cache=k_rope_cache,
-                    v_cache=c_kv_cache,
-                    qv=q_nope,
-                    page_table=page_table,
-                    cache_seqlens=cache_seqlens,
-                    cu_seqlens_q=cu_seqlens_q,
-                    cu_seqlens_k_new=cu_seqlens_k if not use_local_attn else None,
-                    max_seqlen_q=max_seqlen_q,
+                result = _mla_prefill_attention(
+                    q_rope,
+                    q_nope,
+                    kv_cache_page,
+                    page_table,
+                    cache_seqlens,
+                    cu_seqlens_q,
                     softmax_scale=layer.scaling,
                     causal=False if use_cascade_attn else causal,
+                    v_head_dim=layer.v_head_dim,
+                    rope_head_dim=layer.head_dim - layer.v_head_dim,
                     softcap=layer.logit_cap,
-                    k_descale=k_descale,
-                    v_descale=v_descale,
                     return_softmax_lse=use_cascade_attn,
-                    num_splits=self.num_splits,
                 )
                 if use_cascade_attn:
                     o, softmax_lse, *rest = result
-                    o_expand, softmax_lse_expand, *rest_expand = (
-                        flash_attn_with_kvcache(
-                            q=q_rope,
-                            k_cache=k_rope_cache,
-                            v_cache=c_kv_cache,
-                            qv=q_nope,
-                            page_table=self.forward_metadata_spec_decode_expand.page_table,
-                            cache_seqlens=self.forward_metadata_spec_decode_expand.cache_seqlens_int32,
-                            cu_seqlens_q=self.forward_metadata_spec_decode_expand.cu_seqlens_q,
-                            cu_seqlens_k_new=self.forward_metadata_spec_decode_expand.cu_seqlens_k,
-                            max_seqlen_q=self.forward_metadata_spec_decode_expand.max_seq_len_q,
-                            softmax_scale=layer.scaling,
-                            causal=False,
-                            window_size=window_size,
-                            softcap=layer.logit_cap,
-                            k_descale=k_descale,
-                            v_descale=v_descale,
-                            return_softmax_lse=True,
-                            num_splits=self.num_splits,
-                        )
+                    o_expand, softmax_lse_expand = _torch_paged_mla_attention(
+                        q_rope,
+                        q_nope,
+                        kv_cache_page,
+                        self.forward_metadata_spec_decode_expand.page_table,
+                        self.forward_metadata_spec_decode_expand.cache_seqlens_int32,
+                        self.forward_metadata_spec_decode_expand.cu_seqlens_q,
+                        softmax_scale=layer.scaling,
+                        causal=False,
+                        v_head_dim=layer.v_head_dim,
+                        rope_head_dim=layer.head_dim - layer.v_head_dim,
+                        softcap=layer.logit_cap,
+                        return_softmax_lse=True,
                     )
                     o, _ = merge_state_v2_wrapper(
                         o,
@@ -1527,12 +1838,29 @@ class KunlunAttentionBackend(AttentionBackend):
                         layer.k_scale,
                         layer.v_scale,
                     )
-                else:
+                elif k_rope is not None:
                     self.token_to_kv_pool.set_mla_kv_buffer(
                         layer,
                         cache_loc,
                         k,
                         k_rope,
+                    )
+                else:
+                    # Upstream MLA convention (e.g. flashinfer_mla_backend):
+                    # k_rope None means k already carries the combined
+                    # latent+rope [B, 1, kv_lora+rope] payload (the
+                    # attn_mqa MQA-style call); MLATokenToKVPool.set_kv_buffer
+                    # writes it into the pool slot directly.
+                    self.token_to_kv_pool.set_kv_buffer(
+                        layer,
+                        KVWriteLoc(
+                            cache_loc,
+                            getattr(
+                                self.forward_metadata, "swa_out_cache_loc", None
+                            ),
+                        ),
+                        k,
+                        v,
                     )
 
         # Use precomputed metadata across all layers
@@ -1748,59 +2076,33 @@ class KunlunAttentionBackend(AttentionBackend):
                 q_rope = q_rope.view(
                     -1, layer.tp_q_head_num, layer.head_dim - layer.v_head_dim
                 )
+                q_full = torch.cat([q_nope, q_rope], dim=-1)
             else:
-                q_all = q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim)
-                q_nope = q_all[:, :, : layer.v_head_dim]
-                q_rope = q_all[:, :, layer.v_head_dim :]
+                q_full = q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim)
+            if q_full.dim() == 3:
+                q_full = q_full.unsqueeze(1)  # [B, 1, H, D] as the op expects
             max_seqlen_q = metadata.max_seq_len_q
 
-            result = flash_attn_with_kvcache(
-                q=q_rope,
-                k_cache=k_rope_cache,
-                v_cache=c_kv_cache,
-                qv=q_nope,
-                page_table=metadata.page_table,
+            # The FA3 ``flash_attn_with_kvcache`` (rope q + qv=latent split
+            # form) is a stub on Kunlun. ``kunlun_ops.flash_mla_with_kvcache``
+            # implements the same absorbed-MLA decode over the full
+            # [latent|rope] cache rows (q [B, 1, H, kv_lora+rope] against
+            # k_cache [pages, page, 1, kv_lora+rope], head_dim_v = kv_lora).
+            import kunlun_ops as _kl_ops
+
+            result = _kl_ops.flash_mla_with_kvcache(
+                q=q_full,
+                k_cache=kv_cache.view(
+                    -1, self.page_size, layer.tp_k_head_num, layer.head_dim
+                ),
+                block_table=metadata.page_table,
                 cache_seqlens=metadata.cache_seqlens_int32,
-                cu_seqlens_q=metadata.cu_seqlens_q,
-                cu_seqlens_k_new=metadata.cu_seqlens_k,
-                max_seqlen_q=max_seqlen_q,
+                head_dim_v=layer.v_head_dim,
                 softmax_scale=layer.scaling,
-                causal=False if use_cascade_attn else causal,
-                softcap=layer.logit_cap,
-                k_descale=k_descale,
-                v_descale=v_descale,
-                return_softmax_lse=use_cascade_attn,  # softmax_lse is needed for merge states
-                num_splits=self.num_splits,
+                causal=causal,
+                cache_seqlens_cpu=metadata.cache_seqlens_int32.to("cpu"),
             )
-            if use_cascade_attn:
-                o, softmax_lse, *rest = result
-                o_expand, softmax_lse_expand, *rest_expand = flash_attn_with_kvcache(
-                    q=q_rope,
-                    k_cache=k_rope_cache,
-                    v_cache=c_kv_cache,
-                    qv=q_nope,
-                    page_table=self.forward_metadata_spec_decode_expand.page_table,
-                    cache_seqlens=self.forward_metadata_spec_decode_expand.cache_seqlens_int32,
-                    cu_seqlens_q=self.forward_metadata_spec_decode_expand.cu_seqlens_q,
-                    cu_seqlens_k_new=self.forward_metadata_spec_decode_expand.cu_seqlens_k,
-                    max_seqlen_q=self.forward_metadata_spec_decode_expand.max_seq_len_q,
-                    softmax_scale=layer.scaling,
-                    causal=False,
-                    window_size=window_size,
-                    softcap=layer.logit_cap,
-                    k_descale=k_descale,
-                    v_descale=v_descale,
-                    return_softmax_lse=True,
-                    num_splits=self.num_splits,
-                )
-                o, _ = merge_state_v2(
-                    o,
-                    softmax_lse.T.contiguous(),
-                    o_expand,
-                    softmax_lse_expand.T.contiguous(),
-                )
-            else:
-                o = result
+            o = result
         return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
 
     def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int):

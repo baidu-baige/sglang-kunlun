@@ -1,3 +1,5 @@
+# Copyright 2026 Baidu, Inc.
+# Licensed under the Apache License, Version 2.0.
 """Plugin hooks for the DeepSeek-V4 FP16/BF16 index cache."""
 
 from __future__ import annotations

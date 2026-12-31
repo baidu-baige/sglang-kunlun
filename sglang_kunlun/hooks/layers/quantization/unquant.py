@@ -1,3 +1,5 @@
+# Copyright 2026 Baidu, Inc.
+# Licensed under the Apache License, Version 2.0.
 """REPLACE ``UnquantizedFusedMoEMethod.apply`` with a kunlun_ops moe path.
 
 Source: kunlun-0.5.10-mimo: sgl-kernel/.../patch/layers/quantization/unquant.py.
@@ -120,15 +122,6 @@ def unquantized_fused_moe_apply_kunlun(
     )
 
     d = y.shape[-1] // 2
-    # GLM-5-Next sets swiglu_limit=10.0 and upstream clamps gate/up *before*
-    # silu_and_mul (moe_runner/triton_utils/fused_moe.py:637-640; the kunlun
-    # w8a8_int8 hook does the same at w8a8_int8.py:371-377). kunlun_ops.swiglu
-    # takes no limit, so without this clamp the routed experts run unclamped.
-    swiglu_limit = self.moe_runner_config.swiglu_limit
-    if swiglu_limit is not None:
-        _lim = float(swiglu_limit)
-        y[..., :d].clamp_(max=_lim)
-        y[..., d:].clamp_(min=-_lim, max=_lim)
     out1 = torch.empty(y.shape[:-1] + (d,), dtype=y.dtype, device=y.device)
     kunlun_ops.swiglu(x=y, y=out1)
     out1 = out1.reshape(-1, out1.shape[-1])
@@ -161,21 +154,24 @@ def unquantized_fused_moe_apply_kunlun(
         y=hidden_states,
     )
 
-    # Upstream passes `apply_routed_scaling_factor=not
-    # layer.should_fuse_routed_scaling_factor_in_topk` into its moe runner, i.e.
-    # whenever the topk weights do not already carry routed_scaling_factor the
-    # MoE method itself must apply it. DeepseekV2MoE depends on that: its CUDA
-    # branch deliberately skips `final_hidden_states *= routed_scaling_factor`.
-    # moe_post only applies normed_scale/dequant_scale, so without this the
-    # whole routed output (incl. the fused shared expert, whose topk weight is
-    # routed_sum / routed_scaling_factor) comes out routed_scaling_factor times
-    # too small -- measured as a uniform 2.4956x deficit on GLM-5-Next.
-    routed_scaling_factor = self.moe_runner_config.routed_scaling_factor
-    if (
-        not getattr(layer, "should_fuse_routed_scaling_factor_in_topk", False)
-        and routed_scaling_factor is not None
-        and routed_scaling_factor != 1.0
-    ):
-        hidden_states.mul_(routed_scaling_factor)
-
     return StandardCombineInput(hidden_states=hidden_states)
+
+
+@plugin_hook(
+    "sglang.srt.layers.quantization.unquant.UnquantizedLinearMethod.apply",
+    type=HookType.AROUND,
+)
+def unquantized_linear_apply_kunlun(original_fn, self, layer, x, bias=None):
+    """Cast activation/bias to the weight dtype before the Kunlun-rewritten
+    ``F.linear`` / ``fc_fusion``, which requires ``x.dtype == weight.dtype``.
+
+    The MTP/NextN draft feeds fp32 activations into fp16 unquantized weights,
+    crashing with ``fc_fusion execution failed: lhs and rhs must have the same
+    data type. Got lhs: Float, rhs: Half``. No-op when dtypes already match.
+    """
+    w = getattr(layer, "weight", None)
+    if w is not None and isinstance(x, torch.Tensor) and x.dtype != w.dtype:
+        x = x.to(w.dtype)
+        if bias is not None and isinstance(bias, torch.Tensor) and bias.dtype != w.dtype:
+            bias = bias.to(w.dtype)
+    return original_fn(self, layer, x, bias)

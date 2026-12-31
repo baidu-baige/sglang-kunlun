@@ -1,0 +1,1991 @@
+Subject: [PATCH 10/21] glm53: openai-serving
+
+Carry request fields and timing through HTTP, OpenAI and SSE. Review AS and content detection with scheduler-io.
+
+diff --git a/python/sglang/srt/entrypoints/http_server.py b/python/sglang/srt/entrypoints/http_server.py
+index ac38b4668c..59c5cdeb89 100644
+--- a/python/sglang/srt/entrypoints/http_server.py
++++ b/python/sglang/srt/entrypoints/http_server.py
+@@ -21,7 +21,9 @@ import asyncio
+ import dataclasses
+ import logging
+ import os
++import re
+ import ssl
++import subprocess
+ import tempfile
+ import threading
+ import time
+@@ -114,6 +116,7 @@ from sglang.srt.entrypoints.warmup import execute_warmups
+ from sglang.srt.environ import envs
+ from sglang.srt.function_call.function_call_parser import FunctionCallParser
+ from sglang.srt.managers.io_struct import (
++    AbortLowAcceptRateReqInput,
+     AbortReq,
+     AttachHiCacheStorageReqInput,
+     CheckWeightsReqInput,
+@@ -168,6 +171,7 @@ from sglang.srt.server_args import PortArgs, ServerArgs
+ from sglang.srt.utils import (
+     add_prometheus_middleware,
+     add_prometheus_track_response_middleware,
++    configure_logger,
+     delete_directory,
+     get_bool_env_var,
+     is_mps,
+@@ -236,6 +240,13 @@ async def init_multi_tokenizer() -> ServerArgs:
+     port_args.tokenizer_ipc_name = (
+         f"ipc://{tempfile.NamedTemporaryFile(delete=False).name}"
+     )
++
++    # Configure logger to align with other sglang subprocess entry points;
++    # uvicorn spawns this worker via multiprocessing.get_context("spawn"),
++    # so without this call the worker inherits whatever (mis)configuration
++    # the parent left on the root logger after re-import.
++    configure_logger(server_args, f" Tokenizer {os.getpid()}")
++
+     logger.info(
+         f"Start multi-tokenizer worker process {os.getpid()}, "
+         f"ipc_name={port_args.tokenizer_ipc_name}"
+@@ -321,7 +332,9 @@ async def lifespan(fast_api_app: FastAPI):
+         _global_state.tokenizer_manager, _global_state.template_manager
+     )
+     fast_api_app.state.openai_serving_tokenize = OpenAIServingTokenize(
+-        _global_state.tokenizer_manager, _global_state.template_manager
++        _global_state.tokenizer_manager,
++        fast_api_app.state.openai_serving_chat,
++        fast_api_app.state.openai_serving_completion,
+     )
+     fast_api_app.state.openai_serving_detokenize = OpenAIServingDetokenize(
+         _global_state.tokenizer_manager
+@@ -522,7 +535,7 @@ def _anthropic_error_response(*, status_code: int, error_type: str, message: str
+ 
+ 
+ @app.exception_handler(HTTPException)
+-async def validation_exception_handler(request: Request, exc: HTTPException):
++async def http_exception_handler(request: Request, exc: HTTPException):
+     """Enrich HTTP exception with status code and other details.
+ 
+     For /v1/responses, emit OpenAI-style nested error envelope:
+@@ -579,7 +592,9 @@ async def validation_exception_handler(request: Request, exc: HTTPException):
+ 
+ # Custom exception handlers to change validation error status codes
+ @app.exception_handler(RequestValidationError)
+-async def validation_exception_handler(request: Request, exc: RequestValidationError):
++async def request_validation_exception_handler(
++    request: Request, exc: RequestValidationError
++):
+     """Override FastAPI's default 422 validation error with 400.
+ 
+     For /v1/messages, emit Anthropic-style envelope and scrub the message so
+@@ -642,8 +657,27 @@ async def validate_json_request(raw_request: Request):
+ 
+ ##### Native API endpoints #####
+ 
++def stopped_by_external():
++    """
++    Check if the stop signal is triggered by reading a signal file.
++    """
++    signal_path = os.environ.get("SGLANG_STOP_SIGNAL_DIR", "/run/sglang/stop")
++    if not signal_path:
++        return False
++
++    try:
++        if os.path.exists(signal_path):
++            with open(signal_path, 'r') as file:
++                return file.read().strip().lower() == "stop"
++    except Exception as e:
++        logger.info(f"Error reading stop signal file: {e}")
++
++    return False
++
+ 
++@app.get("/ready")
+ @app.get("/health")
++@app.get("/health_forward")
+ @app.get("/health_generate")
+ async def health_generate(request: Request) -> Response:
+     """
+@@ -653,6 +687,10 @@ async def health_generate(request: Request) -> Response:
+     If the server is not running anything, this request will be run, so we know whether the server is healthy.
+     """
+ 
++    if request.url.path.rstrip("/") == "/ready" and stopped_by_external():
++        logger.warn("Server is shutting down")
++        return Response(content="Server is shutting down", status_code=507)
++
+     if _global_state.tokenizer_manager.gracefully_exit:
+         logger.info("Health check request received during shutdown. Returning 503.")
+         return Response(status_code=503)
+@@ -720,6 +758,39 @@ async def health_generate(request: Request) -> Response:
+     return Response(status_code=503)
+ 
+ 
++@app.get("/get_instance_info")
++async def get_instance_info():
++    "Get the instance information."
++    chunked_prefill_enabled = (
++        _global_state.tokenizer_manager.server_args.chunked_prefill_size != -1
++    )
++    current_input_tokens = 0
++    for state in _global_state.tokenizer_manager.rid_to_state.values():
++        if hasattr(state, "obj") and hasattr(state.obj, "input_ids"):
++            if isinstance(state.obj.input_ids, list):
++                current_input_tokens += len(state.obj.input_ids)
++
++    max_running_requests = None
++    if _global_state.tokenizer_manager.server_args.max_running_requests:
++        max_running_requests = (
++            _global_state.tokenizer_manager.server_args.max_running_requests
++            * _global_state.tokenizer_manager.server_args.dp_size
++        )
++
++    return {
++        "kv_role": _global_state.tokenizer_manager.server_args.disaggregation_mode,
++        "dp_ranks": list(range(_global_state.tokenizer_manager.server_args.dp_size)),
++        "dp_size": _global_state.tokenizer_manager.server_args.dp_size,
++        "tp_size": _global_state.tokenizer_manager.server_args.tp_size,
++        "nnodes": _global_state.tokenizer_manager.server_args.nnodes,
++        "chunked_prefill_enabled": chunked_prefill_enabled,
++        "chunked_prefill_size": _global_state.tokenizer_manager.server_args.chunked_prefill_size,
++        "active_request_count": len(_global_state.tokenizer_manager.rid_to_state),
++        "max_running_requests": max_running_requests,
++        "current_input_tokens": current_input_tokens,
++    }
++
++
+ @app.get("/get_model_info")
+ async def get_model_info():
+     """Get the model information (deprecated - use /model_info instead)."""
+@@ -945,9 +1016,34 @@ async def classify_request(obj: EmbeddingReqInput, request: Request):
+ 
+ @app.api_route("/flush_cache", methods=["GET", "POST"])
+ @auth_level(AuthLevel.ADMIN_OPTIONAL)
+-async def flush_cache(timeout: float = Query(0.0, ge=0.0)):
+-    """Flush the radix cache."""
+-    ret = await _global_state.tokenizer_manager.flush_cache(timeout_s=timeout)
++async def flush_cache(
++    timeout: float = Query(0.0, ge=0.0),
++    evict_evictable: bool = Query(
++        False, description="Evict available device blocks while retaining AS data."
++    ),
++):
++    """Flush the radix cache, or only evict available device blocks."""
++    # The scheduler refuses to flush while requests are in flight. Health
++    # checks (and other background traffic) frequently keep the batch
++    # non-empty, so retry until the scheduler goes idle.
++    MAX_RETRIES = 10
++    RETRY_INTERVAL_S = 1.0
++    ret = None
++    for attempt in range(1, MAX_RETRIES + 1):
++        ret = await _global_state.tokenizer_manager.flush_cache(
++            timeout_s=timeout, evict_evictable=evict_evictable
++        )
++        if ret.success:
++            break
++        logger.info(
++            "[/flush_cache] attempt %d/%d failed (batch not empty), "
++            "retrying in %.1fs",
++            attempt,
++            MAX_RETRIES,
++            RETRY_INTERVAL_S,
++        )
++        if attempt < MAX_RETRIES:
++            await asyncio.sleep(RETRY_INTERVAL_S)
+     if ret.success:
+         content = (
+             "Cache flushed.\nPlease check backend logs for more details. "
+@@ -1046,6 +1142,183 @@ async def clear_hicache_storage_backend():
+     )
+ 
+ 
++# example usage:
++#   # Clear device and memory caches:
++#   curl -X POST http://127.0.0.1:30000/clear_all_cache
++#   # Clear only the memory cache on every node of this instance:
++#   curl -X POST 'http://127.0.0.1:30000/clear_all_cache?memory_only=true'
++#
++# The memory-cache service port defaults to 8080 and can be overridden via
++# SGLANG_HOST_CACHE_PORT. In a federated deployment, FED_MEMBER_FILE points to a
++# file containing all member IPs; single-node deployments fall back to
++# ``hostname -i``.
++@app.api_route("/clear_all_cache", methods=["GET", "POST"])
++@auth_level(AuthLevel.ADMIN_OPTIONAL)
++async def clear_all_cache(
++    memory_only: bool = Query(
++        False, description="Only clear the memory cache; keep the device KV cache."
++    ),
++):
++    """Clear caches, optionally clearing only memory caches on all nodes."""
++    lines = []
++    all_ok = True
++
++    logger.info("[/clear_all_cache] received request, memory_only=%s", memory_only)
++
++    # Device cache: scheduler evicts in rounds while retiring completed AS writes. In
++    # memory-only mode it must be retained for callers that need independent
++    # control of the two cache tiers.
++    if memory_only:
++        lines.append("[device] skipped (memory_only=true)")
++    else:
++        logger.info("[/clear_all_cache] clearing device cache ...")
++        try:
++            device_ret = await _global_state.tokenizer_manager.flush_cache(
++                evict_evictable=True
++            )
++            device_ok = bool(device_ret.success)
++        except Exception as e:
++            device_ok = False
++            lines.append(f"[device] exception: {e}")
++            logger.exception("[/clear_all_cache] device cache clear raised")
++        if device_ok:
++            lines.append("[device] evicted evictable blocks")
++        else:
++            lines.append("[device] evict failed; see backend logs")
++            all_ok = False
++
++    # Memory cache: federated instances expose all DP member IPs through the
++    # file referenced by FED_MEMBER_FILE. Clear those nodes concurrently;
++    # ``hostname -i`` is only a fallback for deployments without federation.
++    logger.info("[/clear_all_cache] clearing memory cache on all nodes ...")
++    host_port = os.environ.get("SGLANG_HOST_CACHE_PORT", "8080")
++    fed_member_file = os.environ.get("FED_MEMBER_FILE")
++    try:
++        if fed_member_file:
++
++            def _read_member_file() -> str:
++                """Read the federated member list from its mounted file."""
++                with open(fed_member_file, encoding="utf-8") as member_file:
++                    return member_file.read()
++
++            raw_members = await asyncio.to_thread(_read_member_file)
++            # The current format is comma-separated, e.g.
++            # ``192.0.2.1,192.0.2.2``. Also accept whitespace/newlines
++            # so a harmless formatting change in the mounted file still works.
++            host_ips = re.findall(r"[^,\s]+", raw_members)
++            discovery_source = f"FED_MEMBER_FILE={fed_member_file}"
++        else:
++            raw = await asyncio.to_thread(
++                subprocess.check_output, ["hostname", "-i"], timeout=5
++            )
++            host_ips = raw.decode().strip().split()
++            discovery_source = "hostname -i"
++
++        host_ips = list(dict.fromkeys(host_ips))
++        if not host_ips:
++            raise RuntimeError(f"{discovery_source} returned no node IP")
++        logger.info(
++            "[/clear_all_cache] discovered memory-cache nodes from %s: %s",
++            discovery_source,
++            host_ips,
++        )
++        lines.append(f"[memory] nodes ({discovery_source}): {host_ips}")
++    except Exception as e:
++        host_ips = []
++        lines.append(f"[memory] failed to discover instance nodes: {e}")
++        logger.exception("[/clear_all_cache] failed to discover instance nodes")
++        all_ok = False
++
++    # AIBrix /debug/GetIndexSize returns plain text lines like:
++    #   "ns: <namespace> idx size <N>"
++    size_line = re.compile(r"ns:\s*(\S+)\s+idx\s+size\s+(\d+)")
++
++    def _parse_index_size(text: str) -> dict:
++        """Parse namespace sizes returned by the memory-cache service."""
++        return {m.group(1): int(m.group(2)) for m in size_line.finditer(text or "")}
++
++    async def _clear_memory_cache(host_ip: str) -> tuple[list[str], bool]:
++        """Clear one node; blocking requests calls run outside the event loop."""
++        base = f"http://{host_ip}:{host_port}"
++        node_lines = []
++        node_ok = True
++        logger.info("[/clear_all_cache] memory cache service base=%s", base)
++
++        try:
++            resp = await asyncio.to_thread(
++                requests.get, f"{base}/debug/GetIndexSize/", timeout=10
++            )
++            resp.raise_for_status()
++            sizes_before = _parse_index_size(resp.text)
++        except Exception as e:
++            node_lines.append(f"[memory:{host_ip}] GetIndexSize before failed: {e}")
++            logger.exception("[/clear_all_cache] GetIndexSize before failed: %s", base)
++            return node_lines, False
++
++        namespaces = list(sizes_before)
++        node_lines.append(f"[memory:{host_ip}] before: {sizes_before}")
++        for namespace in namespaces:
++            try:
++                resp = await asyncio.to_thread(
++                    requests.get,
++                    f"{base}/op/evictBlocks",
++                    params={
++                        "namespace": namespace,
++                        "clearCacheWithExpireAt": "true",
++                    },
++                    timeout=30,
++                )
++                if resp.status_code == 200:
++                    node_lines.append(
++                        f"[memory:{host_ip}] evicted namespace={namespace}"
++                    )
++                else:
++                    node_lines.append(
++                        f"[memory:{host_ip}] evictBlocks namespace={namespace} "
++                        f"status={resp.status_code} body={resp.text[:200]}"
++                    )
++                    node_ok = False
++            except Exception as e:
++                node_lines.append(
++                    f"[memory:{host_ip}] evictBlocks namespace={namespace} error: {e}"
++                )
++                node_ok = False
++
++        # Read back the sizes so a successful HTTP call cannot mask a failed
++        # eviction. Keep the values in the response for operational diagnosis.
++        try:
++            resp = await asyncio.to_thread(
++                requests.get, f"{base}/debug/GetIndexSize/", timeout=10
++            )
++            resp.raise_for_status()
++            sizes_after = _parse_index_size(resp.text)
++            node_lines.append(f"[memory:{host_ip}] after: {sizes_after}")
++            if any(sizes_after.get(ns, 0) > 0 for ns in namespaces):
++                node_lines.append(
++                    f"[memory:{host_ip}] cache is not empty after eviction"
++                )
++                node_ok = False
++        except Exception as e:
++            node_lines.append(f"[memory:{host_ip}] GetIndexSize after failed: {e}")
++            node_ok = False
++
++        return node_lines, node_ok
++
++    if host_ips:
++        node_results = await asyncio.gather(
++            *(_clear_memory_cache(host_ip) for host_ip in host_ips)
++        )
++        for node_lines, node_ok in node_results:
++            lines.extend(node_lines)
++            all_ok = all_ok and node_ok
++
++    logger.info("[/clear_all_cache] done, overall_success=%s", all_ok)
++    return Response(
++        content="\n".join(lines) + "\n",
++        status_code=200 if all_ok else HTTPStatus.MULTI_STATUS,
++    )
++
++
+ # example usage:
+ # curl -s -X PUT http://127.0.0.1:30000/hicache/storage-backend \
+ #  -H 'Content-Type: application/json' \
+@@ -1597,6 +1870,30 @@ async def abort_request(obj: Annotated[AbortReq, Body()], request: Request):
+         return _create_error_response(e)
+ 
+ 
++@app.post("/abort_low_accept_rate_requests")
++@auth_level(AuthLevel.ADMIN_OPTIONAL)
++async def abort_low_accept_rate_requests(
++    obj: AbortLowAcceptRateReqInput, request: Request
++):
++    """Abort requests whose MTP accept rate is low and generated output length is long."""
++    try:
++        ret = await _global_state.tokenizer_manager.abort_low_accept_rate_requests(
++            accept_rate=obj.accept_rate,
++            context_len=obj.context_len,
++        )
++        return ORJSONResponse(
++            {
++                "success": ret.success,
++                "aborted_count": ret.aborted_count,
++                "aborted_rids": ret.aborted_rids,
++                "message": ret.message,
++            },
++            status_code=200 if ret.success else HTTPStatus.BAD_REQUEST,
++        )
++    except ValueError as e:
++        return _create_error_response(e)
++
++
+ @app.post("/parse_function_call")
+ async def parse_function_call_request(
+     obj: Annotated[ParseFunctionCallReq, Body()], request: Request
+@@ -1694,8 +1991,9 @@ async def continue_generation(
+ @app.post("/v1/completions", dependencies=[Depends(validate_json_request)])
+ async def openai_v1_completions(request: CompletionRequest, raw_request: Request):
+     """OpenAI-compatible text completion endpoint."""
++    tokenizer_rev_request_time = time.time()
+     return await raw_request.app.state.openai_serving_completion.handle_request(
+-        request, raw_request
++        request, raw_request, tokenizer_rev_request_time
+     )
+ 
+ 
+@@ -1704,8 +2002,9 @@ async def openai_v1_chat_completions(
+     request: ChatCompletionRequest, raw_request: Request
+ ):
+     """OpenAI-compatible chat completion endpoint."""
++    tokenizer_rev_request_time = time.time()
+     return await raw_request.app.state.openai_serving_chat.handle_request(
+-        request, raw_request
++        request, raw_request, tokenizer_rev_request_time
+     )
+ 
+ 
+@@ -1733,6 +2032,32 @@ async def openai_v1_classify(request: ClassifyRequest, raw_request: Request):
+     )
+ 
+ 
++@app.post(
++    "/v1/chat/tokenize",
++    response_class=ORJSONResponse,
++    dependencies=[Depends(validate_json_request)],
++)
++async def openai_v1_chat_tokenize(request: ChatCompletionRequest, raw_request: Request):
++    """Return scheduler-finalized prompt IDs for a chat request."""
++    return await raw_request.app.state.openai_serving_tokenize.handle_chat_request(
++        request, raw_request
++    )
++
++
++@app.post(
++    "/v1/completions/tokenize",
++    response_class=ORJSONResponse,
++    dependencies=[Depends(validate_json_request)],
++)
++async def openai_v1_completions_tokenize(
++    request: CompletionRequest, raw_request: Request
++):
++    """Return scheduler-finalized prompt IDs for a completion request."""
++    return await raw_request.app.state.openai_serving_tokenize.handle_completions_request(
++        request, raw_request
++    )
++
++
+ @app.post(
+     "/v1/tokenize",
+     response_class=ORJSONResponse,
+diff --git a/python/sglang/srt/entrypoints/openai/protocol.py b/python/sglang/srt/entrypoints/openai/protocol.py
+index 2352e55313..6a28bcfd05 100644
+--- a/python/sglang/srt/entrypoints/openai/protocol.py
++++ b/python/sglang/srt/entrypoints/openai/protocol.py
+@@ -268,6 +268,23 @@ class FileDeleteResponse(BaseModel):
+     deleted: bool
+ 
+ 
++class KVTransferParams(BaseModel):
++    """Parameters used to locate and transfer prefix KV cache blocks."""
++
++    # AttentionStore prefix-cache location and remote-hit hints.
++    as_block_hashs: Optional[List[int]] = None
++    as_kv_cache_params: Optional[dict] = None
++    max_hit_host_ip: Optional[List[str]] = None
++    max_hit_token_len: Optional[List[int]] = None
++
++
++class KVCacheParams(BaseModel):
++    """Request-level KV cache policy parameters."""
++
++    need_caching: bool = False
++    expire_at: int = 0
++
++
+ class BatchRequest(BaseModel):
+     input_file_id: (
+         str  # The ID of an uploaded file that contains requests for the new batch
+@@ -301,7 +318,10 @@ class BatchResponse(BaseModel):
+ 
+ 
+ def _migrate_deprecated_dp_rank(values: dict) -> dict:
+-    if isinstance(values, dict) and values.get("data_parallel_rank") is not None:
++    if not isinstance(values, dict):
++        return values
++
++    if values.get("data_parallel_rank") is not None:
+         import warnings
+ 
+         warnings.warn(
+@@ -311,6 +331,14 @@ def _migrate_deprecated_dp_rank(values: dict) -> dict:
+         )
+         if values.get("routed_dp_rank") is None:
+             values["routed_dp_rank"] = values["data_parallel_rank"]
++
++    # Keep the pre-0.5.16 request name as an API compatibility alias while the
++    # runtime uses the target branch's disaggregation-specific field.
++    if (
++        values.get("peer_data_parallel_rank") is not None
++        and values.get("disagg_prefill_dp_rank") is None
++    ):
++        values["disagg_prefill_dp_rank"] = values["peer_data_parallel_rank"]
+     return values
+ 
+ 
+@@ -363,6 +391,10 @@ class CompletionRequest(BaseModel):
+     response_format: Optional[Union[ResponseFormat, StructuralTagResponseFormat]] = None
+     custom_params: Optional[Dict] = None
+     custom_logit_processor: Optional[str] = None
++    # Thinking budget (only limits <think>...</think>)
++    thinking_budget: Optional[int] = None
++    # Must NOT include </think>; server will append end token when injecting.
++    thinking_prompt_token_ids: Optional[List[int]] = None
+ 
+     images_config: Optional[Dict] = None
+ 
+@@ -377,6 +409,8 @@ class CompletionRequest(BaseModel):
+     disagg_prefill_dp_rank: Optional[int] = None
+     # Deprecated: use routed_dp_rank instead
+     data_parallel_rank: Optional[int] = None
++    # Deprecated: use disagg_prefill_dp_rank instead
++    peer_data_parallel_rank: Optional[int] = None
+ 
+     # For request id
+     rid: Optional[Union[List[str], str]] = None
+@@ -389,6 +423,11 @@ class CompletionRequest(BaseModel):
+ 
+     # For custom metric labels
+     custom_labels: Optional[Dict[str, str]] = None
++    trace_config: Optional[Dict[str, Any]] = None
++
++    # For AttentionStore (AS) secondary cache
++    kv_transfer_params: Optional[KVTransferParams] = None
++    kv_cache_params: Optional[KVCacheParams] = None
+ 
+     @model_validator(mode="before")
+     @classmethod
+@@ -451,6 +490,7 @@ class CompletionResponse(BaseModel):
+     usage: UsageInfo
+     metadata: Optional[Dict[str, Any]] = None
+     sglext: Optional[SglExt] = None
++    trace_info: Optional[Union[List[Dict[str, Any]], Dict[str, Any]]] = None
+ 
+     @model_serializer(mode="wrap")
+     def _serialize(self, handler):
+@@ -463,6 +503,7 @@ class CompletionResponse(BaseModel):
+ class CompletionResponseStreamChoice(BaseModel):
+     index: int
+     text: str
++    tokens: int
+     logprobs: Optional[LogProbs] = None
+     finish_reason: Optional[Literal["stop", "length", "content_filter", "abort"]] = None
+     matched_stop: Union[None, int, str] = None
+@@ -490,6 +531,7 @@ class CompletionStreamResponse(BaseModel):
+     choices: List[CompletionResponseStreamChoice]
+     usage: Optional[UsageInfo] = None
+     sglext: Optional[SglExt] = None
++    trace_info: Optional[Union[List[Dict[str, Any]], Dict[str, Any]]] = None
+ 
+     @model_serializer(mode="wrap")
+     def _serialize(self, handler):
+@@ -757,6 +799,7 @@ class ChatCompletionRequest(BaseModel):
+         "including visible output tokens and reasoning tokens. Input tokens are not included. ",
+     )
+     n: int = 1
++    parallel_tool_calls: bool = True
+     presence_penalty: float = 0.0
+     response_format: Optional[Union[ResponseFormat, StructuralTagResponseFormat]] = None
+     seed: Optional[int] = None
+@@ -813,6 +856,7 @@ class ChatCompletionRequest(BaseModel):
+     no_stop_trim: bool = False
+     ignore_eos: bool = False
+     continue_final_message: bool = False
++    continuation_token_ids: Optional[List[int]] = None
+     skip_special_tokens: bool = True
+     lora_path: Optional[Union[List[Optional[str]], Optional[str]]] = None
+     session_id: Optional[str] = None
+@@ -831,6 +875,10 @@ class ChatCompletionRequest(BaseModel):
+     # Custom logit processor for advanced sampling control
+     custom_logit_processor: Optional[Union[List[Optional[str]], str]] = None
+     custom_params: Optional[Dict] = None
++    # Thinking budget (only limits <think>...</think>)
++    thinking_budget: Optional[int] = None
++    # Must NOT include </think>; server will append end token when injecting.
++    thinking_prompt_token_ids: Optional[List[int]] = None
+ 
+     # Pre-computed prompt token IDs: when provided, bypasses chat template
+     # tokenization entirely.  Messages are still used to derive stop tokens
+@@ -851,12 +899,19 @@ class ChatCompletionRequest(BaseModel):
+     bootstrap_port: Optional[Union[List[Optional[int]], int]] = None
+     bootstrap_room: Optional[Union[List[int], int]] = None
+ 
++    # For AttentionStore (AS) secondary cache
++    kv_transfer_params: Optional[KVTransferParams] = None
++    kv_cache_params: Optional[KVCacheParams] = None
++
+     # For DP routing — external router assigns a specific DP worker
+     routed_dp_rank: Optional[int] = None
+     # For PD disagg — hint telling decode which prefill DP worker has the KV cache
+     disagg_prefill_dp_rank: Optional[int] = None
+     # Deprecated: use routed_dp_rank instead
+     data_parallel_rank: Optional[int] = None
++    # Deprecated: use disagg_prefill_dp_rank instead
++    peer_data_parallel_rank: Optional[int] = None
++    trace_config: Optional[Dict[str, Any]] = None
+ 
+     # OpenAI/SGLang default sampling parameters
+     _DEFAULT_SAMPLING_PARAMS = {
+@@ -872,6 +927,18 @@ class ChatCompletionRequest(BaseModel):
+     def _handle_deprecated_dp_rank(cls, values):
+         return _migrate_deprecated_dp_rank(values)
+ 
++    @model_validator(mode="before")
++    @classmethod
++    def validate_continuation_exclusivity(cls, values):
++        """Validate that continuation_token_ids and continue_final_message are mutually exclusive."""
++        cont_ids = values.get("continuation_token_ids")
++        cont_final = values.get("continue_final_message", False)
++        if cont_ids and len(cont_ids) > 0 and cont_final:
++            raise ValueError(
++                "continuation_token_ids and continue_final_message cannot be used together"
++            )
++        return values
++
+     @model_validator(mode="before")
+     @classmethod
+     def set_tool_choice_default(cls, values):
+@@ -1032,6 +1099,10 @@ class ChatCompletionRequest(BaseModel):
+             "sampling_seed": self.seed,
+             "spaces_between_special_tokens": spaces_between_special_tokens,
+         }
++        if self.thinking_budget is not None:
++            sampling_params["thinking_budget"] = self.thinking_budget
++        if self.thinking_prompt_token_ids is not None:
++            sampling_params["thinking_prompt_token_ids"] = self.thinking_prompt_token_ids
+ 
+         if self.response_format and self.response_format.type == "json_schema":
+             # strict=false may only go unconstrained when the renderer forwards
+@@ -1097,6 +1168,8 @@ class ChatCompletionResponseChoice(BaseModel):
+     prompt_token_ids: Optional[List[int]] = None
+     token_ids: Optional[List[int]] = None
+     meta_info: Optional[Dict[str, Any]] = None
++    # incremental; excludes continuation_token_ids prefix
++    output_token_ids: Optional[List[int]] = None
+ 
+     @model_serializer(mode="wrap")
+     def _serialize(self, handler):
+@@ -1109,6 +1182,8 @@ class ChatCompletionResponseChoice(BaseModel):
+             data.pop("token_ids", None)
+         if self.meta_info is None:
+             data.pop("meta_info", None)
++        if self.output_token_ids is None:
++            data.pop("output_token_ids", None)
+         return data
+ 
+ 
+@@ -1121,6 +1196,7 @@ class ChatCompletionResponse(BaseModel):
+     usage: UsageInfo
+     metadata: Optional[Dict[str, Any]] = None
+     sglext: Optional[SglExt] = None
++    trace_info: Optional[Union[List[Dict[str, Any]], Dict[str, Any]]] = None
+ 
+     @model_serializer(mode="wrap")
+     def _serialize(self, handler):
+@@ -1136,6 +1212,7 @@ class DeltaMessage(BaseModel):
+     reasoning_content: Optional[str] = None
+     tool_calls: Optional[List[ToolCall]] = Field(default=None, examples=[None])
+     hidden_states: Optional[object] = None
++    tokens: Optional[int] = None
+ 
+     @model_serializer(mode="wrap")
+     def _serialize(self, handler):
+@@ -1155,6 +1232,15 @@ class ChatCompletionResponseStreamChoice(BaseModel):
+         ]
+     ] = None
+     matched_stop: Union[None, int, str] = None
++    # incremental; excludes continuation_token_ids prefix
++    output_token_ids: Optional[List[int]] = None
++
++    @model_serializer(mode="wrap")
++    def _serialize(self, handler):
++        data = handler(self)
++        if self.output_token_ids is None:
++            data.pop("output_token_ids", None)
++        return data
+ 
+ 
+ class ChatCompletionStreamResponse(BaseModel):
+@@ -1165,6 +1251,7 @@ class ChatCompletionStreamResponse(BaseModel):
+     choices: List[ChatCompletionResponseStreamChoice]
+     usage: Optional[UsageInfo] = None
+     sglext: Optional[SglExt] = None
++    trace_info: Optional[Union[List[Dict[str, Any]], Dict[str, Any]]] = None
+ 
+     @model_serializer(mode="wrap")
+     def _serialize(self, handler):
+@@ -1350,7 +1437,7 @@ class TokenizeRequest(BaseModel):
+     model_config = ConfigDict(extra="allow")
+ 
+     model: str = DEFAULT_MODEL_NAME
+-    prompt: Optional[Union[str, List[str]]] = None
++    prompt: Optional[Union[str, List[str], List[int], List[List[int]]]] = None
+     messages: Optional[List[ChatCompletionMessageParam]] = None
+     tools: Optional[List[Tool]] = Field(default=None, examples=[None])
+     tool_choice: Optional[Union[ToolChoice, Literal["auto", "required", "none"]]] = (
+diff --git a/python/sglang/srt/entrypoints/openai/serving_base.py b/python/sglang/srt/entrypoints/openai/serving_base.py
+index 164ccdd5a5..fdc532343f 100644
+--- a/python/sglang/srt/entrypoints/openai/serving_base.py
++++ b/python/sglang/srt/entrypoints/openai/serving_base.py
+@@ -4,12 +4,13 @@ import json
+ import logging
+ import uuid
+ from abc import ABC, abstractmethod
+-from typing import TYPE_CHECKING, Any, List, Optional, Tuple, Union
++from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
+ 
+ import orjson
+ from fastapi import HTTPException, Request
+ from fastapi.responses import ORJSONResponse, StreamingResponse
+ 
++from sglang.srt.content_detection.config import DETECTION_CONFIG
+ from sglang.srt.entrypoints.openai.encoding_dsv32 import DS32EncodingError
+ from sglang.srt.entrypoints.openai.protocol import ErrorResponse, OpenAIServingRequest
+ from sglang.srt.managers.io_struct import EmbeddingReqInput, GenerateReqInput
+@@ -71,19 +72,42 @@ class OpenAIServingBase(ABC):
+         return explicit_lora_path
+ 
+     async def handle_request(
+-        self, request: OpenAIServingRequest, raw_request: Request
++        self,
++        request: OpenAIServingRequest,
++        raw_request: Request,
++        tokenizer_rev_request_time: Optional[float] = None,
+     ) -> Union[Any, StreamingResponse, ErrorResponse]:
+         """Handle the specific request type with common pattern
+         If you want to override this method, you should be careful to record the validation time.
+         """
+         received_time = monotonic_time()
+ 
++        if hasattr(request, "rid") and request.rid:
++            logger.info(f"[trace] http server received request {request.rid}")
++
+         try:
+             # Validate request
+             error_msg = self._validate_request(request)
+             if error_msg:
+                 return self.create_error_response(error_msg)
+ 
++            if not DETECTION_CONFIG.enable_trace:
++                if getattr(request, "trace_config", None) is not None:
++                    logger.info(
++                        "CD_ENABLE_TRACE is disabled; trace config for req %s "
++                        "will not take effect",
++                        getattr(request, "rid", None),
++                    )
++                    request.trace_config["enable_trace"] = False
++
++            # Content detection owns tracing when enabled; ordinary request-level
++            # tracing is disabled for those requests and is triggered on detection.
++            if DETECTION_CONFIG.enable_detection and DETECTION_CONFIG.enable_trace:
++                if hasattr(request, "trace_config"):
++                    if request.trace_config is None:
++                        request.trace_config = {}
++                    request.trace_config["enable_trace"] = False
++
+             # Log the raw OpenAI request payload before conversion to tokenized form.
+             request_logger = self.tokenizer_manager.request_logger
+             if request_logger.log_requests and request_logger.log_requests_level >= 2:
+@@ -94,6 +118,8 @@ class OpenAIServingBase(ABC):
+                 request, raw_request
+             )
+ 
++            self._process_trace_config(request, adapted_request)
++
+             if isinstance(adapted_request, (GenerateReqInput, EmbeddingReqInput)):
+                 # Only set timing fields if adapted_request supports them
+                 adapted_request.received_time = received_time
+@@ -101,11 +127,17 @@ class OpenAIServingBase(ABC):
+             # Note(Xinyuan): raw_request below is only used for detecting the connection of the client
+             if hasattr(request, "stream") and request.stream:
+                 return await self._handle_streaming_request(
+-                    adapted_request, processed_request, raw_request
++                    adapted_request,
++                    processed_request,
++                    raw_request,
++                    tokenizer_rev_request_time,
+                 )
+             else:
+                 return await self._handle_non_streaming_request(
+-                    adapted_request, processed_request, raw_request
++                    adapted_request,
++                    processed_request,
++                    raw_request,
++                    tokenizer_rev_request_time,
+                 )
+         except HTTPException as e:
+             return self.create_error_response(
+@@ -175,6 +207,7 @@ class OpenAIServingBase(ABC):
+         adapted_request: GenerateReqInput,
+         request: OpenAIServingRequest,
+         raw_request: Request,
++        tokenizer_rev_request_time: Optional[float] = None,
+     ) -> Union[StreamingResponse, ErrorResponse, ORJSONResponse]:
+         """Handle streaming request
+ 
+@@ -191,6 +224,7 @@ class OpenAIServingBase(ABC):
+         adapted_request: GenerateReqInput,
+         request: OpenAIServingRequest,
+         raw_request: Request,
++        tokenizer_rev_request_time: Optional[float] = None,
+     ) -> Union[Any, ErrorResponse, ORJSONResponse]:
+         """Handle non-streaming request
+ 
+@@ -224,6 +258,45 @@ class OpenAIServingBase(ABC):
+         )
+         return ORJSONResponse(content=error.model_dump(), status_code=status_code)
+ 
++    @staticmethod
++    def _serialize_trace_value(value: Any) -> Any:
++        if hasattr(value, "model_dump"):
++            return value.model_dump(mode="json")
++        if isinstance(value, list):
++            return [OpenAIServingBase._serialize_trace_value(item) for item in value]
++        if isinstance(value, dict):
++            return {
++                key: OpenAIServingBase._serialize_trace_value(item)
++                for key, item in value.items()
++            }
++        return value
++
++    def _process_trace_config(self, request, adapted_request) -> None:
++        cfg = getattr(request, "trace_config", None)
++        if not cfg:
++            return
++        cfg = dict(cfg)
++        if "dump_dir" not in cfg and DETECTION_CONFIG.trace_dump_dir:
++            cfg["dump_dir"] = DETECTION_CONFIG.trace_dump_dir
++        trace_type = cfg.get("trace_type")
++        if trace_type in ("prompt", "all"):
++            if hasattr(request, "messages"):
++                cfg["payload"] = {
++                    "messages": self._serialize_trace_value(request.messages)
++                }
++            elif hasattr(request, "prompt"):
++                cfg["payload"] = {
++                    "prompt": self._serialize_trace_value(request.prompt)
++                }
++        if trace_type in ("logprobs", "all"):
++            adapted_request.return_logprob = True
++            if cfg.get("top_logprobs") is not None:
++                adapted_request.top_logprobs_num = cfg["top_logprobs"]
++        adapted_request.trace_config = cfg
++
++    def _build_trace_info(self, request, meta_info: Optional[Dict[str, Any]] = None):
++        return (meta_info or {}).get("trace_info")
++
+     def create_streaming_error_response(
+         self,
+         message: str,
+diff --git a/python/sglang/srt/entrypoints/openai/serving_chat.py b/python/sglang/srt/entrypoints/openai/serving_chat.py
+index ad1e56cb83..5a34a4827e 100644
+--- a/python/sglang/srt/entrypoints/openai/serving_chat.py
++++ b/python/sglang/srt/entrypoints/openai/serving_chat.py
+@@ -22,6 +22,9 @@ import jinja2
+ import orjson
+ from fastapi import Request
+ from fastapi.responses import ORJSONResponse, StreamingResponse
++from sglang.srt.content_detection.config import DETECTION_CONFIG
++from sglang.srt.content_detection.pipeline import build_detection_pipeline
++from sglang.srt.content_detection.recorder import ChunkInfo, RequestContext
+ from jsonschema import Draft202012Validator, SchemaError
+ 
+ from sglang.srt.entrypoints.openai import encoding_dsv4, encoding_dsv32
+@@ -204,10 +207,20 @@ class OpenAIServingChat(OpenAIServingBase):
+         super().__init__(tokenizer_manager)
+         self.template_manager = template_manager
+         self.tool_call_parser = self.tokenizer_manager.server_args.tool_call_parser
++        # NOTE(liyaolang): Reasoning content is parsed by upstream currently, so we mock it here.
++        self.mocked_disable_reasoning_parser = True
+         self.reasoning_parser = self.tokenizer_manager.server_args.reasoning_parser
++        # The upstream GLM path already separates reasoning from content.
++        # Keep the OpenAI layer from parsing the same text a second time.
++        self.mocked_disable_reasoning_parser = True
+         self.default_chat_template_kwargs = (
+             self.tokenizer_manager.server_args.default_chat_template_kwargs or {}
+         )
++        self.detection_pipeline = (
++            build_detection_pipeline(self.tokenizer_manager.server_args)
++            if DETECTION_CONFIG.enable_detection
++            else None
++        )
+         self._reasoning_detector = None
+         if self.reasoning_parser:
+             try:
+@@ -674,9 +687,36 @@ class OpenAIServingChat(OpenAIServingBase):
+         prompt_tokens: Dict[int, int],
+         reasoning_tokens: Dict[int, int],
+         completion_tokens: Dict[int, int],
++        last_return_tokens: Dict[int, int],
++        pending_output_token_ids: Dict[int, List[int]],
+     ) -> AsyncGenerator[str, None]:
+         """Generate SSE chunks for streaming content."""
+         offset = stream_offsets.get(index, 0)
++        # Number of generated tokens not yet reported through delta.tokens.
++        # completion_tokens is cumulative per choice; with speculative (MTP)
++        # decoding one step can commit several tokens, and the gateway relies
++        # on delta.tokens to count them (restores the pre-0.5.17 contract).
++        current_completion_tokens = completion_tokens.get(index, 0)
++        pending_tokens = max(
++            current_completion_tokens - last_return_tokens.get(index, 0), 0
++        )
++
++        def take_pending_tokens():
++            """Return (tokens, output_token_ids) for the next emitted chunk.
++
++            output_token_ids is the incremental token list accrued since the
++            last emitted chunk. When it is available it is authoritative:
++            delta.tokens must equal len(output_token_ids) for every chunk
++            (gateway consistency check), and it also matches the number of
++            tokens committed by this speculative step.
++            """
++            nonlocal pending_tokens
++            ids = pending_output_token_ids.pop(index, [])
++            taken = len(ids) if ids else pending_tokens
++            pending_tokens = 0
++            last_return_tokens[index] = current_completion_tokens
++            return taken, (ids or None)
++
+         if self.tokenizer_manager.server_args.incremental_streaming_output:
+             delta = content["text"]
+         else:
+@@ -689,7 +729,7 @@ class OpenAIServingChat(OpenAIServingBase):
+         remaining_logprobs = choice_logprobs
+ 
+         # Handle reasoning content
+-        if self.reasoning_parser and request.separate_reasoning:
++        if self.reasoning_parser and request.separate_reasoning and not self.mocked_disable_reasoning_parser:
+             reasoning_text, delta = self._process_reasoning_stream(
+                 index,
+                 delta,
+@@ -708,6 +748,7 @@ class OpenAIServingChat(OpenAIServingBase):
+                         cached_tokens=self._continuous_usage_cached_details(content),
+                     ).model_dump()
+ 
++                reasoning_tokens_count, reasoning_ids = take_pending_tokens()
+                 yield build_sse_content(
+                     chunk_id=content["meta_info"]["id"],
+                     created=int(time.time()),
+@@ -716,6 +757,8 @@ class OpenAIServingChat(OpenAIServingBase):
+                     reasoning_content=reasoning_text,
+                     logprobs=remaining_logprobs,
+                     usage=usage,
++                    tokens=reasoning_tokens_count,
++                    output_token_ids=reasoning_ids,
+                 )
+                 remaining_logprobs = None
+ 
+@@ -725,6 +768,11 @@ class OpenAIServingChat(OpenAIServingBase):
+             and self._effective_tools(request)
+             and self.tool_call_parser
+         ):
++            tool_call_ids = pending_output_token_ids.get(index, [])
++            tool_call_tokens = (
++                len(tool_call_ids) if tool_call_ids else pending_tokens
++            )
++            emitted_tool_call_chunk = False
+             async for chunk in self._process_tool_call_stream(
+                 index,
+                 delta,
+@@ -733,8 +781,11 @@ class OpenAIServingChat(OpenAIServingBase):
+                 request,
+                 has_tool_calls,
+                 continuous_usage_stats,
++                tokens=tool_call_tokens,
++                output_token_ids=tool_call_ids or None,
+             ):
+                 if chunk:
++                    emitted_tool_call_chunk = True
+                     yield chunk
+ 
+             # Send any remaining tool call arguments when generation finishes
+@@ -744,11 +795,60 @@ class OpenAIServingChat(OpenAIServingBase):
+                     parser, content, request, index
+                 )
+                 if remaining_chunk:
++                    # This chunk does not carry delta.tokens; leave any pending
++                    # tokens for the trailing finish_reason chunk.
+                     yield remaining_chunk
++            if emitted_tool_call_chunk:
++                pending_output_token_ids.pop(index, None)
++                pending_tokens = 0
++                last_return_tokens[index] = current_completion_tokens
+ 
+         else:
+             # Regular content
+-            if delta:
++            per_tok = content.get("per_token_strs")
++            if per_tok and len(per_tok) > 1:
++                # Multi-token (speculative) step: emit one delta per token so
++                # downstream streaming counters see token-aligned granularity.
++                # Tokens held back for incomplete UTF-8 still emit an (empty)
++                # content delta so the event count stays token-aligned; the
++                # assembled text is unaffected.
++                usage = None
++                if continuous_usage_stats:
++                    usage = UsageProcessor.calculate_token_usage(
++                        prompt_tokens=prompt_tokens.get(index, 0),
++                        reasoning_tokens=reasoning_tokens.get(index, 0),
++                        completion_tokens=completion_tokens.get(index, 0),
++                        cached_tokens=self._continuous_usage_cached_details(content),
++                    ).model_dump()
++                per_token_ids = pending_output_token_ids.pop(index, [])
++                for position, tok_delta in enumerate(per_tok):
++                    id_slice = (
++                        [per_token_ids[position]]
++                        if position < len(per_token_ids)
++                        else None
++                    )
++                    yield build_sse_content(
++                        chunk_id=content["meta_info"]["id"],
++                        created=int(time.time()),
++                        model=request.model,
++                        index=index,
++                        content=tok_delta,
++                        logprobs=remaining_logprobs,
++                        usage=usage,
++                        tokens=(len(id_slice) if id_slice else 1),
++                        output_token_ids=id_slice,
++                    )
++                    remaining_logprobs = None
++                # One token per emitted chunk; advance the cumulative cursor by
++                # the number of chunks we just reported.
++                last_return_tokens[index] = min(
++                    current_completion_tokens,
++                    last_return_tokens.get(index, 0) + len(per_tok),
++                )
++                pending_tokens = max(
++                    current_completion_tokens - last_return_tokens[index], 0
++                )
++            elif delta:
+                 usage = None
+                 if continuous_usage_stats:
+                     usage = UsageProcessor.calculate_token_usage(
+@@ -758,6 +858,7 @@ class OpenAIServingChat(OpenAIServingBase):
+                         cached_tokens=self._continuous_usage_cached_details(content),
+                     ).model_dump()
+ 
++                content_tokens, content_ids = take_pending_tokens()
+                 yield build_sse_content(
+                     chunk_id=content["meta_info"]["id"],
+                     created=int(time.time()),
+@@ -766,6 +867,8 @@ class OpenAIServingChat(OpenAIServingBase):
+                     content=delta,
+                     logprobs=remaining_logprobs,
+                     usage=usage,
++                    tokens=content_tokens,
++                    output_token_ids=content_ids,
+                 )
+                 remaining_logprobs = None
+ 
+@@ -786,6 +889,7 @@ class OpenAIServingChat(OpenAIServingBase):
+                     cached_tokens=self._continuous_usage_cached_details(content),
+                 ).model_dump()
+ 
++            flush_tokens, flush_ids = take_pending_tokens()
+             yield build_sse_content(
+                 chunk_id=content["meta_info"]["id"],
+                 created=int(time.time()),
+@@ -793,6 +897,8 @@ class OpenAIServingChat(OpenAIServingBase):
+                 index=index,
+                 logprobs=remaining_logprobs,
+                 usage=usage,
++                tokens=flush_tokens,
++                output_token_ids=flush_ids,
+             )
+ 
+     def _validate_request(self, request: ChatCompletionRequest) -> Optional[str]:
+@@ -1001,6 +1107,7 @@ class OpenAIServingChat(OpenAIServingBase):
+             return_routed_experts=request.return_routed_experts,
+             routed_experts_start_len=request.routed_experts_start_len,
+             rid=request.rid,
++            continuation_token_ids=getattr(request, "continuation_token_ids", None),
+             session_id=request.session_id,
+             extra_key=self._compute_extra_key(request),
+             require_reasoning=processed_messages.require_reasoning,
+@@ -1009,6 +1116,10 @@ class OpenAIServingChat(OpenAIServingBase):
+             custom_labels=custom_labels,
+             custom_logit_processor=request.custom_logit_processor,
+             images_config=getattr(request, "images_config", None),
++            # AttentionStore parameters are flattened for the internal request.
++            as_kv_cache_params=None,
++            as_max_hit_host_ip=None,
++            as_max_hit_token_len=None,
+             image_max_dynamic_patch=img_max_dynamic_patch,
+             video_max_dynamic_patch=vid_max_dynamic_patch,
+             max_dynamic_patch=getattr(request, "max_dynamic_patch", None),
+@@ -1017,6 +1128,23 @@ class OpenAIServingChat(OpenAIServingBase):
+             or request.return_token_ids,
+         )
+ 
++        if request.kv_transfer_params is not None:
++            kv_cache_dict = (
++                request.kv_cache_params.model_dump()
++                if request.kv_cache_params
++                else {}
++            )
++            adapted_request.as_kv_cache_params = {
++                key: str(value) if value is not None else ""
++                for key, value in kv_cache_dict.items()
++            }
++            adapted_request.as_max_hit_host_ip = (
++                request.kv_transfer_params.max_hit_host_ip
++            )
++            adapted_request.as_max_hit_token_len = (
++                request.kv_transfer_params.max_hit_token_len
++            )
++
+         return adapted_request, request
+ 
+     def _process_messages(
+@@ -1267,6 +1395,42 @@ class OpenAIServingChat(OpenAIServingBase):
+                     processed_msg["role"], processed_msg.get("content")
+                 )
+ 
++                # per the Transformers docs & maintainers, tool call arguments in
++                # assistant-role messages with tool_calls need to be dicts not JSON str -
++                # this is how tool-use chat templates will expect them moving forwards
++                # so, for messages that have tool_calls, parse the string (which we get
++                # from openAI format) to dict
++                if (
++                    processed_msg["role"] == "assistant"
++                    and "tool_calls" in processed_msg
++                    and isinstance(processed_msg["tool_calls"], list)
++                ):
++                    valid_tool_calls = []
++                    for item in processed_msg["tool_calls"]:
++                        if "arguments" in item["function"] and isinstance(
++                            item["function"]["arguments"], str
++                        ):
++                            try:
++                                item["function"]["arguments"] = orjson.loads(
++                                    item["function"]["arguments"]
++                                )
++                                if not item["function"]["name"]:
++                                    error_msg = (
++                                        "Model chat template render failed due to invalid message format "
++                                        "(missing 'name' in tool_calls is null)"
++                                        )
++                                    raise ValueError(error_msg)
++                                valid_tool_calls.append(item)
++                            except orjson.JSONDecodeError:
++                                pass
++                        else:
++                            valid_tool_calls.append(item)
++                    if valid_tool_calls:
++                        processed_msg["tool_calls"] = valid_tool_calls
++                    else:
++                        # Be permissive: drop tool_calls but keep assistant content.
++                        processed_msg.pop("tool_calls", None)
++
+                 openai_compatible_messages.append(processed_msg)
+ 
+             # Handle continue_final_message: separate final assistant message
+@@ -1437,9 +1601,12 @@ class OpenAIServingChat(OpenAIServingBase):
+         adapted_request: GenerateReqInput,
+         request: ChatCompletionRequest,
+         raw_request: Request,
++        tokenizer_rev_request_time: Optional[float] = None,
+     ) -> Union[StreamingResponse, ErrorResponse]:
+         """Handle streaming chat completion request"""
+-        generator = self._generate_chat_stream(adapted_request, request, raw_request)
++        generator = self._generate_chat_stream(
++            adapted_request, request, raw_request, tokenizer_rev_request_time
++        )
+ 
+         # Kick-start the generator to trigger validation before HTTP 200 is sent.
+         # If validation fails (e.g., context length exceeded), we can still return
+@@ -1465,6 +1632,7 @@ class OpenAIServingChat(OpenAIServingBase):
+         adapted_request: GenerateReqInput,
+         request: ChatCompletionRequest,
+         raw_request: Request,
++        tokenizer_rev_request_time: Optional[float] = None,
+     ) -> AsyncGenerator[str, None]:
+         """Generate streaming chat completion response"""
+         # Parsers for tool calls and reasoning
+@@ -1489,8 +1657,24 @@ class OpenAIServingChat(OpenAIServingBase):
+         image_tokens = {}
+         audio_tokens = {}
+         video_tokens = {}
++        detection_offsets = {}
++        output_ids_offset = {}  # Cumulative-to-incremental offset (stream_output=False)
++        pending_output_token_ids = {}  # Accumulate token IDs, flush on request finish
++        # Cumulative completion_tokens already reported via delta.tokens, so a
++        # speculative (MTP) step that commits several tokens is counted once.
++        last_return_tokens = {}
+ 
+         stream_started = False
++        req_ctx = None
++        if self.detection_pipeline is not None:
++            trace_config = DETECTION_CONFIG.build_trace_config()
++            trace_config.update(adapted_request.trace_config or {})
++            adapted_request.trace_config = trace_config
++            req_ctx = RequestContext(
++                rid=adapted_request.rid,
++                tokenizer_manager=self.tokenizer_manager,
++                trace_config=trace_config,
++            )
+         try:
+             include_usage, continuous_usage_stats = should_include_usage(
+                 request.stream_options,
+@@ -1498,7 +1682,7 @@ class OpenAIServingChat(OpenAIServingBase):
+             )
+ 
+             async for content in self.tokenizer_manager.generate_request(
+-                adapted_request, raw_request
++                adapted_request, raw_request, tokenizer_rev_request_time
+             ):
+                 index = content.get("index", 0)
+ 
+@@ -1520,6 +1704,36 @@ class OpenAIServingChat(OpenAIServingBase):
+                 image_tokens[index] = content["meta_info"].get("image_tokens", 0)
+                 audio_tokens[index] = content["meta_info"].get("audio_tokens", 0)
+                 video_tokens[index] = content["meta_info"].get("video_tokens", 0)
++                if req_ctx is not None:
++                    detection_offset = detection_offsets.get(index, 0)
++                    if self.tokenizer_manager.server_args.incremental_streaming_output:
++                        detection_delta = content.get("text", "")
++                    else:
++                        detection_delta = content.get("text", "")[detection_offset:]
++                        detection_offsets[index] = len(content.get("text", ""))
++                    await self.detection_pipeline.process(
++                        req_ctx,
++                        ChunkInfo(
++                            detection_delta,
++                            token_ids=content["meta_info"].get("output_ids"),
++                        ),
++                    )
++
++                # Extract incremental output_token_ids for function call continuation
++                raw_output_ids = (
++                    content.get("output_ids")
++                    or content["meta_info"].get("output_ids")
++                ) if request.tools else None
++                if raw_output_ids:
++                    if self.tokenizer_manager.server_args.incremental_streaming_output:
++                        incremental_ids = raw_output_ids
++                    else:
++                        prev_len = output_ids_offset.get(index, 0)
++                        incremental_ids = raw_output_ids[prev_len:]
++                        output_ids_offset[index] = len(raw_output_ids)
++                    if index not in pending_output_token_ids:
++                        pending_output_token_ids[index] = []
++                    pending_output_token_ids[index].extend(incremental_ids)
+ 
+                 # Handle logprobs
+                 choice_logprobs = None
+@@ -1586,6 +1800,8 @@ class OpenAIServingChat(OpenAIServingBase):
+                     prompt_tokens=prompt_tokens,
+                     reasoning_tokens=reasoning_tokens,
+                     completion_tokens=completion_tokens,
++                    last_return_tokens=last_return_tokens,
++                    pending_output_token_ids=pending_output_token_ids,
+                 ):
+                     yield chunk
+ 
+@@ -1599,6 +1815,20 @@ class OpenAIServingChat(OpenAIServingBase):
+                     final_finish_reason = "tool_calls"
+ 
+                 matched_stop = finish_reason_data.get("matched")
++                # Report any tokens not yet attributed to a delta chunk so the
++                # sum of delta.tokens equals completion_tokens. When the chunk
++                # also carries output_token_ids, delta.tokens must match its
++                # length (gateway consistency check).
++                finish_ids = pending_output_token_ids.pop(idx, None)
++                finish_tokens = (
++                    len(finish_ids)
++                    if finish_ids
++                    else max(
++                        completion_tokens.get(idx, 0) - last_return_tokens.get(idx, 0),
++                        0,
++                    )
++                )
++                last_return_tokens[idx] = completion_tokens.get(idx, 0)
+                 yield build_sse_content(
+                     chunk_id=content["meta_info"]["id"],
+                     created=int(time.time()),
+@@ -1606,6 +1836,8 @@ class OpenAIServingChat(OpenAIServingBase):
+                     index=idx,
+                     finish_reason=final_finish_reason,
+                     matched_stop=matched_stop,
++                    output_token_ids=finish_ids,
++                    tokens=finish_tokens,
+                 )
+ 
+             # Send hidden states if requested
+@@ -1688,6 +1920,7 @@ class OpenAIServingChat(OpenAIServingBase):
+                     choices=[],  # Empty choices array as per OpenAI spec
+                     model=request.model,
+                     usage=usage,
++                    trace_info=self._build_trace_info(request, content["meta_info"]),
+                 )
+                 yield f"data: {usage_chunk.model_dump_json()}\n\n"
+ 
+@@ -1704,11 +1937,12 @@ class OpenAIServingChat(OpenAIServingBase):
+         adapted_request: GenerateReqInput,
+         request: ChatCompletionRequest,
+         raw_request: Request,
++        tokenizer_rev_request_time: Optional[float] = None,
+     ) -> Union[ChatCompletionResponse, ErrorResponse, ORJSONResponse]:
+         """Handle non-streaming chat completion request"""
+         try:
+             ret = await self.tokenizer_manager.generate_request(
+-                adapted_request, raw_request
++                adapted_request, raw_request, tokenizer_rev_request_time
+             ).__anext__()
+         except ValueError as e:
+             return self.create_error_response(str(e))
+@@ -1777,7 +2011,7 @@ class OpenAIServingChat(OpenAIServingBase):
+ 
+             # Handle reasoning content
+             reasoning_text = None
+-            if self.reasoning_parser and request.separate_reasoning:
++            if self.reasoning_parser and request.separate_reasoning and not self.mocked_disable_reasoning_parser:
+                 force_reasoning = (
+                     self.template_manager.force_reasoning
+                     or self._get_reasoning_from_request(request)
+@@ -1887,6 +2121,7 @@ class OpenAIServingChat(OpenAIServingBase):
+             usage=usage,
+             metadata={"weight_version": ret[0]["meta_info"]["weight_version"]},
+             sglext=response_sglext,
++            trace_info=self._build_trace_info(request, ret[0]["meta_info"]),
+         )
+ 
+     def _process_logprobs_tokens(
+@@ -1983,7 +2218,10 @@ class OpenAIServingChat(OpenAIServingBase):
+             )
+             should_try_parser = (
+                 not is_required
+-                or parser.detector.supports_structural_tag()
++                or (
++                    parser.detector.supports_structural_tag()
++                    and parser.detector.uses_native_structural_tag_for_required()
++                )
+                 or parser.detector.parses_required_natively()
+             )
+             if should_try_parser and parser.has_tool_call(text):
+@@ -2343,8 +2581,14 @@ class OpenAIServingChat(OpenAIServingBase):
+         request: ChatCompletionRequest,
+         has_tool_calls: Dict[int, bool],
+         continuous_usage_stats: bool = False,
++        tokens: int = 0,
++        output_token_ids: Optional[List[int]] = None,
+     ):
+         """Process tool calls in streaming response"""
++        # Number of generated tokens of this step, reported once on the first
++        # chunk emitted below (matches the pre-0.5.17 delta.tokens contract).
++        tokens_left = tokens
++        output_token_ids_left = output_token_ids
+         effective_tools = self._effective_tools(request)
+         if index not in parser_dict:
+             is_required = request.tool_choice == "required" or isinstance(
+@@ -2364,13 +2608,16 @@ class OpenAIServingChat(OpenAIServingBase):
+                         tokenizer=self.tokenizer_manager.tokenizer,
+                     )
+                     use_native_parser = (
+-                        probe.detector.supports_structural_tag()
+-                        or probe.detector.parses_required_natively()
++                        probe.detector.parses_required_natively()
++                        or (
++                            probe.detector.supports_structural_tag()
++                            and probe.detector.uses_native_structural_tag_for_required()
++                        )
+                     )
+                 if use_native_parser:
+                     parser_dict[index] = probe
+                 else:
+-                    parser_dict[index] = JsonArrayParser()
++                    parser_dict[index] = JsonArrayParser(tools=list(request.tools or []))
+             else:
+                 parser_dict[index] = FunctionCallParser(
+                     tools=effective_tools,
+@@ -2378,6 +2625,55 @@ class OpenAIServingChat(OpenAIServingBase):
+                     tokenizer=self.tokenizer_manager.tokenizer,
+                 )
+ 
++            # Restore streaming parser state before consuming newly generated
++            # continuation output. This can be long, so keep it off the event loop.
++            if getattr(request, "continuation_token_ids", None):
++                strip_special = isinstance(parser_dict[index], JsonArrayParser)
++                replay_text = self.tokenizer_manager.tokenizer.decode(
++                    request.continuation_token_ids,
++                    skip_special_tokens=strip_special,
++                )
++                if (
++                    replay_text
++                    and self.reasoning_parser
++                    and request.separate_reasoning
++                    and not self.mocked_disable_reasoning_parser
++                ):
++                    try:
++                        reasoning_parser = ReasoningParser(
++                            model_type=self.reasoning_parser,
++                            stream_reasoning=False,
++                            force_reasoning=(
++                                self.template_manager.force_reasoning
++                                or self._get_reasoning_from_request(request)
++                            ),
++                            request=request,
++                            tokenizer=self.tokenizer_manager.tokenizer,
++                        )
++                        _, replay_text = reasoning_parser.parse_non_stream(replay_text)
++                    except Exception:
++                        logger.debug(
++                            "Failed to strip reasoning during tool parser replay",
++                            exc_info=True,
++                        )
++                if replay_text:
++                    import asyncio
++
++                    await asyncio.to_thread(
++                        parser_dict[index].replay_continuation, replay_text
++                    )
++                    # A replayed tool_call resumes without re-sending its name.
++                    # Reset the name-sent flag so the continued call re-emits the
++                    # name once, keeping the streamed tool_call self-contained
++                    # (clients assemble by index and require a name per call);
++                    # otherwise the assembled continuation deltas carry doubled
++                    # arguments.
++                    _det = getattr(
++                        parser_dict[index], "detector", parser_dict[index]
++                    )
++                    if hasattr(_det, "current_tool_name_sent"):
++                        _det.current_tool_name_sent = False
++
+         parser = parser_dict[index]
+ 
+         # Handle both FunctionCallParser and JsonArrayParser
+@@ -2391,9 +2687,12 @@ class OpenAIServingChat(OpenAIServingBase):
+         if normal_text:
+             choice_data = ChatCompletionResponseStreamChoice(
+                 index=index,
+-                delta=DeltaMessage(content=normal_text),
++                delta=DeltaMessage(content=normal_text, tokens=tokens_left),
+                 finish_reason=None,
++                output_token_ids=output_token_ids_left,
+             )
++            tokens_left = 0
++            output_token_ids_left = None
+             chunk = ChatCompletionStreamResponse(
+                 id=content["meta_info"]["id"],
+                 created=int(time.time()),
+@@ -2444,9 +2743,12 @@ class OpenAIServingChat(OpenAIServingBase):
+ 
+             choice_data = ChatCompletionResponseStreamChoice(
+                 index=index,
+-                delta=DeltaMessage(tool_calls=[tool_call]),
++                delta=DeltaMessage(tool_calls=[tool_call], tokens=tokens_left),
+                 finish_reason=None,
++                output_token_ids=output_token_ids_left,
+             )
++            tokens_left = 0
++            output_token_ids_left = None
+             chunk = ChatCompletionStreamResponse(
+                 id=content["meta_info"]["id"],
+                 created=int(time.time()),
+diff --git a/python/sglang/srt/entrypoints/openai/serving_classify.py b/python/sglang/srt/entrypoints/openai/serving_classify.py
+index da80bc90a9..c07b8102ea 100644
+--- a/python/sglang/srt/entrypoints/openai/serving_classify.py
++++ b/python/sglang/srt/entrypoints/openai/serving_classify.py
+@@ -131,6 +131,7 @@ class OpenAIServingClassify(OpenAIServingBase):
+         adapted_request: EmbeddingReqInput,
+         request: ClassifyRequest,
+         raw_request: Request,
++        tokenizer_rev_request_time=None,
+     ) -> Union[ClassifyResponse, ErrorResponse, ORJSONResponse]:
+         """Handle non-streaming classification request."""
+         # Generate request ID
+diff --git a/python/sglang/srt/entrypoints/openai/serving_completions.py b/python/sglang/srt/entrypoints/openai/serving_completions.py
+index 3867a1c8f2..ea2de9aef5 100644
+--- a/python/sglang/srt/entrypoints/openai/serving_completions.py
++++ b/python/sglang/srt/entrypoints/openai/serving_completions.py
+@@ -134,8 +134,29 @@ class OpenAIServingCompletion(OpenAIServingBase):
+             custom_labels=custom_labels,
+             custom_logit_processor=request.custom_logit_processor,
+             images_config=getattr(request, "images_config", None),
++            # AttentionStore parameters are flattened for the internal request.
++            as_kv_cache_params=None,
++            as_max_hit_host_ip=None,
++            as_max_hit_token_len=None,
+         )
+ 
++        if request.kv_transfer_params is not None:
++            kv_cache_dict = (
++                request.kv_cache_params.model_dump()
++                if request.kv_cache_params
++                else {}
++            )
++            adapted_request.as_kv_cache_params = {
++                key: str(value) if value is not None else ""
++                for key, value in kv_cache_dict.items()
++            }
++            adapted_request.as_max_hit_host_ip = (
++                request.kv_transfer_params.max_hit_host_ip
++            )
++            adapted_request.as_max_hit_token_len = (
++                request.kv_transfer_params.max_hit_token_len
++            )
++
+         return adapted_request, request
+ 
+     def _build_sampling_params(self, request: CompletionRequest) -> Dict[str, Any]:
+@@ -164,6 +185,8 @@ class OpenAIServingCompletion(OpenAIServingBase):
+             "logit_bias": request.logit_bias,
+             "custom_params": request.custom_params,
+             "sampling_seed": request.seed,
++            "thinking_budget": request.thinking_budget,
++            "thinking_prompt_token_ids": request.thinking_prompt_token_ids,
+         }
+ 
+         # Handle response_format constraints
+@@ -191,10 +214,11 @@ class OpenAIServingCompletion(OpenAIServingBase):
+         adapted_request: GenerateReqInput,
+         request: CompletionRequest,
+         raw_request: Request,
++        tokenizer_rev_request_time: Optional[float] = None,
+     ) -> Union[StreamingResponse, ErrorResponse]:
+         """Handle streaming completion request"""
+         generator = self._generate_completion_stream(
+-            adapted_request, request, raw_request
++            adapted_request, request, raw_request, tokenizer_rev_request_time
+         )
+ 
+         # Kick-start the generator to trigger validation before HTTP 200 is sent.
+@@ -219,6 +243,7 @@ class OpenAIServingCompletion(OpenAIServingBase):
+         adapted_request: GenerateReqInput,
+         request: CompletionRequest,
+         raw_request: Request,
++        tokenizer_rev_request_time: Optional[float] = None,
+     ) -> AsyncGenerator[str, None]:
+         """Generate streaming completion response"""
+         created = int(time.time())
+@@ -245,7 +270,7 @@ class OpenAIServingCompletion(OpenAIServingBase):
+             )
+ 
+             async for content in self.tokenizer_manager.generate_request(
+-                adapted_request, raw_request
++                adapted_request, raw_request, tokenizer_rev_request_time
+             ):
+                 index = content.get("index", 0)
+ 
+@@ -361,6 +386,7 @@ class OpenAIServingCompletion(OpenAIServingBase):
+                 choice_data = CompletionResponseStreamChoice(
+                     index=index,
+                     text=delta,
++                    tokens=content.get("generated_token_num", 1),
+                     logprobs=logprobs,
+                     finish_reason=finish_reason_type,
+                     matched_stop=(
+@@ -404,6 +430,7 @@ class OpenAIServingCompletion(OpenAIServingBase):
+                                 CompletionResponseStreamChoice(
+                                     index=index,
+                                     text="",
++                                    tokens=0,
+                                     hidden_states=response_hidden_states,
+                                     finish_reason=None,
+                                 )
+@@ -456,6 +483,7 @@ class OpenAIServingCompletion(OpenAIServingBase):
+                     choices=[],
+                     model=request.model,
+                     usage=usage,
++                    trace_info=self._build_trace_info(request, content["meta_info"]),
+                 )
+                 final_usage_data = final_usage_chunk.model_dump_json(exclude_none=True)
+                 yield f"data: {final_usage_data}\n\n"
+@@ -473,11 +501,12 @@ class OpenAIServingCompletion(OpenAIServingBase):
+         adapted_request: GenerateReqInput,
+         request: CompletionRequest,
+         raw_request: Request,
++        tokenizer_rev_request_time: Optional[float] = None,
+     ) -> Union[CompletionResponse, ErrorResponse, ORJSONResponse]:
+         """Handle non-streaming completion request"""
+         try:
+             generator = self.tokenizer_manager.generate_request(
+-                adapted_request, raw_request
++                adapted_request, raw_request, tokenizer_rev_request_time
+             )
+             ret = await generator.__anext__()
+         except ValueError as e:
+@@ -593,6 +622,7 @@ class OpenAIServingCompletion(OpenAIServingBase):
+             usage=usage,
+             metadata={"weight_version": ret[0]["meta_info"]["weight_version"]},
+             sglext=response_sglext,
++            trace_info=self._build_trace_info(request, ret[0]["meta_info"]),
+         )
+ 
+     def _get_echo_text(self, request: CompletionRequest, index: int) -> str:
+diff --git a/python/sglang/srt/entrypoints/openai/serving_embedding.py b/python/sglang/srt/entrypoints/openai/serving_embedding.py
+index ed52ef8323..8e98bde734 100644
+--- a/python/sglang/srt/entrypoints/openai/serving_embedding.py
++++ b/python/sglang/srt/entrypoints/openai/serving_embedding.py
+@@ -250,6 +250,7 @@ class OpenAIServingEmbedding(OpenAIServingBase):
+         adapted_request: EmbeddingReqInput,
+         request: EmbeddingRequest,
+         raw_request: Request,
++        tokenizer_rev_request_time=None,
+     ) -> Union[EmbeddingResponse, ErrorResponse, ORJSONResponse]:
+         """Handle the embedding request"""
+         try:
+diff --git a/python/sglang/srt/entrypoints/openai/serving_rerank.py b/python/sglang/srt/entrypoints/openai/serving_rerank.py
+index 7bf410a07e..4f26d4c5f9 100644
+--- a/python/sglang/srt/entrypoints/openai/serving_rerank.py
++++ b/python/sglang/srt/entrypoints/openai/serving_rerank.py
+@@ -283,6 +283,7 @@ class OpenAIServingRerank(OpenAIServingBase):
+         adapted_request: Union[EmbeddingReqInput, V1RerankReqInput],
+         request: V1RerankReqInput,
+         raw_request: Request,
++        tokenizer_rev_request_time=None,
+     ) -> Union[List[RerankResponse], ErrorResponse, ORJSONResponse]:
+         """Handle the rerank request"""
+         chat_template = getattr(self.tokenizer_manager.tokenizer, "chat_template", None)
+diff --git a/python/sglang/srt/entrypoints/openai/serving_score.py b/python/sglang/srt/entrypoints/openai/serving_score.py
+index 9a81716f39..f4caa9eee8 100644
+--- a/python/sglang/srt/entrypoints/openai/serving_score.py
++++ b/python/sglang/srt/entrypoints/openai/serving_score.py
+@@ -41,6 +41,7 @@ class OpenAIServingScore(OpenAIServingBase):
+         adapted_request: ScoringRequest,
+         request: ScoringRequest,
+         raw_request: Request,
++        tokenizer_rev_request_time=None,
+     ) -> Union[ScoringResponse, ErrorResponse]:
+         """Handle the scoring request"""
+         try:
+diff --git a/python/sglang/srt/entrypoints/openai/serving_tokenize.py b/python/sglang/srt/entrypoints/openai/serving_tokenize.py
+index 6eaddc58a6..9b6271c899 100644
+--- a/python/sglang/srt/entrypoints/openai/serving_tokenize.py
++++ b/python/sglang/srt/entrypoints/openai/serving_tokenize.py
+@@ -1,10 +1,14 @@
+ import logging
+ from http import HTTPStatus
+-from typing import List, Optional, Union
++from typing import Any, Dict, List, Union
+ 
+-from fastapi import Request
++from fastapi import HTTPException, Request
++from pydantic import ValidationError
+ 
++from sglang.srt.entrypoints.openai.encoding_dsv32 import DS32EncodingError
+ from sglang.srt.entrypoints.openai.protocol import (
++    ChatCompletionRequest,
++    CompletionRequest,
+     DetokenizeRequest,
+     DetokenizeResponse,
+     ErrorResponse,
+@@ -13,6 +17,8 @@ from sglang.srt.entrypoints.openai.protocol import (
+ )
+ from sglang.srt.entrypoints.openai.serving_base import OpenAIServingBase
+ from sglang.srt.entrypoints.openai.serving_chat import OpenAIServingChat
++from sglang.srt.entrypoints.openai.serving_completions import OpenAIServingCompletion
++from sglang.srt.observability.req_time_stats import monotonic_time
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -20,13 +26,15 @@ logger = logging.getLogger(__name__)
+ class OpenAIServingTokenize(OpenAIServingBase):
+     """Handler for /v1/tokenize requests"""
+ 
+-    def __init__(self, tokenizer_manager, template_manager=None):
++    def __init__(
++        self,
++        tokenizer_manager,
++        chat_serving: OpenAIServingChat,
++        completion_serving: OpenAIServingCompletion,
++    ):
+         super().__init__(tokenizer_manager)
+-        self.chat_serving: Optional[OpenAIServingChat] = (
+-            OpenAIServingChat(tokenizer_manager, template_manager)
+-            if template_manager is not None
+-            else None
+-        )
++        self.chat_serving = chat_serving
++        self.completion_serving = completion_serving
+ 
+     def _request_id_prefix(self) -> str:
+         return "tok-"
+@@ -36,83 +44,131 @@ class OpenAIServingTokenize(OpenAIServingBase):
+     ) -> tuple[TokenizeRequest, TokenizeRequest]:
+         return request, request
+ 
+-    async def _handle_non_streaming_request(
+-        self,
+-        adapted_request: TokenizeRequest,
+-        request: TokenizeRequest,
+-        raw_request: Request,
++    async def handle_request(
++        self, request: Union[TokenizeRequest, Dict[str, Any]], raw_request: Request
+     ) -> Union[TokenizeResponse, ErrorResponse]:
++        """Route generic tokenization through the matching OpenAI request path."""
+         try:
+-            tokenizer = self.tokenizer_manager.tokenizer
+-            max_model_len = getattr(tokenizer, "model_max_length", -1)
+-
+-            if request.messages is not None:
+-                token_ids = self._tokenize_chat_request(request)
+-                tokens = token_ids
+-                count = len(token_ids)
+-            elif isinstance(request.prompt, str):
+-                token_ids = tokenizer.encode(
+-                    request.prompt,
+-                    add_special_tokens=request.add_special_tokens,
++            body = self._request_to_dict(request)
++            has_messages = body.get("messages") is not None
++            has_prompt = body.get("prompt") is not None
++            if has_messages == has_prompt:
++                return self.create_error_response(
++                    "Exactly one of 'prompt' or 'messages' must be provided."
+                 )
+-                tokens = token_ids
+-                count = len(token_ids)
+-            elif isinstance(request.prompt, list):
+-                token_ids_list = [
+-                    tokenizer.encode(
+-                        text, add_special_tokens=request.add_special_tokens
+-                    )
+-                    for text in request.prompt
+-                ]
+-                tokens = token_ids_list
+-                count = [len(ids) for ids in token_ids_list]
+-            else:
++            if body.get("add_special_tokens") is False:
+                 return self.create_error_response(
+-                    f"Invalid prompt type: {type(request.prompt)}. Expected str or List[str]."
++                    "add_special_tokens=false is not supported because tokenization "
++                    "must use the matching chat/completions preprocessing."
+                 )
+-
+-            return TokenizeResponse(
+-                tokens=tokens, count=count, max_model_len=max_model_len
++            if has_messages:
++                body.pop("prompt", None)
++                body.pop("add_special_tokens", None)
++                return await self.handle_chat_request(
++                    ChatCompletionRequest.model_validate(body), raw_request
++                )
++            body.pop("messages", None)
++            for field_name in (
++                "tools", "tool_choice", "reasoning_effort",
++                "continue_final_message", "chat_template_kwargs",
++                "add_special_tokens",
++            ):
++                body.pop(field_name, None)
++            return await self.handle_completions_request(
++                CompletionRequest.model_validate(body), raw_request
+             )
+-        except ValueError as e:
+-            return self.create_error_response(str(e))
+         except Exception as e:
+-            logger.error("Error during tokenization", exc_info=True)
+-            return self.create_error_response(
+-                f"Internal server error during tokenization: {e}",
+-                err_type="InternalServerError",
+-                status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
+-            )
++            return self._create_exception_response(e)
+ 
+-    def _tokenize_chat_request(self, request: TokenizeRequest) -> List[int]:
+-        if self.chat_serving is None:
+-            raise ValueError("Chat template tokenization requires a template manager.")
++    async def handle_chat_request(
++        self, request: ChatCompletionRequest, raw_request: Request
++    ) -> Union[TokenizeResponse, ErrorResponse]:
++        """Tokenize an OpenAI-compatible chat completion request."""
++        return await self._handle_tokenize_request(self.chat_serving, request, raw_request)
+ 
+-        chat_request = request.to_chat_completion_request()
+-        validation_error = self.chat_serving._validate_request(chat_request)
+-        if validation_error:
+-            raise ValueError(validation_error)
++    async def handle_completions_request(
++        self, request: CompletionRequest, raw_request: Request
++    ) -> Union[TokenizeResponse, ErrorResponse]:
++        """Tokenize an OpenAI-compatible completion request."""
++        return await self._handle_tokenize_request(
++            self.completion_serving, request, raw_request
++        )
+ 
+-        is_multimodal = self.tokenizer_manager.model_config.is_multimodal
+-        processed_messages = self.chat_serving._process_messages(
+-            chat_request, is_multimodal
++    async def _handle_tokenize_request(
++        self,
++        serving: Union[OpenAIServingChat, OpenAIServingCompletion],
++        request: Union[ChatCompletionRequest, CompletionRequest],
++        raw_request: Request,
++    ) -> Union[TokenizeResponse, ErrorResponse]:
++        try:
++            error_msg = serving._validate_request(request)
++            if error_msg:
++                return self.create_error_response(error_msg)
++            self._log_openai_request(request, raw_request)
++            adapted_request, _ = serving._convert_to_internal_request(
++                request, raw_request
++            )
++            adapted_request.received_time = monotonic_time()
++            token_ids = await self.tokenizer_manager.tokenize_request(
++                adapted_request, raw_request
++            )
++            return self._create_tokenize_response(token_ids)
++        except Exception as e:
++            return self._create_exception_response(e)
++
++    def _request_to_dict(
++        self, request: Union[TokenizeRequest, Dict[str, Any]]
++    ) -> Dict[str, Any]:
++        if isinstance(request, dict):
++            return dict(request)
++        data = request.model_dump(exclude_none=True)
++        extra = getattr(request, "__pydantic_extra__", None)
++        if extra:
++            data.update(extra)
++        return data
++
++    def _log_openai_request(self, request, raw_request: Request) -> None:
++        request_logger = self.tokenizer_manager.request_logger
++        if request_logger.log_requests and request_logger.log_requests_level >= 2:
++            request_logger.log_openai_received_request(request, request=raw_request)
++
++    def _create_tokenize_response(
++        self, tokens: Union[List[int], List[List[int]]]
++    ) -> TokenizeResponse:
++        if tokens and isinstance(tokens[0], list):
++            count = [len(token_ids) for token_ids in tokens]
++        else:
++            count = len(tokens)
++        return TokenizeResponse(
++            tokens=tokens, count=count, max_model_len=self._get_max_model_len()
+         )
+ 
+-        prompt_ids = processed_messages.prompt_ids
+-        if isinstance(prompt_ids, list) and (
+-            prompt_ids or not processed_messages.prompt
++    def _get_max_model_len(self) -> int:
++        model_config = getattr(self.tokenizer_manager, "model_config", None)
++        tokenizer = getattr(self.tokenizer_manager, "tokenizer", None)
++        for max_model_len in (
++            getattr(model_config, "context_len", None),
++            getattr(tokenizer, "model_max_length", None),
+         ):
+-            return prompt_ids
+-        if isinstance(prompt_ids, str):
+-            return self.tokenizer_manager.tokenizer.encode(
+-                prompt_ids, add_special_tokens=False
++            if isinstance(max_model_len, int) and 0 <= max_model_len <= (1 << 63) - 1:
++                return max_model_len
++        return -1
++
++    def _create_exception_response(self, e: Exception):
++        if isinstance(e, HTTPException):
++            return self.create_error_response(
++                message=e.detail, err_type=str(e.status_code), status_code=e.status_code
+             )
+-        if processed_messages.prompt:
+-            return self.tokenizer_manager.tokenizer.encode(
+-                processed_messages.prompt, add_special_tokens=False
++        if isinstance(e, (ValueError, ValidationError, DS32EncodingError)):
++            return self.create_error_response(
++                message=str(e), err_type="BadRequest", status_code=HTTPStatus.BAD_REQUEST
+             )
+-
+-        raise ValueError("Failed to render chat messages into token ids.")
++        logger.exception("Error during tokenization: %s", e)
++        return self.create_error_response(
++            f"Internal server error during tokenization: {e}",
++            err_type="InternalServerError",
++            status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
++        )
+ 
+ 
+ class OpenAIServingDetokenize(OpenAIServingBase):
+@@ -131,6 +187,7 @@ class OpenAIServingDetokenize(OpenAIServingBase):
+         adapted_request: DetokenizeRequest,
+         request: DetokenizeRequest,
+         raw_request: Request,
++        tokenizer_rev_request_time=None,
+     ) -> Union[DetokenizeResponse, ErrorResponse]:
+         try:
+             tokenizer = self.tokenizer_manager.tokenizer
+diff --git a/python/sglang/srt/entrypoints/openai/serving_transcription.py b/python/sglang/srt/entrypoints/openai/serving_transcription.py
+index debb95b1bb..cfcd3ecca1 100644
+--- a/python/sglang/srt/entrypoints/openai/serving_transcription.py
++++ b/python/sglang/srt/entrypoints/openai/serving_transcription.py
+@@ -181,6 +181,7 @@ class OpenAIServingTranscription(OpenAIServingBase):
+         adapted_request: GenerateReqInput,
+         request: TranscriptionRequest,
+         raw_request: Request,
++        tokenizer_rev_request_time=None,
+     ) -> Union[
+         TranscriptionResponse,
+         TranscriptionVerboseResponse,
+@@ -238,6 +239,7 @@ class OpenAIServingTranscription(OpenAIServingBase):
+         adapted_request: GenerateReqInput,
+         request: TranscriptionRequest,
+         raw_request: Request,
++        tokenizer_rev_request_time=None,
+     ) -> StreamingResponse:
+         """Handle streaming transcription request."""
+         if self._adapter.supports_chunked_streaming:
+diff --git a/python/sglang/srt/entrypoints/openai/sse_utils.py b/python/sglang/srt/entrypoints/openai/sse_utils.py
+index ec83f3c9dc..aca254aa5e 100644
+--- a/python/sglang/srt/entrypoints/openai/sse_utils.py
++++ b/python/sglang/srt/entrypoints/openai/sse_utils.py
+@@ -21,6 +21,12 @@ class StreamDelta(msgspec.Struct, omit_defaults=True):
+     """
+ 
+     reasoning_content: Optional[str]
++    # Number of generated tokens carried by this chunk. Restores the pre-0.5.17
++    # contract used by the gateway to count speculative (MTP) steps, where one
++    # chunk may cover several tokens. Required (no default, must stay before
++    # the optional fields) so the key is always present, matching the old
++    # pydantic payload where it was null when unknown.
++    tokens: Optional[int]
+     role: Optional[str] = None
+     content: Optional[str] = None
+ 
+@@ -33,6 +39,8 @@ class StreamChoice(msgspec.Struct):
+     logprobs: Optional[dict] = None
+     finish_reason: Optional[str] = None
+     matched_stop: Union[None, int, str] = None
++    # incremental; excludes continuation_token_ids prefix
++    output_token_ids: Optional[List[int]] = None
+ 
+ 
+ class StreamChunk(msgspec.Struct, omit_defaults=True):
+@@ -61,6 +69,8 @@ def build_sse_content(
+     logprobs: Optional[dict] = None,
+     matched_stop: Union[None, int, str] = None,
+     usage: Optional[dict] = None,
++    output_token_ids: Optional[List[int]] = None,
++    tokens: Optional[int] = None,
+ ) -> str:
+     """Build an SSE chunk string for content/reasoning updates.
+ 
+@@ -76,17 +86,32 @@ def build_sse_content(
+         logprobs: Log probabilities if requested
+         matched_stop: Stop token/string that was matched
+         usage: Token usage statistics
++        output_token_ids: Incremental output token ids (continuation)
++        tokens: Number of generated tokens carried by this delta
+ 
+     Returns:
+         SSE-formatted string "data: {...}\\n\\n"
+     """
+-    delta = StreamDelta(role=role, content=content, reasoning_content=reasoning_content)
++    # The aiak gateway's SSE parser drops the connection when a delta omits
++    # `content`, which omit_defaults does whenever it is None. Keep the key
++    # present on every chunk, the same way reasoning_content always is:
++    # reasoning-only deltas, the logprobs/usage-only chunk and the trailing
++    # finish_reason chunk all carried no content before.
++    if content is None:
++        content = ""
++    delta = StreamDelta(
++        role=role,
++        content=content,
++        reasoning_content=reasoning_content,
++        tokens=tokens,
++    )
+     choice = StreamChoice(
+         index=index,
+         delta=delta,
+         logprobs=logprobs,
+         finish_reason=finish_reason,
+         matched_stop=matched_stop,
++        output_token_ids=output_token_ids,
+     )
+     chunk = StreamChunk(
+         id=chunk_id,

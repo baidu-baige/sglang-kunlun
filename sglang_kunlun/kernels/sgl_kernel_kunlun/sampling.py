@@ -1,3 +1,5 @@
+# Copyright 2026 Baidu, Inc.
+# Licensed under the Apache License, Version 2.0.
 """Kunlun-backed implementations of sgl_kernel sampling APIs.
 
 Functions
@@ -89,7 +91,7 @@ def tree_speculative_sampling_target_only(
 
     # NOTE: In the mimo reference (speculative_klx.py), predicts has shape
     # [bs * num_draft_tokens + 1] so [:-1] removes the bonus-token slot.
-    # In aiak_sglang , predict is allocated as [bs * num_draft_tokens]
+    # predict is allocated as [bs * num_draft_tokens]
     # (no extra slot), so we view directly without slicing.
     kunlun_ops.tree_speculative_sampling_target_only(
         candidates.to(torch.int32),

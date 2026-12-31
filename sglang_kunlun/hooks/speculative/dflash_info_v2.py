@@ -1,3 +1,5 @@
+# Copyright 2026 Baidu, Inc.
+# Licensed under the Apache License, Version 2.0.
 """SWA 滑窗回收：补上 dflash / DSPARK decode 路径缺失的那次 evict。
 
 上游 ``ScheduleBatch.prepare_for_decode`` 在开投机时把 decode 准备全交给

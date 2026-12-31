@@ -1,3 +1,5 @@
+# Copyright 2026 Baidu, Inc.
+# Licensed under the Apache License, Version 2.0.
 """Kunlun plugin hooks for ``sglang.srt.layers.moe.ep_moe.layer``."""
 from __future__ import annotations
 
@@ -26,9 +28,8 @@ from sglang.srt.layers.moe.token_dispatcher.deepep import (
 from sglang.srt.layers.moe.topk import TopKOutput, TopKOutputChecker
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.fp8 import Fp8Config
-from sglang.srt.layers.quantization.w4afp8 import W4AFp8Config, W4AFp8MoEMethod
-from sglang.srt.server_args import get_global_server_args
 from sglang.kernels.ops.quantization.fp8_kernel import is_fp8_fnuz
+from sglang.srt.layers.quantization.w4afp8 import W4AFp8Config, W4AFp8MoEMethod
 from sglang.srt.utils import get_bool_env_var, dispose_tensor
 from sglang.srt.layers.activation import SiluAndMul
 
@@ -41,10 +42,6 @@ if TYPE_CHECKING:
 
 
 from sglang.srt.layers.quantization.w8a8_int8 import W8A8Int8Config, W8A8Int8MoEMethod
-from sglang_kunlun.hooks.layers.quantization.compressed_tensors.compressed_tensors import (
-    KunlunCompressedTensorsConfig,
-    KunlunCompressedTensorsWNA16MoE,
-)
 from kunlun_ops import (
     dequant2d_per_token,
     m_grouped_gemm_bf16_bf16_bf16_nt_contiguous_v3,
@@ -53,16 +50,11 @@ from kunlun_ops import (
     m_grouped_gemm_fp16_fp16_bf16_nt_contiguous_v3,
     m_grouped_gemm_fp16_fp16_bf16_nt_masked_castte_v3,
     m_grouped_gemm_fp16_fp16_bf16_nt_masked_v3,
-    m_grouped_gemm_fp16_I4_bf16_nt_contiguous_v3,
-    m_grouped_gemm_fp16_I4_bf16_nt_masked_v3,
-    m_grouped_gemm_I8_I4_bf16_nt_contiguous_v3,
-    m_grouped_gemm_I8_I4_bf16_nt_masked_v3,
     m_grouped_gemm_I8_I8_bf16_nt_contiguous_v3,
     m_grouped_gemm_I8_I8_bf16_nt_masked,
     m_grouped_gemm_I8_I8_bf16_nt_masked_v3,
     per_token_dequant2d_with_mask,
     silu_and_mul_mask_fwd,
-    silu_and_per_token_group_quant_I8,
 )
 logger = logging.getLogger(__name__)
 
@@ -81,55 +73,11 @@ class _DSV4ClampedSiluAndMul(torch.nn.Module):
         self.limit = float(limit)
 
     def forward(self, x):
-        """Clamp the SwiGLU gate/up to swiglu_limit, then SiLU-multiply.
-
-        ``xspeedgate_ops.silu_and_mul_with_swiglu_limit`` does the two clamps and
-        the SiLU-multiply in one kernel. The eager fallback below has to chunk,
-        clamp twice, upcast both halves to fp32 and cast back, i.e. five extra
-        passes plus four temporaries over an ``[M, 2F]`` tensor on every routed
-        MoE forward -- measurable on long-context prefill. Same op the DSV4
-        ``silu_and_mul_clamp`` JIT hook uses, so the numerics are the sanctioned
-        ones; keep the fallback for builds whose vendor lib predates it.
-        """
-
-        op = getattr(torch.ops.xspeedgate_ops, "silu_and_mul_with_swiglu_limit", None)
-        if op is not None:
-            return op(x, self.limit)
-
+        """Clamp the SwiGLU gate/up to swiglu_limit, then SiLU-multiply."""
         gate, up = x.chunk(2, dim=-1)
         gate = gate.clamp(max=self.limit)
         up = up.clamp(min=-self.limit, max=self.limit)
         return (torch.nn.functional.silu(gate.float()) * up.float()).to(x.dtype)
-
-
-# Scratch allocations for the deepep-normal MoE path. ``_init_new`` builds a fresh
-# buffer pair on every routed MoE forward (see ``forward_deepgemm_contiguous``),
-# and each one is hundreds of MB, so once zero-init became a correctness
-# requirement the memset started costing ~3% of long-context prefill throughput.
-#
-# What the zero-init actually guards against is *uninitialised* memory: the
-# buffers get reinterpreted as bf16/fp16 while the grouped GEMMs only write the
-# rows of experts that received tokens, so fresh bytes read back as NaN and a
-# single NaN row poisons the int8 quantisation. Holding the allocation and
-# zeroing it only when we (re)allocate keeps that invariant -- the bytes are
-# never uninitialised -- while taking the memset off the per-forward path.
-#
-# One buffer per role is enough because routed MoE forwards run sequentially
-# within a model forward; nothing holds two buffer pairs live at once.
-_MOE_SCRATCH_BUFFERS: dict = {}
-
-
-def _acquire_zeroed_scratch(role: str, size_in_bytes: int, device) -> torch.Tensor:
-    """Return a cached zero-initialised uint8 scratch buffer of >= ``size_in_bytes``."""
-
-    # Round up so the uint8 buffer stays reinterpretable as any dtype we view it as.
-    size_in_bytes = (size_in_bytes + 7) & ~7
-    key = (role, str(device))
-    buffer = _MOE_SCRATCH_BUFFERS.get(key)
-    if buffer is None or buffer.numel() < size_in_bytes:
-        buffer = torch.zeros(size_in_bytes, dtype=torch.uint8, device=device)
-        _MOE_SCRATCH_BUFFERS[key] = buffer
-    return buffer
 
 
 class ReusedBuffer:
@@ -213,13 +161,11 @@ class Bfp16orFp16NormalMoeBuffer:
             # tokens. Uninitialised bytes read back as NaN, and a single NaN row
             # poisons the shared-scale int8 quantisation (and therefore every
             # token) on the first forward, before any expert has filled them.
-            # Cached across forwards so that guarantee costs one memset per
-            # allocation instead of one per MoE layer (see _acquire_zeroed_scratch).
             self.buffer0 = ReusedBuffer(
-                _acquire_zeroed_scratch("normal.buffer0", buffer0_size, self.device)
+                torch.zeros(buffer0_size, dtype=torch.uint8, device=self.device)
             )
             self.buffer1 = ReusedBuffer(
-                _acquire_zeroed_scratch("normal.buffer1", buffer1_size, self.device)
+                torch.zeros(buffer1_size, dtype=torch.uint8, device=self.device)
             )
         except Exception as e:
             logger.info(
@@ -316,13 +262,12 @@ class W8A8NormalMoeBuffer:
             self.M * self.H * 1, self.M * self.F * 2, self.N * self.H * 2
         )
         buffer1_size = max(self.M * 2 * self.F * 2, self.M * self.H * 2)
-        # Zero-initialised for the same reason as Bfp16orFp16NormalMoeBuffer, and
-        # cached for the same reason (see _acquire_zeroed_scratch).
+        # Zero-initialised for the same reason as Bfp16orFp16NormalMoeBuffer.
         self.buffer0 = ReusedBuffer(
-            _acquire_zeroed_scratch("w8a8.buffer0", buffer0_size, self.device)
+            torch.zeros(buffer0_size, dtype=torch.uint8, device=self.device)
         )
         self.buffer1 = ReusedBuffer(
-            _acquire_zeroed_scratch("w8a8.buffer1", buffer1_size, self.device)
+            torch.zeros(buffer1_size, dtype=torch.uint8, device=self.device)
         )
 
     @property
@@ -381,6 +326,117 @@ class W8A8NormalMoeBuffer:
         return self.buffer1.empty((self.N, self.H), torch.bfloat16)
 
 
+# ---------------------------------------------------------------------------
+# perf-055 · local slot count for the K3 W4A16 EP path, without a D2H read.
+#
+# ``forward_k3_marlin_ep`` used to call ``int(lod[-1].item())`` between
+# ``moe_ep_pre_sorted`` and the first ``quant2d``.  That one scalar read
+# drains the stream and parks the host exactly where the next launch has to
+# be issued, so the copy + wake-up is exposed as device idle time on every
+# call (perf-019 trace §4.5: 600 such gaps per step, ~1.1 ms each).
+#
+# The number is already on the host: the DeepEP normal dispatch returns
+# ``num_recv_tokens_per_expert`` -- one received-token count per LOCAL expert,
+# as a plain Python list (``deep_ep.buffer_v2.BufferV2.dispatch`` documents
+# "type: List, not tensor", and ``forward_deepgemm_contiguous`` in this same
+# file already sums it into ``num_all_tokens``).  Its sum is the number of
+# (recv row, local expert) pairs, i.e. exactly the number of non-negative
+# entries of the received ``topk_idx``, which is what ``moe_ep_pre_sorted``
+# accumulates into ``lod[-1]``.  Reading it costs nothing on the device.
+#
+# The equivalence is checked against ``lod[-1]`` on the first few calls and
+# then every ``_EP_LOCAL_ROWS_CHECK_EVERY`` calls; any mismatch (or anything
+# unexpected in the metadata) permanently falls back to the original
+# ``int(lod[-1].item())`` read.  ``SGLANG_KUNLUN_EP_LOCAL_ROWS_FAST=0``
+# disables the fast path outright.
+# ---------------------------------------------------------------------------
+_EP_LOCAL_ROWS_ENV = "SGLANG_KUNLUN_EP_LOCAL_ROWS_FAST"
+_EP_LOCAL_ROWS_CHECK_FIRST = 4
+_EP_LOCAL_ROWS_CHECK_EVERY = 512
+_EP_LOCAL_ROWS_PROBE = {"fast": True, "validated": False, "calls": 0}
+
+
+def _ep_local_rows_fast(per_expert_recv, num_local, rows_full):
+    """Local (recv row, expert) slot count from dispatch metadata, or ``-1``.
+
+    ``-1`` means "not usable here, read it from the device" -- the caller then
+    keeps the original ``lod[-1]`` read.  Nothing here touches a device tensor.
+    """
+    probe = _EP_LOCAL_ROWS_PROBE
+    if not probe["fast"]:
+        return -1
+    if not isinstance(per_expert_recv, list) or not per_expert_recv:
+        return -1
+    if num_local and len(per_expert_recv) != num_local:
+        probe["fast"] = False
+        logger.warning(
+            "ep_moe: num_recv_tokens_per_expert has %d entries but this rank owns "
+            "%d routed experts; keeping the lod[-1] read",
+            len(per_expert_recv),
+            num_local,
+        )
+        return -1
+    total = 0
+    for count in per_expert_recv:
+        try:
+            count = int(count)
+        except (TypeError, ValueError):
+            probe["fast"] = False
+            logger.warning(
+                "ep_moe: non-integer recv count %r; keeping the lod[-1] read", count
+            )
+            return -1
+        if count < 0:
+            probe["fast"] = False
+            logger.warning(
+                "ep_moe: negative recv count %d; keeping the lod[-1] read", count
+            )
+            return -1
+        total += count
+    if total > rows_full:
+        probe["fast"] = False
+        logger.warning(
+            "ep_moe: metadata sums to %d slots but only %d exist; keeping the "
+            "lod[-1] read",
+            total,
+            rows_full,
+        )
+        return -1
+    return total
+
+
+def _ep_local_rows_check(local_rows, lod):
+    """Assert the metadata count against ``lod[-1]`` on sampled calls.
+
+    Costs one ``.item()`` on the sampled calls only (first
+    ``_EP_LOCAL_ROWS_CHECK_FIRST`` calls, then one in
+    ``_EP_LOCAL_ROWS_CHECK_EVERY``); its whole purpose is to prove that the
+    cheap source reproduces the value the kernel computes, and to switch back
+    to the kernel's number if it ever does not.
+    """
+    probe = _EP_LOCAL_ROWS_PROBE
+    probe["calls"] += 1
+    calls = probe["calls"]
+    if calls > _EP_LOCAL_ROWS_CHECK_FIRST and calls % _EP_LOCAL_ROWS_CHECK_EVERY != 0:
+        return local_rows
+    lod_rows = int(lod[-1].item())
+    if lod_rows == local_rows:
+        probe["validated"] = True
+        logger.warning(
+            "ep_moe: local_rows=%d matches lod[-1] (metadata check, call %d)",
+            local_rows,
+            calls,
+        )
+        return local_rows
+    probe["fast"] = False
+    logger.warning(
+        "ep_moe: local_rows metadata %d != lod[-1] %d; using lod[-1] from now on",
+        local_rows,
+        lod_rows,
+    )
+    return lod_rows
+
+
 class DeepEPMoE(FusedMoE):
     """
     MoE Expert Parallel Impl based on DeepEP (https://github.com/deepseek-ai/DeepEP/tree/main)
@@ -429,9 +485,6 @@ class DeepEPMoE(FusedMoE):
         if self.deprecate_flag:
             return
 
-        self.use_w4a16 = False
-        self.use_w4a8 = False
-
         if isinstance(quant_config, Fp8Config):
             self.use_block_quant = getattr(self.quant_method, "block_quant", False)
             self.use_fp8_w8a8 = True
@@ -451,26 +504,6 @@ class DeepEPMoE(FusedMoE):
             )
             self.activation_scheme = None
             self.fp8_dtype = torch.int8
-        elif isinstance(quant_config, KunlunCompressedTensorsConfig):
-            scheme = getattr(self, "scheme", None)
-            packed_int4 = isinstance(scheme, KunlunCompressedTensorsWNA16MoE)
-            self.use_w4a8 = packed_int4 and bool(
-                getattr(scheme, "quantize_activations", False)
-            )
-            self.use_w4a16 = packed_int4 and not self.use_w4a8
-            self.use_fp8_w8a8 = not packed_int4
-            self.use_block_quant = False
-            self.block_shape = None
-            self.activation_scheme = None
-            self.fp8_dtype = torch.int8
-            self.use_w4afp8 = False
-            if packed_int4 and layer_id == 0:
-                logger.info(
-                    "[DeepEPMoE] packed INT4 experts detected, using %s",
-                    "W4A8 (INT8 activations)"
-                    if self.use_w4a8
-                    else "W4A16 (FP16 activations)",
-                )
         else:
             self.use_w4afp8 = False
             self.use_fp8_w8a8 = False
@@ -483,9 +516,6 @@ class DeepEPMoE(FusedMoE):
         _swiglu_limit = getattr(self.moe_runner_config, "swiglu_limit", None)
         if _swiglu_limit is not None:
             self.act_fn = _DSV4ClampedSiluAndMul(_swiglu_limit)
-        # Same clamp for the mask-aware kunlun_ops activations, which take the
-        # limit as an argument (<= 0.0 disables it).
-        self.swiglu_limit = 0.0 if _swiglu_limit is None else float(_swiglu_limit)
  
     def forward(
         self,
@@ -520,17 +550,26 @@ class DeepEPMoE(FusedMoE):
                 topk_output,
             )
 
-        # TODO: can we call super().forward here?
-        dispatch_output = self.dispatcher.dispatch(
-            hidden_states=hidden_states, topk_output=topk_output
+        # Optional opt-in cocopod MegaMoE fast path (W4A8 GLM-5.3 / W8A8 GLM-5.3-Flash).
+        # Default OFF; returns None when disabled or unsupported.
+        from sglang_kunlun.hooks.layers.moe.megamoe_cocopod import (
+            try_cocopod_megamoe_forward,
         )
-        combine_input = self.run_moe_core(dispatch_output)
-        hidden_states = self.dispatcher.combine(
-            combine_input=combine_input,
-        )
-        if get_global_server_args().dtype in ["float16", "fp16", "half"]:
-            limit = int(os.environ.get("SGLANG_FP16_LIMIT_IN_MOE", "10"))
-            hidden_states = hidden_states.clamp(min=-limit, max=limit).to(torch.float16)
+
+        megamoe_out = try_cocopod_megamoe_forward(self, hidden_states, topk_output)
+        if megamoe_out is not None:
+            hidden_states = megamoe_out
+        else:
+            # TODO: can we call super().forward here?
+            dispatch_output = self.dispatcher.dispatch(
+                hidden_states=hidden_states, topk_output=topk_output
+            )
+            combine_input = self.run_moe_core(dispatch_output)
+            hidden_states = self.dispatcher.combine(
+                combine_input=combine_input,
+            )
+        # Clamp before casting to fp16 to prevent sink-token overflow.
+        hidden_states = hidden_states.clamp(min=-10, max=10).to(torch.float16)
 
         return hidden_states
 
@@ -785,388 +824,6 @@ class DeepEPMoE(FusedMoE):
             x_to_combine = (_xf * _scale).to(x_to_combine.dtype)
         return x_to_combine
 
-    def _w4_scatter_tokens(self, dispatch_output, *, int8_activations: bool):
-        """Scatter dispatched INT8 tokens into per-expert contiguous rows.
-
-        Shared prologue of the two packed-INT4 contiguous paths: it mirrors
-        ``forward_deepgemm_contiguous`` but returns the per-expert token counts
-        the INT4 grouped GEMMs expect as ``m_indices``.
-        """
-        (
-            hidden_states,
-            hidden_states_scale,
-            topk_idx,
-            topk_weights,
-            num_recv_tokens_per_expert,
-        ) = dispatch_output
-        device = hidden_states.device
-        num_tokens, hidden_size = hidden_states.shape
-        ffn_hidden_size = self.w13_weight_packed.shape[1] // 2
-        num_all_tokens = sum(num_recv_tokens_per_expert)
-        assert num_all_tokens >= num_tokens, f"{num_all_tokens} >= {num_tokens}"
-        topk = topk_idx.shape[1]
-
-        num_recv_tokens_per_expert_cpu_tensor = torch.tensor(
-            num_recv_tokens_per_expert,
-            dtype=torch.int32,
-            device="cpu",
-        )
-        num_recv_tokens_per_expert_list_start_cpu = torch.zeros(
-            len(num_recv_tokens_per_expert) + 1, dtype=torch.int32
-        )
-        num_recv_tokens_per_expert_list_start_cpu[1:] = torch.cumsum(
-            num_recv_tokens_per_expert_cpu_tensor,
-            dim=0,
-            dtype=torch.int32,
-        )
-
-        if int8_activations:
-            moe_buffer = W8A8NormalMoeBuffer(
-                num_tokens, num_all_tokens, hidden_size, ffn_hidden_size, device
-            )
-        else:
-            # INT8 activations land in buffer0, their FP16 dequant in buffer1.
-            moe_buffer = Bfp16orFp16NormalMoeBuffer(
-                num_tokens,
-                num_all_tokens,
-                hidden_size,
-                ffn_hidden_size,
-                device,
-                is_bfp16=False,
-            )
-        # ``dispatch_convert`` only fills the rows that actually received a
-        # token, so every metadata tensor must be zero-initialised (see
-        # forward_deepgemm_contiguous for what uninitialised rows do).
-        recv_x_all_int8 = moe_buffer.recv_x_all_int8
-        input_scale = torch.zeros(
-            num_all_tokens, 1, device=device, dtype=torch.float32
-        )
-        m_indices = torch.zeros(num_all_tokens, dtype=torch.int32, device=device)
-        token_counts = torch.zeros(num_tokens, dtype=torch.int32, device=device)
-        token_to_m = torch.zeros(num_tokens, topk, dtype=torch.int32, device=device)
-        token_weights = torch.zeros(
-            num_all_tokens, dtype=torch.bfloat16, device=device
-        )
-        torch.ops.custom_ops.dispatch_convert(
-            hidden_states,
-            hidden_states_scale,
-            topk_idx,
-            topk_weights,
-            num_recv_tokens_per_expert_list_start_cpu.to(device, non_blocking=True),
-            num_tokens,
-            num_all_tokens,
-            hidden_size,
-            self.num_local_experts,
-            recv_x_all=recv_x_all_int8,
-            recv_x_all_scale=input_scale,
-            m_indices=m_indices,
-            token_counts=token_counts,
-            token_to_m=token_to_m,
-            token_weights=token_weights,
-        )
-        return (
-            moe_buffer,
-            recv_x_all_int8,
-            input_scale,
-            # the INT4 grouped GEMMs take per-expert token counts, not per-token ids
-            num_recv_tokens_per_expert_cpu_tensor.to(device, non_blocking=True),
-            (token_counts, token_to_m, token_weights),
-            num_all_tokens,
-        )
-
-    def _w4_combine_tokens(
-        self,
-        down_output: torch.Tensor,
-        scatter_meta,
-        num_tokens: int,
-        num_all_tokens: int,
-        hidden_size: int,
-    ):
-        """Reduce the expert-sorted rows back to one row per token."""
-        token_counts, token_to_m, token_weights = scatter_meta
-        x_to_combine = torch.zeros(
-            (num_tokens, hidden_size), dtype=torch.bfloat16, device=down_output.device
-        )
-        torch.ops.custom_ops.combine_convert(
-            down_output,
-            token_counts,
-            token_to_m.to(torch.int64),
-            token_weights,
-            num_tokens,
-            num_all_tokens,
-            hidden_size,
-            algo=0,
-            y=x_to_combine,
-        )
-        return x_to_combine
-    def forward_w4a16_contiguous(
-        self,
-        dispatch_output: "DeepEPNormalDispatchOutput",
-    ):
-        """Contiguous (normal) MoE over compressed-tensors packed INT4 weights.
-
-        Token scatter/gather is the same as ``forward_deepgemm_contiguous``;
-        the grouped GEMMs are Kunlun's FP16 x INT4 kernels instead. The normal
-        dispatcher always hands us per-token INT8 activations, so they are
-        dequantized to FP16 first (there is no BF16 x INT4 grouped GEMM).
-        """
-        hidden_states, _, _, _, num_recv_tokens_per_expert = dispatch_output
-        num_tokens, hidden_size = hidden_states.shape
-        if num_tokens == 0:
-            return torch.empty_like(hidden_states, dtype=torch.bfloat16)
-        if num_recv_tokens_per_expert is None:
-            return hidden_states.bfloat16()
-        assert isinstance(num_recv_tokens_per_expert, list)
-
-        w13_weight, w2_weight = self.w13_weight_packed, self.w2_weight_packed
-        (
-            moe_buffer,
-            recv_x_all_int8,
-            input_scale,
-            m_indices,
-            scatter_meta,
-            num_all_tokens,
-        ) = self._w4_scatter_tokens(dispatch_output, int8_activations=False)
-
-        # GroupGemm-0
-        recv_x_all = moe_buffer.recv_x_all
-        dequant2d_per_token(recv_x_all_int8, input_scale, recv_x_all, is_absmax=True)
-        gateup_output = moe_buffer.gateup_output
-        m_grouped_gemm_fp16_I4_bf16_nt_contiguous_v3(
-            recv_x_all,
-            (w13_weight, self.w13_weight_scale),
-            gateup_output.view(num_all_tokens, w13_weight.shape[1]),
-            m_indices,
-        )
-
-        # Act
-        down_input = self.act_fn(gateup_output)
-        # reuse buffer1 (recv_x_all is dead by now) for the FP16 down input
-        down_input_fp16 = moe_buffer.down_inp_bfp16
-        down_input_fp16.copy_(down_input)
-        del down_input
-
-        # GroupGemm-1
-        down_output = moe_buffer.down_output
-        m_grouped_gemm_fp16_I4_bf16_nt_contiguous_v3(
-            down_input_fp16,
-            (w2_weight, self.w2_weight_scale),
-            down_output.view(num_all_tokens, w2_weight.shape[1]),
-            m_indices,
-        )
-
-        return self._w4_combine_tokens(
-            down_output, scatter_meta, num_tokens, num_all_tokens, hidden_size
-        )
-    def forward_w4a8_contiguous(
-        self,
-        dispatch_output: "DeepEPNormalDispatchOutput",
-    ):
-        """Contiguous MoE over packed INT4 weights with INT8 activations.
-
-        Same scatter/gather as ``forward_w4a16_contiguous``, but the dispatched
-        per-token INT8 activations feed Kunlun's INT8 x INT4 grouped GEMM
-        directly (no FP16 dequant) and the SwiGLU output is re-quantized to
-        per-token INT8 before the down projection.
-        """
-        import kunlun_ops
-
-        hidden_states, _, _, _, num_recv_tokens_per_expert = dispatch_output
-        num_tokens, hidden_size = hidden_states.shape
-        if num_tokens == 0:
-            return torch.empty_like(hidden_states, dtype=torch.bfloat16)
-        if num_recv_tokens_per_expert is None:
-            return hidden_states.bfloat16()
-        assert isinstance(num_recv_tokens_per_expert, list)
-
-        w13_weight, w2_weight = self.w13_weight_packed, self.w2_weight_packed
-        (
-            moe_buffer,
-            recv_x_all_int8,
-            input_scale,
-            m_indices,
-            scatter_meta,
-            num_all_tokens,
-        ) = self._w4_scatter_tokens(dispatch_output, int8_activations=True)
-
-        # GroupGemm-0
-        gateup_output = moe_buffer.gateup_output
-        m_grouped_gemm_I8_I4_bf16_nt_contiguous_v3(
-            (recv_x_all_int8, input_scale),
-            (w13_weight, self.w13_weight_scale),
-            gateup_output.view(num_all_tokens, w13_weight.shape[1]),
-            m_indices,
-        )
-
-        # Act, then per-token INT8 requant. ``input_scale`` is dead after
-        # GroupGemm-0 and is reused for the down input scales.
-        down_input = self.act_fn(gateup_output)
-        down_input_int8 = moe_buffer.down_input_int8
-        kunlun_ops.quant2d(down_input, down_input_int8, input_scale)
-        del down_input
-
-        # GroupGemm-1
-        down_output = moe_buffer.down_output
-        m_grouped_gemm_I8_I4_bf16_nt_contiguous_v3(
-            (down_input_int8, input_scale),
-            (w2_weight, self.w2_weight_scale),
-            down_output.view(num_all_tokens, w2_weight.shape[1]),
-            m_indices,
-        )
-
-        return self._w4_combine_tokens(
-            down_output, scatter_meta, num_tokens, num_all_tokens, hidden_size
-        )
-    def forward_w4a16_masked(
-        self,
-        dispatch_output: "DeepEPLLDispatchOutput",
-    ):
-        """Masked (low-latency) MoE over packed INT4 weights, FP16 activations.
-
-        Kunlun only provides an FP16-activation INT4 grouped GEMM, so the
-        dispatched activations are materialized as FP16 while the GEMM outputs
-        stay BF16.
-        """
-        hidden_states, hidden_states_scale, _, _, masked_m, expected_m = dispatch_output
-        w13_weight, w2_weight = self.w13_weight_packed, self.w2_weight_packed
-
-        if hidden_states_scale is None:
-            # BF16 dispatch (SGLANG_DEEPEP_BF16_DISPATCH).
-            hidden_states_fp16 = hidden_states.to(torch.float16)
-        else:
-            hidden_states_fp16 = torch.empty_like(
-                hidden_states, dtype=torch.float16
-            )
-            per_token_dequant2d_with_mask(
-                hidden_states,
-                hidden_states_scale,
-                masked_m,
-                hidden_states_fp16,
-                is_absmax=True,
-            )
-        if hidden_states_fp16 is not hidden_states:
-            dispose_tensor(hidden_states)
-
-        num_groups, m, _ = hidden_states_fp16.size()
-        expected_m = min(expected_m, m)
-
-        # GroupGemm-0
-        n = w13_weight.size(1)
-        gateup_output = torch.empty(
-            (num_groups, m, n),
-            device=hidden_states_fp16.device,
-            dtype=torch.bfloat16,
-        )
-        m_grouped_gemm_fp16_I4_bf16_nt_masked_v3(
-            hidden_states_fp16,
-            (w13_weight, self.w13_weight_scale),
-            gateup_output,
-            masked_m,
-            expected_m,
-        )
-        dispose_tensor(hidden_states_fp16)
-
-        # Act (silu_and_mul_mask_fwd requires matching in/out dtypes)
-        down_input = torch.empty(
-            (num_groups, m, n // 2),
-            device=gateup_output.device,
-            dtype=gateup_output.dtype,
-        )
-        silu_and_mul_mask_fwd(
-            gateup_output.view(-1, n),
-            down_input.view(-1, n // 2),
-            masked_m,
-            limit=self.swiglu_limit,
-        )
-        del gateup_output
-
-        # GroupGemm-1
-        down_output = torch.empty(
-            (num_groups, m, w2_weight.size(1)),
-            device=down_input.device,
-            dtype=torch.bfloat16,
-        )
-        m_grouped_gemm_fp16_I4_bf16_nt_masked_v3(
-            down_input.to(torch.float16),
-            (w2_weight, self.w2_weight_scale),
-            down_output,
-            masked_m,
-            expected_m,
-        )
-        return down_output
-    def forward_w4a8_masked(
-        self,
-        dispatch_output: "DeepEPLLDispatchOutput",
-    ):
-        """Masked (low-latency) MoE over packed INT4 weights, INT8 activations.
-
-        Mirrors the INT8 branch of ``forward_deepgemm_masked``, but swaps the
-        grouped GEMMs for Kunlun's INT8 x INT4 masked kernels and uses the
-        packed INT4 weights.
-        """
-        hidden_states, hidden_states_scale, _, _, masked_m, expected_m = dispatch_output
-        assert self.quant_method is not None
-        assert self.moe_runner_config.activation == "silu"
-        assert hidden_states_scale is not None, (
-            "W4A8 DeepEP low-latency needs INT8 dispatch; unset "
-            "SGLANG_DEEPEP_BF16_DISPATCH or run W4A16 instead."
-        )
-        w13_weight, w2_weight = self.w13_weight_packed, self.w2_weight_packed
-
-        # GroupGemm-0
-        num_groups, m, _ = hidden_states.size()
-        n = w13_weight.size(1)
-        expected_m = min(expected_m, m)
-        gateup_output = torch.empty(
-            (num_groups, m, n), device=hidden_states.device, dtype=torch.bfloat16
-        )
-        m_grouped_gemm_I8_I4_bf16_nt_masked_v3(
-            (hidden_states, hidden_states_scale),
-            (w13_weight, self.w13_weight_scale),
-            gateup_output,
-            masked_m,
-            expected_m,
-        )
-        dispose_tensor(hidden_states)
-
-        # Act: SwiGLU + per-token INT8 quant.
-        half = n // 2
-        down_input = torch.empty(
-            (num_groups, m, half),
-            device=gateup_output.device,
-            dtype=torch.int8,
-        )
-        scale_block_size = half  # per-token quant (one scale per row)
-        down_input_scale = torch.empty(
-            (num_groups, m, half // scale_block_size),
-            device=gateup_output.device,
-            dtype=torch.float32,
-        )
-        silu_and_per_token_group_quant_I8(
-            gateup_output,
-            down_input,
-            down_input_scale,
-            masked_m,
-            limit=self.swiglu_limit,
-        )
-        del gateup_output
-
-        # GroupGemm-1
-        down_output = torch.empty(
-            (num_groups, m, w2_weight.size(1)),
-            device=down_input.device,
-            dtype=torch.bfloat16,
-        )
-        m_grouped_gemm_I8_I4_bf16_nt_masked_v3(
-            (down_input, down_input_scale),
-            (w2_weight, self.w2_weight_scale),
-            down_output,
-            masked_m,
-            expected_m,
-        )
-        return down_output
-
-
     def forward_deepgemm_masked_bfp16(
         self,
         hidden_states_fp8: Tuple[torch.Tensor, torch.Tensor],
@@ -1358,6 +1015,470 @@ class DeepEPMoE(FusedMoE):
 
         return down_output
 
+    def _is_kunlun_glm53_w4a8(self) -> bool:
+        """GLM-5.3 packed-int4 experts (glm53_quant converted them to w*_weight_packed).
+
+        The DeepEP LL branch used to fall through to forward_deepgemm_masked, which
+        reads ``w13_weight`` -- an attribute this checkpoint's W4A8 MoE never has
+        (it keeps ``w13_weight_packed`` + per-channel ``w13_weight_scale``).  Detect
+        the converted layers so LL routes to the packed-int4 compute below.
+        """
+        return (
+            getattr(self, "is_kunlun_int4_converted", False)
+            and not self.use_fp8_w8a8
+            and not self.use_w4afp8
+            and hasattr(self, "w13_weight_packed")
+            and hasattr(self, "w2_weight_packed")
+        )
+
+    def forward_kunlun_packed_masked(
+        self,
+        dispatch_output: "DeepEPLLDispatchOutput",
+    ):
+        """GLM-5.3 W4A8 packed-int4 compute for the DeepEP low-latency layout.
+
+        LL dispatch hands back tokens already grouped per LOCAL expert in the
+        ``[num_local_experts, m_max, hidden]`` layout plus ``masked_m`` (rows per
+        expert).  The packed-int4 GEMM (``kunlun_ops.moe_fc`` with
+        ``use_pack_int4``) works on a *compacted* row order with a lod, so:
+
+          1. build ``lod`` from ``masked_m`` and a stable permutation that moves the
+             valid rows to the front (expert-major) -- all device ops, fixed shapes;
+          2. gather to the compact order, run quant2d -> moe_fc(w13) -> SwiGLU ->
+             quant2d -> moe_fc(w2), exactly like the native GLM-5.3 apply;
+          3. scatter the compact result back into the padded expert layout the
+             low-latency combine expects (garbage rows land in a spare row).
+
+        No host synchronisation is used, so the path stays CUDA-graph capturable.
+        """
+        import kunlun_ops
+
+        (
+            hidden_states,
+            hidden_states_scale,
+            _topk_ids,
+            _topk_weights,
+            masked_m,
+            _expected_m,
+        ) = dispatch_output
+
+        assert self.moe_runner_config.activation == "silu"
+        device = hidden_states.device if not isinstance(hidden_states, tuple) else hidden_states[0].device
+        w13 = self.w13_weight_packed
+        w2 = self.w2_weight_packed
+        num_local = w13.shape[0]
+        gateup_n = w13.shape[1]
+        inter_dim = gateup_n // 2
+
+        # bf16 dispatch is what the packed-int4 path needs; dequantise an fp8
+        # dispatch (block-128 scales) rather than failing.
+        if isinstance(hidden_states, tuple):
+            hidden_states, hidden_states_scale = hidden_states
+        if hidden_states.dtype != torch.bfloat16:
+            bf16_states = torch.empty(
+                hidden_states.shape, dtype=torch.bfloat16, device=device
+            )
+            if hidden_states_scale is not None:
+                per_token_dequant2d_with_mask(
+                    hidden_states,
+                    hidden_states_scale,
+                    masked_m,
+                    bf16_states,
+                    is_absmax=True,
+                )
+            else:
+                bf16_states.copy_(hidden_states.to(torch.bfloat16))
+            hidden_states = bf16_states
+
+        m_max, hidden_size = hidden_states.shape[1], hidden_states.shape[2]
+        rows = num_local * m_max
+        # 算子接入 r2(20261119, wheel 4e83327):整段前处理 23→1 launch
+        # (fused_packed_masked_prepare)。只保证 [0, lod[-1]) 行定义;x 须连续;
+        # perm 返回 int32。无法使用(异常/形状不符)回退原 torch/kunlun 链(下)。
+        try:
+            if hidden_states.is_contiguous():
+                (x_q, x_scale, lod, slot_expert, perm, sorted_idx) = \
+                    torch.ops.xspeedgate_ops.fused_packed_masked_prepare(
+                        hidden_states, masked_m)
+                valid_rows = lod[-1]
+            else:
+                raise ValueError("hidden_states not contiguous")
+        except Exception:
+            counts = masked_m.to(torch.int32).reshape(num_local)
+            lod = torch.cat(
+                [
+                    torch.zeros(1, dtype=torch.int32, device=device),
+                    counts.cumsum(0, dtype=torch.int32),
+                ]
+            )
+            valid_rows = lod[-1]
+
+            # Stable permutation: valid rows first (expert-major, row order kept),
+            # every invalid row pushed behind them.  Fixed length == rows.
+            row_ids = torch.arange(rows, dtype=torch.int32, device=device)
+            cols = torch.arange(m_max, dtype=torch.int32, device=device).unsqueeze(0)
+            valid = cols < counts.unsqueeze(1)  # [num_local, m_max]
+            keys = torch.where(
+                valid.reshape(-1), row_ids, row_ids + rows
+            )
+            perm = torch.argsort(keys, stable=True)
+
+            # Quantise first, then compact.  A gather straight out of the DeepEP
+            # symmetric-heap tensor faults (index_select over that buffer raises an
+            # XPU kernel exception, error 714), while the quant kernel reads it fine;
+            # gathering the int8 rows afterwards also halves the moved bytes.
+            x_q_padded = torch.empty(rows, hidden_size, dtype=torch.int8, device=device)
+            x_scale_padded = torch.empty(rows, dtype=torch.float32, device=device)
+            kunlun_ops.quant2d(
+                hidden_states.reshape(rows, hidden_size),
+                x_q_padded,
+                x_scale_padded,
+                force_sdnn=False,
+            )
+            x_q = x_q_padded.index_select(0, perm)
+            x_scale = x_scale_padded.index_select(0, perm)
+
+            # Per-sorted-slot expert id.  Derived from the permutation itself rather
+            # than torch.repeat_interleave(counts, output_size=rows): on XPU that op
+            # faults with an illegal memory access whenever a rank's counts sum to
+            # zero, which is the ordinary idle-rank case in decode.
+            slot_expert = (perm // m_max).to(torch.int32).view(rows, 1)
+            sorted_idx = torch.arange(rows, dtype=torch.int32, device=device)
+
+        gateup = torch.empty(rows, gateup_n, dtype=torch.bfloat16, device=device)
+        # moe_fc_v3 (not moe_fc): only the v3 grouped-GEMM block accepts
+        # use_pack_int4, and in sorted mode it reads x rows sequentially for
+        # positions [0, lod[-1]) and ignores sorted_tokens_idx -- so `perm`
+        # above must already have moved the valid rows to the front.
+        kunlun_ops.moe_fc_v3(
+            x=x_q,
+            weight=w13,
+            sorted_tokens_num_lod=lod,
+            sorted_tokens_idx=sorted_idx,
+            moe_topk=1,
+            y=gateup,
+            act=None,
+            x_perchannel_max=x_scale.unsqueeze(1),
+            w_perchannel_max=self.w13_weight_scale,
+            topk_ids=slot_expert,
+            scale_n=0,
+            scale_k=0,
+            use_pack_int4=True,
+            sort_mode=True,
+            recommended_expert_tokens=1,
+        )
+
+        # ``moe_fc_v3`` writes valid rows compacted at the front of ``gateup``.
+        # ``kunlun_ops.swiglu`` has no row mask, so feeding it the whole
+        # ``num_local * m_max`` buffer sweeps the pad (~293us/call).  The valid
+        # count is at most the DeepEP dispatch cap, a Python int fixed at
+        # startup, so slicing to it neither syncs nor breaks CUDA graph.
+        # ``silu_and_mul_mask_fwd`` (``swiglu_unt2``) returns ret=2 under graph
+        # capture, so it is not used here.
+        from sglang.srt.environ import envs
+
+        swiglu_rows = min(
+            rows,
+            num_local
+            * int(envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.get()),
+        )
+        act_out = torch.empty(swiglu_rows, inter_dim, dtype=torch.bfloat16, device=device)
+        try:
+            kunlun_ops.swiglu(x=gateup[:swiglu_rows], y=act_out)
+        except Exception as exc:  # noqa: BLE001 - same fallback as the native apply
+            logger.warning(
+                "sglang-kunlun deepep ll: kunlun_ops.swiglu failed (%s); "
+                "using the torch SwiGLU",
+                exc,
+            )
+            gate = gateup[:swiglu_rows]
+            act_out.copy_(
+                (
+                    torch.nn.functional.silu(gate[:, :inter_dim].to(torch.float32))
+                    * gate[:, inter_dim:].to(torch.float32)
+                ).to(torch.bfloat16)
+            )
+        del gateup
+
+        hidden_q = torch.empty(swiglu_rows, inter_dim, dtype=torch.int8, device=device)
+        hidden_scale_head = torch.empty(swiglu_rows, dtype=torch.float32, device=device)
+        kunlun_ops.quant2d(act_out, hidden_q, hidden_scale_head, force_sdnn=False)
+        del act_out
+        # ``moe_fc_v3`` still indexes the full compact buffer; only the head was
+        # activated and quantized.  The tail stays zero and is past ``lod[-1]``.
+        hidden_q_full = torch.zeros(rows, inter_dim, dtype=torch.int8, device=device)
+        hidden_scale = torch.zeros(rows, dtype=torch.float32, device=device)
+        hidden_q_full[:swiglu_rows].copy_(hidden_q)
+        hidden_scale[:swiglu_rows].copy_(hidden_scale_head)
+        del hidden_q, hidden_scale_head
+
+        down = torch.empty(rows, hidden_size, dtype=torch.bfloat16, device=device)
+        kunlun_ops.moe_fc_v3(
+            x=hidden_q_full,
+            weight=w2,
+            sorted_tokens_num_lod=lod,
+            sorted_tokens_idx=sorted_idx,
+            moe_topk=1,
+            y=down,
+            act=None,
+            x_perchannel_max=hidden_scale.unsqueeze(1),
+            w_perchannel_max=self.w2_weight_scale,
+            topk_ids=slot_expert,
+            scale_n=0,
+            scale_k=0,
+            use_pack_int4=True,
+            sort_mode=True,
+            recommended_expert_tokens=1,
+        )
+
+        # Back to the padded expert layout the LL combine consumes.  One spare
+        # row absorbs the invalid tail so the scatter keeps a static shape.
+        try:
+            # 稳定排序保证 perm[:valid_rows] 是有效行目标、perm[valid_rows:] 全 >= rows
+            # （无效行 keys = row_ids + rows 落到 spare 行），与算子契约
+            # "仅 i < valid_rows 散写、其余行恒零" 等价。
+            padded = torch.ops.xspeedgate_ops.deepep_ll_scatter_padded(
+                down.contiguous(), perm.to(torch.int32).contiguous(),
+                valid_rows.to(torch.int32).reshape(()))
+            return padded[:rows].view(num_local, m_max, hidden_size)
+        except Exception:
+            pass
+        dest = torch.where(row_ids < valid_rows, perm, torch.full_like(perm, rows))
+        padded = torch.zeros(rows + 1, hidden_size, dtype=torch.bfloat16, device=device)
+        padded.index_copy_(0, dest, down)
+        return padded[:rows].view(num_local, m_max, hidden_size)
+
+    def _is_kunlun_k3_marlin(self) -> bool:
+        """K3 W4A16 packed-int4 path: weights live on w13/w2_weight_packed."""
+        return (
+            not self.use_w4afp8
+            and not self.use_fp8_w8a8
+            and hasattr(self, "w13_weight_packed")
+        )
+
+    def forward_k3_marlin_ep(self, dispatch_output):
+        """K3 W4A16 (packed int4) compute for DeepEP normal dispatch output.
+
+        Mirrors wna16_moe_apply_weights_kunlun (quant2d -> moe_fc(w13) -> SiTU
+        -> quant2d -> moe_fc(w2)), but consumes DeepEP recv tensors: each recv
+        row is a token whose topk experts may be partly owned by this rank.
+        Only local experts are computed; per-(token, expert) rows are weighted
+        locally and summed per recv token, then the DeepEP combine sums the
+        partial results across ranks. routed_scaling_factor is already fused
+        into topk_weights (should_fuse_routed_scaling_factor_in_topk=True on
+        DeepEPMoE), so it must NOT be re-applied here.
+        """
+        import kunlun_ops
+        from sglang_kunlun.kernels.kernel_ops import situ_and_mul
+
+        (
+            recv_x_int8,
+            recv_x_scale,
+            topk_idx,
+            topk_w,
+            num_recv_tokens_per_expert,
+        ) = dispatch_output
+        device = recv_x_int8.device
+        num_tokens, hidden_size = recv_x_int8.shape
+        if num_tokens == 0:
+            return torch.zeros((0, hidden_size), dtype=torch.bfloat16, device=device)
+
+        # Local (recv row, expert) slots -- resolved from the dispatch metadata
+        # handed back by the DeepEP normal dispatcher, so no stream sync sits
+        # between moe_ep_pre_sorted and the first quant2d.  ``-1`` means the
+        # metadata was unusable and the original ``lod[-1]`` read is kept.
+        num_local = self._num_local_routed
+        rows_full = num_tokens * topk_idx.shape[1]
+        local_rows = -1
+        if get_bool_env_var(_EP_LOCAL_ROWS_ENV, "1"):
+            local_rows = _ep_local_rows_fast(
+                num_recv_tokens_per_expert, num_local, rows_full
+            )
+        if local_rows == 0 and _EP_LOCAL_ROWS_PROBE["validated"]:
+            # Nothing routed to this rank: skip dequant + pre-sort entirely.
+            # Only taken once the metadata path has been checked against
+            # lod[-1] at least once; before that it falls through and the
+            # regular zero-row exit below decides.
+            return torch.zeros(
+                (num_tokens, hidden_size), dtype=torch.bfloat16, device=device
+            )
+
+        # int8-dispatch -> bf16 activation (inverse of dispatch_a quant2d)
+        recv_x = torch.empty(
+            (num_tokens, hidden_size), dtype=torch.bfloat16, device=device
+        )
+        kunlun_ops.dequant2d_per_token(
+            recv_x_int8, recv_x_scale, recv_x, is_absmax=True
+        )
+
+        # DeepEP normal dispatch returns topk_idx already remapped to LOCAL
+        # expert ids on this rank, with -1 for experts owned elsewhere
+        # (probe-verified: max < num_local on every rank; upstream
+        # forward_deepgemm_contiguous indexes the 112-entry local start
+        # array with these ids directly).
+        if topk_idx.dtype != torch.int32:
+            topk_idx = topk_idx.to(torch.int32)
+
+        # ---- native EP pre-processing (UT-verified contracts) ----
+        # moe_ep_pre_sorted treats the problem as [expert_num=num_local,
+        # ep_size=1, ep_rank=0]: DeepEP's LOCAL ids (-1 = remote) map 1:1 to
+        # the reduced expert space, so no global remap is needed. block_num
+        # must equal ctx->ncluster() on P800 (12); block_statistic requires
+        # gen_block_statistic first (all-zero stat -> silently empty output).
+        block_statistic = torch.empty(
+            (12, num_local), dtype=torch.int32, device=device
+        )
+        kunlun_ops.gen_block_statistic(topk_idx, block_statistic)
+
+        # One full-slot scratch shared by the two full-slot stages below: the
+        # sorted input (consumed by the first quant2d) and the down-projection
+        # output (produced much later). Their lifetimes do not overlap, so this
+        # is one rows_full x hidden allocation instead of two.
+        slot_buf = torch.empty(
+            (rows_full, hidden_size), dtype=torch.bfloat16, device=device
+        )
+        moe_index = torch.zeros(
+            (num_tokens, topk_idx.shape[1]), dtype=torch.int32, device=device
+        )
+        expert_m = torch.zeros(num_local, dtype=torch.int32, device=device)
+        lod = torch.zeros(num_local + 1, dtype=torch.int32, device=device)
+        kunlun_ops.moe_ep_pre_sorted(
+            recv_x,
+            topk_idx,
+            block_statistic,
+            1,          # ep_size (reduced problem)
+            0,          # ep_rank
+            slot_buf,
+            moe_index,
+            expert_m,
+            lod,
+        )
+        del recv_x  # dead: only moe_ep_pre_sorted consumed it
+        # Local rows only: UT4-verified that valid moe_index slots are packed
+        # at [0, lod[-1]) in expert-sorted order; rows beyond that are remote
+        # slots and MUST NOT enter moe_fc (lod covers [0, lod[-1]) only --
+        # feeding full rows triggers the deferred error-700 seen in v2).
+        if local_rows < 0:
+            # Dispatch metadata was unusable: the original device read.
+            local_rows = int(lod[-1].item())
+        else:
+            local_rows = _ep_local_rows_check(local_rows, lod)
+        if local_rows == 0:
+            return torch.zeros(
+                (num_tokens, hidden_size), dtype=torch.bfloat16, device=device
+            )
+        x_sorted = slot_buf[:local_rows]
+
+        # ---- up-projection: per-token int8 quant on the sorted rows ----
+        gateup_n = self.w13_weight_packed.shape[1]
+        x_q = torch.empty((local_rows, hidden_size), dtype=torch.int8, device=device)
+        x_scale = torch.empty(local_rows, dtype=torch.float32, device=device)
+        kunlun_ops.quant2d(x_sorted, x_q, x_scale, force_sdnn=False)
+
+        # v3 uses this scalar only as a tiling hint.  Do not read lod[1] back
+        # to host: a cold first expert can report zero even when the local
+        # workload is non-empty.  Use the integer mean local expert load and
+        # keep the hint positive for every non-empty invocation.
+        expert_tokens = max(1, local_rows // num_local)
+        sorted_topk_ids = torch.repeat_interleave(
+            torch.arange(num_local, dtype=torch.int32, device=device),
+            lod[1:] - lod[:-1],
+            output_size=local_rows,
+        ).view(local_rows, 1)
+        y1 = torch.empty((local_rows, gateup_n), dtype=torch.bfloat16, device=device)
+        kunlun_ops.moe_fc_v3(
+            x=x_q,
+            weight=self.w13_weight_packed,
+            sorted_tokens_num_lod=lod,
+            sorted_tokens_idx=torch.arange(local_rows, dtype=torch.int32, device=device),
+            moe_topk=1,
+            y=y1,
+            act=None,
+            x_perchannel_max=x_scale,
+            w_perchannel_max=self.w13_weight_scale,
+            topk_ids=sorted_topk_ids,
+            scale_n=0,
+            scale_k=0,
+            use_pack_int4=True,
+            sort_mode=True,
+            recommended_expert_tokens=expert_tokens,
+        )
+
+        # SiTU activation (Kimi-K3)
+        cfg = self.moe_runner_config
+        beta = cfg.gemm1_alpha if cfg.gemm1_alpha is not None else 1.0
+        linear_beta = (
+            cfg.gemm1_clamp_limit if cfg.gemm1_clamp_limit is not None else beta
+        )
+        cache2 = situ_and_mul(y1.view(local_rows, gateup_n), None, beta, linear_beta)
+        del y1, x_q, x_scale
+
+        # ---- down-projection: rows already expert-sorted -> arange idx ----
+        inter_dim = gateup_n // 2
+        cache2_q = torch.empty((local_rows, inter_dim), dtype=torch.int8, device=device)
+        cache2_scale = torch.empty(local_rows, dtype=torch.float32, device=device)
+        kunlun_ops.quant2d(cache2, cache2_q, cache2_scale, force_sdnn=False)
+        del cache2
+        # v3 writes a 2D output for a 2D input. The GEMM writes into the head of
+        # the shared full-slot scratch, so no local-sized buffer and no scatter
+        # step are needed.
+        #
+        # `slot_buf` held the sorted input until the quant2d above and is dead
+        # here; the down-projection output reuses that storage instead of a
+        # second rows_full x hidden buffer. Valid moe_index entries refer only
+        # to the GEMM output in [0, local_rows); the tail need not be cleared.
+        y2_full = slot_buf
+        y2_local = y2_full[:local_rows]
+        kunlun_ops.moe_fc_v3(
+            x=cache2_q,
+            weight=self.w2_weight_packed,
+            sorted_tokens_num_lod=lod,
+            sorted_tokens_idx=torch.arange(local_rows, dtype=torch.int32, device=device),
+            moe_topk=1,
+            y=y2_local,
+            act=None,
+            x_perchannel_max=cache2_scale,
+            w_perchannel_max=self.w2_weight_scale,
+            topk_ids=sorted_topk_ids,
+            scale_n=0,
+            scale_k=0,
+            use_pack_int4=True,
+            sort_mode=True,
+            recommended_expert_tokens=expert_tokens,
+        )
+        del cache2_q, cache2_scale
+
+        # ---- native EP post-processing: weighted gather-back per token.
+        # Cross-rank summation happens in the DeepEP combine.
+        ones_scale = torch.ones_like(topk_w, dtype=torch.float32)
+        out = torch.empty(
+            (num_tokens, hidden_size), dtype=torch.bfloat16, device=device
+        )
+        # --- FIX(2026-09-30): normed_score must share x's dtype (bf16). ---
+        # Passing fp32 (the framework's native topk_weights dtype) selects the
+        # TN=float32 instantiation of xpuops3::infer_moe_ep_ffn_post_fusion,
+        # whose shared-memory sizing is wrong:
+        #   dequant_sm_size = (SM_SIZE - ncores*L*(sizeof(T)+sizeof(TID)))/sizeof(TD)
+        # but the SM layout actually consumes sizeof(TID)+sizeof(TN) per slot.
+        # With T=bf16(2) and TN=float32(4) the "whole dequant table fits on SM"
+        # test over-estimates by 8192 entries (40960 vs the real 32768), so for
+        # m*topk in (32768, 40960] the full-table GM2SM DMA overruns the SM
+        # region -> dmesg "dma operation exceed memory size" in
+        # infer_moe_ep_ffn_post_fusion -> error 299 -> scheduler crash.
+        # With TN==T the formula coincides with the layout and the window
+        # disappears (verified: m*topk=36864 bf16 -> OK, fp32 -> faults).
+        # topk_weights are renormalized sigmoid routing weights (sum=1, ~1/16
+        # each); bf16 matches the bf16 expert outputs and is what the UT uses.
+        # dequant_scale stays fp32 (documented contract, and it is not optional).
+        kunlun_ops.moe_ep_post(
+            y2_full.view(num_tokens, topk_idx.shape[1], hidden_size),
+            moe_index,
+            topk_w.to(torch.bfloat16),
+            ones_scale,
+            out,
+        )
+        return out
+
     def run_moe_core(
         self,
         dispatch_output: DispatchOutput,
@@ -1371,10 +1492,8 @@ class DeepEPMoE(FusedMoE):
         from sglang.srt.layers.moe.token_dispatcher import DispatchOutputChecker
 
         if DispatchOutputChecker.format_is_deepep_normal(dispatch_output):
-            if self.use_w4a8:
-                output = self.forward_w4a8_contiguous(dispatch_output)
-            elif self.use_w4a16:
-                output = self.forward_w4a16_contiguous(dispatch_output)
+            if self._is_kunlun_k3_marlin():
+                output = self.forward_k3_marlin_ep(dispatch_output)
             elif self.use_fp8_w8a8:
                 output = self.forward_deepgemm_contiguous(dispatch_output)
             elif self.use_w4afp8:
@@ -1382,10 +1501,8 @@ class DeepEPMoE(FusedMoE):
             else:
                 output = self.forward_deepgemm_contiguous(dispatch_output)
         elif DispatchOutputChecker.format_is_deepep_ll(dispatch_output):
-            if self.use_w4a8:
-                output = self.forward_w4a8_masked(dispatch_output)
-            elif self.use_w4a16:
-                output = self.forward_w4a16_masked(dispatch_output)
+            if self._is_kunlun_glm53_w4a8():
+                output = self.forward_kunlun_packed_masked(dispatch_output)
             elif self.use_fp8_w8a8:
                 output = self.forward_deepgemm_masked(dispatch_output)
             elif (

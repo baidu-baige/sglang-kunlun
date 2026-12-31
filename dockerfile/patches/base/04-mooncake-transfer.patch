@@ -1,0 +1,1818 @@
+Subject: [PATCH 04/21] glm53: mooncake-transfer
+
+Move KV between PD workers. Verify all-CP-rank transfer, failure handling and resource cleanup.
+
+diff --git a/python/sglang/srt/disaggregation/mooncake/conn.py b/python/sglang/srt/disaggregation/mooncake/conn.py
+index 1907e0ee69..bc19532126 100644
+--- a/python/sglang/srt/disaggregation/mooncake/conn.py
++++ b/python/sglang/srt/disaggregation/mooncake/conn.py
+@@ -1,18 +1,28 @@
++"""Mooncake-backed KV cache transfer for prefill-decode disaggregation.
++
++Holds the prefill-side transfer manager (buffer registration, page-indexed
++and TP-sliced RDMA sends, abort quiescence, lazy KV allocation, staging
++buffers), the decode-side manager and receiver, and the bootstrap server
++that advertises prefill rank info.
++"""
++
+ from __future__ import annotations
+ 
+ import concurrent.futures
+ import dataclasses
++import json
+ import logging
+ import os
+ import struct
+ import threading
+ import time
+ from collections import defaultdict
+-from typing import List, Optional, Tuple, Union
++from typing import Dict, List, Optional, Set, Tuple, Union
+ 
+ import numpy as np
+ import numpy.typing as npt
+ import zmq
++from aiohttp import web
+ from prometheus_client import Counter
+ 
+ from sglang.srt.disaggregation.base.conn import KVArgs, KVPoll, StateType
+@@ -75,6 +85,8 @@ FAILED_SESSION_RECOVERIES = Counter(
+ # decode
+ @dataclasses.dataclass
+ class TransferInfo:
++    """Decode destination for one transfer room, pushed to prefill."""
++
+     room: int
+     endpoint: str
+     dst_port: int
+@@ -91,6 +103,7 @@ class TransferInfo:
+ 
+     @classmethod
+     def from_zmq(cls, msg: List[bytes]):
++        """Decode transfer-info ZMQ frames into a TransferInfo."""
+         if msg[4] == b"" and msg[5] == b"":
+             is_dummy = True
+             dst_kv_indices = np.array([], dtype=np.int32)
+@@ -125,6 +138,8 @@ class TransferInfo:
+ # decode
+ @dataclasses.dataclass
+ class KVArgsRegisterInfo:
++    """Decode buffer registration (KV/aux/state pointers) sent to prefill."""
++
+     room: str
+     endpoint: str
+     dst_port: int
+@@ -149,6 +164,7 @@ class KVArgsRegisterInfo:
+ 
+     @classmethod
+     def from_zmq(cls, msg: List[bytes]):
++        """Decode registration ZMQ frames into a KVArgsRegisterInfo."""
+         return cls(
+             room=str(msg[0].decode("ascii")),
+             endpoint=msg[1].decode("ascii"),
+@@ -189,7 +205,25 @@ class KVArgsRegisterInfo:
+ 
+ 
+ class MooncakeKVManager(CommonKVManager):
++    """Owns the Mooncake transfer engine and all per-room transfer state.
++
++    One instance per rank: the prefill instance sends KV/aux/state to decode
++    endpoints, the decode instance receives them. Both sides share status
++    bookkeeping, abort quiescence, and the optional staging/lazy protocols.
++    """
++
+     AUX_DATA_HEADER = b"AUX_DATA"
++    ABORT_HEADER = b"ABORT"
++    ABORT_ACK_HEADER = b"ABORT_ACK"
++    LAZY_COMPUTE_DONE_STATUS = 99
++    # failure_records is only drained by failure_exception(). A record written
++    # after its room already concluded (a late Failed / ABORT) is never read, so
++    # records older than the TTL are dropped. A live record is consumed within a
++    # scheduler iteration. One that outlives the TTL (e.g. the request sat in the
++    # prefill queue longer than that before its sender was polled) only loses its
++    # reason: the error then reads "unknown reason from another rank".
++    FAILURE_RECORD_TTL_S = 300.0
++    FAILURE_RECORD_PURGE_INTERVAL_S = 60.0
+ 
+     def __init__(
+         self,
+@@ -198,16 +232,48 @@ class MooncakeKVManager(CommonKVManager):
+         server_args: ServerArgs,
+         is_mla_backend: Optional[bool] = False,
+     ):
++        """Init the engine, register buffers, and start mode-specific threads."""
+         super().__init__(args, disaggregation_mode, server_args, is_mla_backend)
+         self.init_engine()
+         self.register_buffer_to_engine()
+         self.enable_staging = envs.SGLANG_DISAGG_STAGING_BUFFER.get()
+         self.enable_trace = server_args.enable_trace
++        self.lazy_alloc = envs.SGLANG_DISAGGREGATION_DECODE_LAZY_ALLOC.get()
++        self.lazy_claims: Dict[int, Dict[str, tuple]] = {}
++        self.lazy_pending_send: Dict[int, dict] = {}
++        self.lazy_lock = threading.Lock()
++        self.lazy_compute_done_time: Dict[int, float] = {}
++        self.lazy_indices_timeout = (
++            envs.SGLANG_DISAGGREGATION_LAZY_INDICES_TIMEOUT.get()
++        )
++        self.lazy_compute_done_tracker: Dict[int, Set[int]] = defaultdict(set)
++        # Lazy: rooms whose CLAIMs all arrived before the prefill KVSender was
++        # created. The bootstrap thread cannot tell "sender not built yet" from
++        # "already concluded+cleared" (both are absent from request_status), so
++        # it parks the room here and MooncakeKVSender.__init__ drains it --
++        # whichever of {last CLAIM, sender creation} happens second transitions.
++        self.lazy_claim_ready_rooms: Set[int] = set()
++        # Lazy: decode notifications are fire-and-forget on dedicated PUSH
++        # sockets (see _lazy_notify_decode). They are sent from the scheduler
++        # thread (`send()` / `poll()`), so they must never block: the shared
++        # sockets from _connect() use SNDTIMEO=30s + RECONNECT_IVL=-1, and a
++        # blocking send to a dead decode used to stall 30s and then raise
++        # zmq.Again out of the scheduler event loop (kill_process_tree). The
++        # lock only guards the dict and the non-blocking sends, so it is never
++        # held for long. Only prefill notifies decode.
++        self._lazy_notify_socks: Dict[str, zmq.Socket] = {}
++        self._lazy_notify_lock = threading.Lock()
++        self._failure_record_times: Dict[int, float] = {}
++        self._failure_record_last_purge = time.time()
+         if self.disaggregation_mode == DisaggregationMode.PREFILL:
+-            self.start_prefill_thread()
+             self.session_failures = defaultdict(int)
+             self.failed_sessions = set()
+             self.session_lock = threading.Lock()
++            self.abort_lock = threading.Lock()
++            self.room_inflight_writes: Dict[int, int] = {}
++            self.room_queued_chunks: Dict[int, int] = {}
++            self.aborted_rooms: set[int] = set()
++            self.pending_abort_acks: Dict[int, set[Tuple[str, int]]] = defaultdict(set)
+             # Determine the number of threads to use for kv sender
+             cpu_count = os.cpu_count()
+             transfer_thread_pool_size = (
+@@ -265,7 +331,18 @@ class MooncakeKVManager(CommonKVManager):
+                     name="MooncakeFailedSessionProbe",
+                     daemon=True,
+                 ).start()
++            # Protocol messages may arrive immediately, so initialize all
++            # transfer and abort state before starting the listener.
++            self.start_prefill_thread()
+         elif self.disaggregation_mode == DisaggregationMode.DECODE:
++            self.registration_refresh_lock = threading.Lock()
++            self.registration_refresh_last_sent: Dict[tuple, float] = {}
++            self.abort_ack_lock = threading.Lock()
++            self.abort_ack_expected: Dict[int, int] = {}
++            self.abort_ack_received: Dict[int, set[int]] = defaultdict(set)
++            self.abort_quarantine_timeout = float(
++                os.getenv("SGLANG_DISAGGREGATION_ABORT_QUARANTINE_TIMEOUT", "60.0")
++            )
+             self._staging_ctx = DecodeStagingContext() if self.enable_staging else None
+             if self.enable_staging:
+                 self._init_staging_allocator()
+@@ -274,9 +351,11 @@ class MooncakeKVManager(CommonKVManager):
+             self.start_decode_thread()
+ 
+     def init_engine(self):
++        """Create the Mooncake transfer engine handle for this rank."""
+         self.engine = get_mooncake_transfer_engine()
+ 
+     def register_buffer_to_engine(self):
++        """Register KV, aux, and state buffers with the transfer engine."""
+         # Batch register KV data buffers
+         if self.kv_args.kv_data_ptrs and self.kv_args.kv_data_lens:
+             self.engine.batch_register(
+@@ -296,6 +375,7 @@ class MooncakeKVManager(CommonKVManager):
+                 self.engine.batch_register(ptrs, lens)
+ 
+     def deregister_buffer_to_engine(self):
++        """Deregister this rank buffers and drop cached peer connections."""
+         if self.kv_args.kv_data_ptrs:
+             self.engine.batch_deregister(self.kv_args.kv_data_ptrs)
+ 
+@@ -315,10 +395,32 @@ class MooncakeKVManager(CommonKVManager):
+     # ------------------------------------------------------------------
+ 
+     def register_staging_room_bootstrap(self, room, bootstrap_infos, receiver):
++        """Record the bootstrap infos and receiver serving a staging room."""
+         self._staging_ctx.room_bootstrap[room] = bootstrap_infos
+         self._staging_ctx.room_receivers[room] = receiver
+ 
++    def cleanup_staging_room(self, room: int) -> None:
++        """Release staging bookkeeping associated with a transfer room."""
++        if self._staging_ctx is None:
++            return
++        self._staging_ctx.room_bootstrap.pop(room, None)
++        self._staging_ctx.room_receivers.pop(room, None)
++        if hasattr(self, "_chunk_writer_counts"):
++            self._chunk_writer_counts.pop(room, None)
++
++    def _cleanup_prefill_staging_room(self, room: int) -> None:
++        """Drop prefill staging bookkeeping (prefetch state) for ``room``."""
++        if self._staging_ctx is None:
++            return
++        self._staging_ctx.prefetched_rooms.discard(room)
++        # Keep the set object stable because the scheduler can add entries
++        # concurrently while the transfer worker cleans up a finished room.
++        for key in list(self._staging_ctx.prefetch_requested):
++            if key[0] == room:
++                self._staging_ctx.prefetch_requested.discard(key)
++
+     def set_kv_buffer_tensors(self, k_buffers: list, v_buffers: list, page_size: int):
++        """Store the K/V tensors used to gather chunks into the staging ring."""
+         self.kv_buffer_tensors = {
+             "k_buffers": k_buffers,
+             "v_buffers": v_buffers,
+@@ -326,6 +428,7 @@ class MooncakeKVManager(CommonKVManager):
+         }
+ 
+     def _init_staging_buffers(self, count: int):
++        """Allocate and register this rank staging ring buffers."""
+         from sglang.srt.disaggregation.common.staging_handler import (
+             init_staging_buffers,
+         )
+@@ -339,6 +442,7 @@ class MooncakeKVManager(CommonKVManager):
+         self.kv_buffer_tensors = None
+ 
+     def _init_staging_allocator(self):
++        """Create the decode-side staging allocator over registered memory."""
+         from sglang.srt.disaggregation.common.staging_handler import (
+             init_staging_allocator,
+         )
+@@ -350,6 +454,7 @@ class MooncakeKVManager(CommonKVManager):
+         self.kv_buffer_tensors = None
+ 
+     def _handle_staging_req(self, msg):
++        """Handle STAGING_REQ: allocate a room slot and subscribe its watermark."""
+         from sglang.srt.disaggregation.common.staging_handler import (
+             handle_staging_req,
+         )
+@@ -360,32 +465,36 @@ class MooncakeKVManager(CommonKVManager):
+         assert (
+             handler is not None
+         ), "STAGING_REQ received before staging handler initialized"
+-        decode_req = handler._room_to_decode_req.get(room)
+-        if decode_req is None:
+-            logger.warning(
+-                "STAGING_REQ received for unregistered room=%s, skipping",
+-                room,
++        # Serialize room admission with abort/unregister so a late request
++        # cannot allocate staging memory for an already-aborted room.
++        with handler._room_lock:
++            decode_req = handler._room_to_decode_req.get(room)
++            if decode_req is None or room in handler._aborted_rooms:
++                logger.warning(
++                    "STAGING_REQ received for unregistered room=%s, skipping",
++                    room,
++                )
++                return
++            prefill_tp = decode_req.kv_receiver.prefill_info.attn_tp_size
++            handle_staging_req(
++                msg,
++                self._staging_ctx.allocator,
++                self.kv_args,
++                self.attn_tp_size,
++                prefill_tp,
++                getattr(self, "kv_buffer_tensors", None),
++                self._staging_ctx.room_receivers,
++                self._staging_ctx.room_bootstrap,
+             )
+-            return
+-        prefill_tp = decode_req.kv_receiver.prefill_info.attn_tp_size
+-        handle_staging_req(
+-            msg,
+-            self._staging_ctx.allocator,
+-            self.kv_args,
+-            self.attn_tp_size,
+-            prefill_tp,
+-            getattr(self, "kv_buffer_tensors", None),
+-            self._staging_ctx.room_receivers,
+-            self._staging_ctx.room_bootstrap,
+-        )
+ 
+-        receiver = self._staging_ctx.room_receivers.get(room)
+-        if receiver is not None:
+-            handler.register_wm_subscriber(receiver, session_id)
++            receiver = self._staging_ctx.room_receivers.get(room)
++            if receiver is not None:
++                handler.register_wm_subscriber(receiver, session_id)
+ 
+     def _is_watermark_ready(
+         self, session_id: str, alloc_round: int, alloc_end: int
+     ) -> bool:
++        """Return whether the peer staging watermark admits this allocation."""
+         from sglang.srt.disaggregation.common.staging_handler import (
+             is_watermark_ready,
+         )
+@@ -393,6 +502,7 @@ class MooncakeKVManager(CommonKVManager):
+         return is_watermark_ready(self._staging_ctx, session_id, alloc_round, alloc_end)
+ 
+     def _try_create_staging_strategy(self, staging_buffer):
++        """Build the prefill staging strategy once tensors and a ring exist."""
+         if not self.enable_staging or self.kv_buffer_tensors is None:
+             return None
+         from sglang.srt.disaggregation.common.staging_handler import (
+@@ -458,7 +568,17 @@ class MooncakeKVManager(CommonKVManager):
+             # block other rooms on this single worker thread.
+             with self._staging_ctx.watermark_cv:
+                 self._staging_ctx.watermark_cv.wait(STAGING_WATERMARK_WAIT_S)
+-            queue.put(kv_chunk)
++            with self.abort_lock:
++                if (
++                    kv_chunk.room in self.aborted_rooms
++                    or kv_chunk.room not in self.request_status
++                    or self.check_status(kv_chunk.room) == KVPoll.Failed
++                ):
++                    return (-1, False)
++                self.room_queued_chunks[kv_chunk.room] = (
++                    self.room_queued_chunks.get(kv_chunk.room, 0) + 1
++                )
++                queue.put(kv_chunk)
+             return (-1, True)
+ 
+         ret = staging_strategy.transfer(
+@@ -482,6 +602,7 @@ class MooncakeKVManager(CommonKVManager):
+         return (ret, False)
+ 
+     def _prefetch_staging_reqs(self, room: int):
++        """Warm staging allocations for rooms whose TP sizes differ from ours."""
+         if not self.enable_staging or self.kv_buffer_tensors is None:
+             return
+ 
+@@ -607,6 +728,7 @@ class MooncakeKVManager(CommonKVManager):
+         return ret
+ 
+     def _transfer_data(self, mooncake_session_id, transfer_blocks):
++        """Batch-transfer ``(src, dst, length)`` blocks in one engine call."""
+         if not transfer_blocks:
+             return 0
+ 
+@@ -615,6 +737,220 @@ class MooncakeKVManager(CommonKVManager):
+             mooncake_session_id, list(src_addrs), list(dst_addrs), list(lengths)
+         )
+ 
++    def lazy_stash_and_notify(
++        self,
++        room: int,
++        kv_indices: npt.NDArray[np.int32],
++        index_slice: slice,
++        aux_index: Optional[int],
++        state_indices: Optional[List[int]],
++        num_kv_tokens: Optional[int] = None,
++    ):
++        """Lazy-alloc (prefill side): after compute, stash the computed KV and
++        notify every decode endpoint that computation is done, so decode can
++        allocate its KV and send the indices back (handled in the bootstrap
++        thread)."""
++        # A room missing from request_status (or already Failed) was concluded
++        # by its sender (abort/timeout) before compute finished; stashing
++        # would leak an entry that nothing will pop.
++        if (
++            room not in self.request_status
++            or self.request_status[room] == KVPoll.Failed
++        ):
++            return
++        # Stash BEFORE notifying so the deferred transfer is ready by the time
++        # decode's indices message arrives.
++        with self.lazy_lock:
++            self.lazy_pending_send[room] = {
++                "kv_indices": kv_indices,
++                "index_slice": index_slice,
++                "is_last": True,
++                "aux_index": aux_index,
++                "state_indices": state_indices,
++                "num_kv_tokens": num_kv_tokens,
++            }
++            self.lazy_compute_done_time[room] = time.time()
++            endpoints = [
++                (decode_ip, decode_port)
++                for decode_ip, decode_port, _ in self.lazy_claims.get(
++                    room, {}
++                ).values()
++            ]
++        if not endpoints:
++            logger.warning(
++                "Lazy compute-done for room=%s but no decode claim recorded "
++                "yet; the lazy indices timeout will reclaim the room.",
++                room,
++            )
++        # Same id the eager Success path sends (transfer worker's
++        # prefill_unique_rank): decode counts distinct ids against
++        # required_prefill_response_num, which includes the CP factor, so an id
++        # without attn_cp_rank collapses two CP ranks into one and the count
++        # never reaches the expectation.
++        prefill_unique_rank = (
++            self.attn_tp_rank * (self.pp_size * self.attn_cp_size)
++            + self.pp_rank * self.attn_cp_size
++            + self.attn_cp_rank
++        )
++        for decode_ip, decode_port in endpoints:
++            self._lazy_notify_decode(
++                decode_ip,
++                decode_port,
++                room,
++                self.LAZY_COMPUTE_DONE_STATUS,
++                prefill_unique_rank,
++            )
++
++    def _lazy_notify_decode(
++        self,
++        decode_ip: str,
++        decode_port: int,
++        room: int,
++        status: int,
++        prefill_unique_rank: int,
++    ) -> None:
++        """Send one decode notification without blocking; drop it on failure.
++
++        Called from the scheduler thread (via `send()` / `poll()`), so it must
++        neither block nor raise. A dropped notification is recoverable: decode
++        never sends indices (or keeps waiting) and the lazy timeouts on both
++        sides reclaim the room.
++
++        Uses dedicated sockets rather than sync_status_to_decode_endpoint: that
++        path shares _connect()'s socket and per-endpoint send lock with the
++        transfer workers, whose blocking send to a dead decode holds the lock
++        for SNDTIMEO (30s), so even a NOBLOCK send would wait on the lock.
++        Reconnect stays enabled so a decode restarted on the same port is
++        reached again; stale messages it may receive name rooms it does not
++        know, which the compute-done handler and update_status ignore.
++        """
++        na = NetworkAddress(decode_ip, decode_port)
++        endpoint = na.to_tcp()
++        try:
++            with self._lazy_notify_lock:
++                sock = self._lazy_notify_socks.get(endpoint)
++                if sock is None:
++                    sock = self._zmq_ctx.socket(zmq.PUSH)
++                    if na.is_ipv6:
++                        sock.setsockopt(zmq.IPV6, 1)
++                    sock.setsockopt(zmq.LINGER, 0)
++                    sock.connect(endpoint)
++                    self._lazy_notify_socks[endpoint] = sock
++                sock.send_multipart(
++                    [
++                        str(room).encode("ascii"),
++                        str(status).encode("ascii"),
++                        str(prefill_unique_rank).encode("ascii"),
++                    ],
++                    flags=zmq.NOBLOCK,
++                )
++        except Exception as e:
++            logger.warning(
++                "Dropped lazy notification to decode %s for room %s (status=%s): "
++                "%s. The room's lazy timeout will reclaim it.",
++                endpoint,
++                room,
++                status,
++                e,
++            )
++
++    def lazy_room_is_dummy(self, room: int) -> bool:
++        """Lazy-alloc (prefill side): True when this rank holds only dummy
++        CLAIMs for the room -- MLA asymmetric-TP topologies replicate the KV
++        across prefill attn_tp ranks and decode reads it from the real one,
++        so dummy replicas skip the stash/notify entirely (matching the eager
++        convention where dummy transfers never sync status to decode).
++        An empty claim set is NOT dummy (CLAIMs precede compute, so this only
++        happens if decode died before claiming): fall back to real-rank
++        behavior and let the no-claim warning + timeout paths handle it."""
++        with self.lazy_lock:
++            claims = self.lazy_claims.get(room)
++            return bool(claims) and all(claim[2] for claim in claims.values())
++
++    def record_failure(self, bootstrap_room: int, failure_reason: str):
++        """Record a failure reason, dropping records older than the TTL.
++
++        Purging piggybacks on this call (at most once per purge interval), so no
++        extra thread is needed: the table stops growing as soon as failures stop,
++        and while they continue it holds at most one TTL worth of records.
++        """
++        now = time.time()
++        with self.failure_lock:
++            self.failure_records[bootstrap_room] = failure_reason
++            self._failure_record_times[bootstrap_room] = now
++            if (
++                now - self._failure_record_last_purge
++                < self.FAILURE_RECORD_PURGE_INTERVAL_S
++            ):
++                return
++            self._failure_record_last_purge = now
++            cutoff = now - self.FAILURE_RECORD_TTL_S
++            stale = [
++                room for room, ts in self._failure_record_times.items() if ts < cutoff
++            ]
++            for room in stale:
++                del self._failure_record_times[room]
++                self.failure_records.pop(room, None)
++        if stale:
++            logger.debug("Purged %d stale failure records", len(stale))
++
++    def update_status(self, bootstrap_room: int, status: KVPoll):
++        """Mooncake override: Failed wins over any other status.
++
++        The shared implementation only guards "cleared room + late Failed"; for
++        an existing entry, max(Failed=0, WaitingForInput=2) == WaitingForInput,
++        so a late non-Failed status could still resurrect a room already marked
++        Failed. Mooncake has two sources of that interleaving: the Success and
++        Failed pushes from different prefill ranks arrive over unordered ZMQ
++        sockets, and the lazy control messages (CLAIM / compute-done / indices /
++        ABORT) come from independent streams. A resurrected room would be
++        re-read as live by the scheduler poll and would stop being cleanable.
++
++        Like the shared implementation this is an unlocked read-modify-write, so
++        a reader that loads a pre-Failed status can still store over a
++        concurrent Failed. Closing that window needs a dedicated lock: 
++        ``lazy_lock`` cannot be reused because the lazy compute-done handler
++        already calls this while holding it (threading.Lock is not reentrant).
++        """
++        if bootstrap_room not in self.request_status:
++            # Do not resurrect a cleared entry with Failed: once clear() has
++            # popped the room from request_status, any late update_status(Failed)
++            # (e.g. from abort()) must be a no-op. Otherwise a Failed entry could
++            # pollute a future request that reuses the same bootstrap_room.
++            if status == KVPoll.Failed:
++                return
++            self.request_status[bootstrap_room] = status
++        else:
++            if status == KVPoll.Failed:
++                self.request_status[bootstrap_room] = KVPoll.Failed
++            elif self.request_status[bootstrap_room] != KVPoll.Failed:
++                self.request_status[bootstrap_room] = max(
++                    self.request_status[bootstrap_room], status
++                )
++
++    @staticmethod
++    def _wait_transfer_futures(futures) -> int:
++        """Collect every submitted transfer before reporting a failure.
++
++        ``Future.cancel()`` cannot stop a task that already entered the
++        transfer engine. Waiting for all futures keeps the abort ACK/quarantine
++        protocol honest: no background layer write remains after this returns.
++        """
++        first_status = 0
++        first_error = None
++        for future in concurrent.futures.as_completed(futures):
++            try:
++                status = future.result()
++            except Exception as exc:
++                if first_error is None:
++                    first_error = exc
++                continue
++            if status != 0 and first_status == 0:
++                first_status = status
++        if first_error is not None:
++            raise first_error
++        return first_status
++
+     def _send_kvcache_generic(
+         self,
+         mooncake_session_id: str,
+@@ -715,6 +1051,7 @@ class MooncakeKVManager(CommonKVManager):
+         def set_transfer_blocks(
+             src_ptr: int, dst_ptr: int, item_len: int
+         ) -> List[Tuple[int, int, int]]:
++            """Expand one layer/tensor pair into contiguous transfer blocks."""
+             transfer_blocks = []
+             if dst_device_data_ptrs and int(dst_ptr) in dst_device_data_ptrs:
+                 assert (
+@@ -736,11 +1073,13 @@ class MooncakeKVManager(CommonKVManager):
+ 
+         # Worker function for processing a single layer
+         def process_layer(src_ptr: int, dst_ptr: int, item_len: int) -> int:
++            """Transfer one layer blocks and return the engine status."""
+             transfer_blocks = set_transfer_blocks(src_ptr, dst_ptr, item_len)
+             return self._transfer_data(mooncake_session_id, transfer_blocks)
+ 
+         # Worker function for processing all layers in a batch
+         def process_layers(layers_params: List[Tuple[int, int, int]]) -> int:
++            """Transfer every layer in one batched engine call."""
+             transfer_blocks = []
+             for src_ptr, dst_ptr, item_len in layers_params:
+                 transfer_blocks.extend(set_transfer_blocks(src_ptr, dst_ptr, item_len))
+@@ -756,13 +1095,7 @@ class MooncakeKVManager(CommonKVManager):
+                 )
+                 for (src_ptr, dst_ptr, item_len) in layers_params
+             ]
+-            for future in concurrent.futures.as_completed(futures):
+-                status = future.result()
+-                if status != 0:
+-                    for f in futures:
+-                        f.cancel()
+-                    return status
+-            return 0
++            return self._wait_transfer_futures(futures)
+         else:
+             # Combining all layers' params in one batch transfer is more efficient
+             # compared to using multiple threads
+@@ -778,6 +1111,7 @@ class MooncakeKVManager(CommonKVManager):
+         dst_layer_ids: Optional[List[int]] = None,
+         dst_device_kv_indices: Optional[npt.NDArray[np.int32]] = None,
+     ):
++        """Send this rank KV cache pages to a decode rank."""
+         dst_device_kv_ptrs = None
+         if dst_device_kv_indices is not None:
+             compression_ratios = self.kv_args.mla_compression_ratios
+@@ -819,6 +1153,7 @@ class MooncakeKVManager(CommonKVManager):
+         executor: concurrent.futures.ThreadPoolExecutor,
+         dst_layer_ids: List[int],
+     ) -> int:
++        """Send KV pages relaid out for decode-side DCP sharding."""
+         if num_kv_tokens is None:
+             raise ValueError("PD DCP transfer requires num_kv_tokens")
+         physical_page_size = self.kv_args.page_size
+@@ -868,6 +1203,7 @@ class MooncakeKVManager(CommonKVManager):
+         def set_transfer_blocks(
+             src_ptr: int, dst_ptr: int, token_item_len: int
+         ) -> List[Tuple[int, int, int]]:
++            """Expand one layer token plan into contiguous transfer blocks."""
+             return [
+                 (
+                     src_ptr + int(src_group[0]) * token_item_len,
+@@ -878,6 +1214,7 @@ class MooncakeKVManager(CommonKVManager):
+             ]
+ 
+         def process_layer(src_ptr: int, dst_ptr: int, token_item_len: int) -> int:
++            """Transfer one layer of the DCP token plan."""
+             return self._transfer_data(
+                 mooncake_session_id,
+                 set_transfer_blocks(src_ptr, dst_ptr, token_item_len),
+@@ -888,13 +1225,7 @@ class MooncakeKVManager(CommonKVManager):
+                 executor.submit(process_layer, src_ptr, dst_ptr, token_item_len)
+                 for src_ptr, dst_ptr, token_item_len in layers_params
+             ]
+-            for future in concurrent.futures.as_completed(futures):
+-                status = future.result()
+-                if status != 0:
+-                    for pending in futures:
+-                        pending.cancel()
+-                    return status
+-            return 0
++            return self._wait_transfer_futures(futures)
+ 
+         transfer_blocks = []
+         for src_ptr, dst_ptr, token_item_len in layers_params:
+@@ -996,6 +1327,7 @@ class MooncakeKVManager(CommonKVManager):
+         )
+ 
+         def process_layer_tp_aware(src_layer_ptr, dst_layer_ptr):
++            """Transfer one K or V layer with head slicing between TP sizes."""
+             src_page_base_addrs = src_layer_ptr + prefill_page_indices * src_kv_item_len
+             dst_page_base_addrs = dst_layer_ptr + decode_page_indices * dst_kv_item_len
+             src_slice_addrs = src_page_base_addrs + src_token_slot_offsets
+@@ -1022,14 +1354,7 @@ class MooncakeKVManager(CommonKVManager):
+                 executor.submit(process_layer_tp_aware, src_v_ptrs[i], dst_v_ptrs[i])
+             )
+ 
+-        for future in concurrent.futures.as_completed(futures):
+-            status = future.result()
+-            if status != 0:
+-                for f in futures:
+-                    f.cancel()
+-                return status
+-
+-        return 0
++        return self._wait_transfer_futures(futures)
+ 
+     def send_aux(
+         self,
+@@ -1037,6 +1362,7 @@ class MooncakeKVManager(CommonKVManager):
+         prefill_aux_index: int,
+         dst_aux_ptrs: list[int],
+     ):
++        """Send auxiliary (input) tensors to a decode rank."""
+         # TODO(shangming): Fix me when nvlink_transport of Mooncake is bug-free
+         if (
+             self.enable_custom_mem_pool and self.custom_mem_pool_type == "NVLINK"
+@@ -1061,6 +1387,7 @@ class MooncakeKVManager(CommonKVManager):
+         prefill_aux_index: int,
+         dst_aux_ptrs: list[int],
+     ):
++        """Send auxiliary tensors over the ZMQ/TCP side channel."""
+         prefill_aux_ptrs = self.kv_args.aux_data_ptrs
+         prefill_aux_item_lens = self.kv_args.aux_item_lens
+ 
+@@ -1089,6 +1416,7 @@ class MooncakeKVManager(CommonKVManager):
+         aux_index: int,
+         data: bytes,
+     ):
++        """Push one auxiliary buffer to a decode endpoint as AUX_DATA."""
+         na = NetworkAddress(remote, dst_port)
+         self._send_multipart_locked(
+             na.to_tcp(),
+@@ -1123,9 +1451,111 @@ class MooncakeKVManager(CommonKVManager):
+             f"Received AUX_DATA for bootstrap_room {room} with length:{len(data)}"
+         )
+ 
++    def _send_abort_ack(self, room: int, decode_ip: str, decode_port: int) -> None:
++        """Acknowledge ABORT only after all writes for the room have drained."""
++        local_rank = (
++            self.attn_tp_rank * (self.pp_size * self.attn_cp_size)
++            + self.pp_rank * self.attn_cp_size
++            + self.attn_cp_rank
++        )
++        try:
++            na = NetworkAddress(decode_ip, decode_port)
++            self._send_multipart_locked(
++                na.to_tcp(),
++                [
++                    self.ABORT_ACK_HEADER,
++                    str(room).encode("ascii"),
++                    str(local_rank).encode("ascii"),
++                ],
++                is_ipv6=na.is_ipv6,
++            )
++        except Exception:
++            logger.error("Failed to send ABORT_ACK for room %s", room, exc_info=True)
++
++    def _handle_abort(self, msg: List[bytes]) -> None:
++        """Handle ABORT from decode: fail the room, ACK once writes drain."""
++        room = int(msg[1].decode("ascii"))
++        decode_ip = msg[2].decode("ascii")
++        decode_port = int(msg[3].decode("ascii"))
++        with self.abort_lock:
++            # Keep the room closed to late queued chunks even when the last
++            # completed chunk already reported Success.
++            self.aborted_rooms.add(room)
++            if room in self.request_status and self.check_status(room) != KVPoll.Failed:
++                self.record_failure(room, "Aborted by the decode side.")
++                self.update_status(room, KVPoll.Failed)
++            if self.room_inflight_writes.get(room, 0) or self.room_queued_chunks.get(
++                room, 0
++            ):
++                self.pending_abort_acks[room].add((decode_ip, decode_port))
++                return
++            self.pending_abort_acks.pop(room, None)
++            self.aborted_rooms.discard(room)
++        self._send_abort_ack(room, decode_ip, decode_port)
++        self._cleanup_prefill_staging_room(room)
++
++    def _finish_drained_abort(self, room: int) -> None:
++        """ACK a pending abort once the room has no in-flight or queued writes."""
++        with self.abort_lock:
++            if self.room_inflight_writes.get(room, 0) or self.room_queued_chunks.get(
++                room, 0
++            ):
++                return
++            pending = self.pending_abort_acks.pop(room, set())
++            if not pending:
++                return
++            self.aborted_rooms.discard(room)
++        for decode_ip, decode_port in pending:
++            self._send_abort_ack(room, decode_ip, decode_port)
++        self._cleanup_prefill_staging_room(room)
++
++    def _release_inflight_write(self, room: int) -> None:
++        """Release one in-flight write slot and finish a drained abort."""
++        try:
++            with self.abort_lock:
++                remaining = self.room_inflight_writes.get(room, 0) - 1
++                if remaining > 0:
++                    self.room_inflight_writes[room] = remaining
++                    return
++                self.room_inflight_writes.pop(room, None)
++            self._finish_drained_abort(room)
++        except Exception:
++            logger.error(
++                "Failed to release in-flight write for room %s", room, exc_info=True
++            )
++
++    def expect_abort_acks(self, room: int, count: int) -> None:
++        """Record the number of prefill ranks required to acknowledge abort."""
++        with self.abort_ack_lock:
++            self.abort_ack_expected[room] = count
++            self.abort_ack_received.pop(room, None)
++
++    def abort_acks_complete(self, room: int) -> bool:
++        """Return whether every expected abort acknowledgement has arrived."""
++        with self.abort_ack_lock:
++            expected = self.abort_ack_expected.get(room)
++            return bool(expected) and len(
++                self.abort_ack_received.get(room, ())
++            ) >= expected
++
++    def discard_abort_ack_state(self, room: int) -> None:
++        """Drop abort acknowledgement state after a room is fully released."""
++        with self.abort_ack_lock:
++            self.abort_ack_expected.pop(room, None)
++            self.abort_ack_received.pop(room, None)
++
++    def _handle_abort_ack(self, msg: List[bytes]) -> None:
++        """Record one prefill rank ABORT_ACK towards the room quorum."""
++        room = int(msg[1].decode("ascii"))
++        rank = int(msg[2].decode("ascii")) if len(msg) > 2 else 0
++        with self.abort_ack_lock:
++            if room in self.abort_ack_expected:
++                self.abort_ack_received[room].add(rank)
++
+     def _get_dsa_cache_transfer_skip_flags(
+         self, info: Optional[KVArgsRegisterInfo]
+     ) -> Tuple[bool, bool]:
++        """Return ``(skip_kv, skip_state)`` for replicated CP/hybrid-MLA ranks."""
+         skip_kv = False
+         skip_state = False
+ 
+@@ -1178,6 +1608,7 @@ class MooncakeKVManager(CommonKVManager):
+         executor: concurrent.futures.ThreadPoolExecutor,
+         target_rank_registration_info: Optional[KVArgsRegisterInfo] = None,
+     ):
++        """Send non-KV state components (mamba, SWA, DSA, ...) for a room."""
+         rc = 0
+         state_types = getattr(self.kv_args, "state_types", [])
+         for i, st in enumerate(state_types):
+@@ -1371,6 +1802,7 @@ class MooncakeKVManager(CommonKVManager):
+         src_layer_ids: Optional[List[int]] = None,
+         dst_layer_ids: Optional[List[int]] = None,
+     ):
++        """Transfer mamba states unchanged between same-TP prefill and decode."""
+         assert len(prefill_mamba_index) == 1, "Mamba should have single state index"
+ 
+         transfer_blocks = []
+@@ -1500,6 +1932,7 @@ class MooncakeKVManager(CommonKVManager):
+     def sync_status_to_decode_endpoint(
+         self, remote: str, dst_port: int, room: int, status: int, prefill_rank: int
+     ):
++        """Push a room status update to one decode endpoint."""
+         na = NetworkAddress(remote, dst_port)
+         self._send_multipart_locked(
+             na.to_tcp(),
+@@ -1518,6 +1951,11 @@ class MooncakeKVManager(CommonKVManager):
+         staging_buffer=None,
+         worker_index=0,
+     ):
++        """Drain the transfer queue: send each chunk to every decode destination.
++
++        Runs one thread per queue; the final chunk also syncs status back to decode.
++        Any escaping exception kills the prefill process on purpose.
++        """
+         staging_strategy = None
+         if self.enable_trace:
+             trace_set_thread_info(
+@@ -1527,8 +1965,31 @@ class MooncakeKVManager(CommonKVManager):
+             )
+ 
+         while True:
++            inflight_room: Optional[int] = None
+             try:
+                 kv_chunk: TransferKVChunk = queue.get()
++                # Admission and ABORT use the same lock. Once ABORT observes no
++                # in-flight writer, no queued chunk can start writing afterward.
++                with self.abort_lock:
++                    queued = self.room_queued_chunks.get(kv_chunk.room, 0) - 1
++                    if queued > 0:
++                        self.room_queued_chunks[kv_chunk.room] = queued
++                    else:
++                        self.room_queued_chunks.pop(kv_chunk.room, None)
++                    skip_chunk = (
++                        kv_chunk.room in self.aborted_rooms
++                        or kv_chunk.room not in self.request_status
++                        or self.check_status(kv_chunk.room) == KVPoll.Failed
++                    )
++                    if not skip_chunk:
++                        self.room_inflight_writes[kv_chunk.room] = (
++                            self.room_inflight_writes.get(kv_chunk.room, 0) + 1
++                        )
++                        inflight_room = kv_chunk.room
++                if skip_chunk:
++                    self.transfer_infos.pop(kv_chunk.room, None)
++                    self._finish_drained_abort(kv_chunk.room)
++                    continue
+                 if self.enable_trace:
+                     kv_chunk.trace_ctx.rebuild_thread_context()
+                     kv_chunk.trace_ctx.trace_slice_start(
+@@ -1537,7 +1998,8 @@ class MooncakeKVManager(CommonKVManager):
+                     )
+ 
+                 if (
+-                    kv_chunk.room not in self.request_status
++                    kv_chunk.room in self.aborted_rooms
++                    or kv_chunk.room not in self.request_status
+                     or self.check_status(kv_chunk.room) == KVPoll.Failed
+                 ):
+                     logger.debug(
+@@ -1593,9 +2055,27 @@ class MooncakeKVManager(CommonKVManager):
+                                 )
+                                 break
+ 
+-                        target_rank_registration_info: KVArgsRegisterInfo = (
+-                            self.decode_kv_args_table[req.mooncake_session_id]
+-                        )
++                        try:
++                            target_rank_registration_info: KVArgsRegisterInfo = (
++                                self.decode_kv_args_table[req.mooncake_session_id]
++                            )
++                        except KeyError:
++                            error_message = (
++                                "Missing decode KV registration before transfer: "
++                                f"session_id={req.mooncake_session_id} "
++                                f"room={kv_chunk.room}"
++                            )
++                            logger.error(error_message)
++                            self.record_failure(kv_chunk.room, error_message)
++                            self.update_status(kv_chunk.room, KVPoll.Failed)
++                            self.sync_status_to_decode_endpoint(
++                                req.endpoint,
++                                req.dst_port,
++                                req.room,
++                                KVPoll.Failed,
++                                prefill_unique_rank,
++                            )
++                            break
+                         is_dcp_transfer = (
+                             target_rank_registration_info.requires_dcp_relayout
+                         )
+@@ -1819,21 +2299,20 @@ class MooncakeKVManager(CommonKVManager):
+                     if kv_chunk.room in self.transfer_infos:
+                         self.transfer_infos.pop(kv_chunk.room)
+                     self.req_to_decode_prefix_len.pop(kv_chunk.room, None)
+-                    if self.enable_staging:
+-                        # Purge prefetch bookkeeping for the finished room.
+-                        # Snapshot first: the scheduler thread adds concurrently.
+-                        for key in list(self._staging_ctx.prefetch_requested):
+-                            if key[0] == kv_chunk.room:
+-                                self._staging_ctx.prefetch_requested.discard(key)
+-                        self._staging_ctx.prefetched_rooms.discard(kv_chunk.room)
++                    self._cleanup_prefill_staging_room(kv_chunk.room)
+ 
+             except Exception as e:
+                 # NOTE(shangming): Remove this when we make sure the transfer thread is bug-free
+                 raise RuntimeError(
+                     f"Transfer thread failed because of {e}. Prefill instance with bootstrap_port={self.bootstrap_port} is dead."
+                 )
++            finally:
++                if inflight_room is not None:
++                    self._release_inflight_write(inflight_room)
+ 
+     def start_prefill_thread(self):
++        """Start the prefill bootstrap thread that accepts decode messages."""
++
+         def bootstrap_thread():
+             """This thread recvs pre-alloc notification from the decode engine"""
+             # KVPoll.Bootstrapping -> KVPoll.WaitingForInput
+@@ -1856,47 +2335,49 @@ class MooncakeKVManager(CommonKVManager):
+ 
+                     handle_staging_rsp(waiting_req_bytes, self.transfer_infos)
+                     continue
+-                # Decode-side abort notification: mark room as failed and ACK
+                 if room == "ABORT":
+-                    room_to_be_aborted = int(waiting_req_bytes[1].decode("ascii"))
+-                    decode_ip = waiting_req_bytes[2].decode("ascii")
+-                    decode_port = int(waiting_req_bytes[3].decode("ascii"))
+-                    # No need to abort the room if it has already succeeded
+-                    if (
+-                        room_to_be_aborted in self.request_status
+-                        and self.check_status(room_to_be_aborted) != KVPoll.Success
+-                    ):
+-                        self.update_status(room_to_be_aborted, KVPoll.Failed)
+-                        logger.debug(
+-                            f"Received abort notification for room {room_to_be_aborted}, "
+-                            f"marked as Failed"
+-                        )
+-                    else:
+-                        logger.debug(
+-                            f"Received abort notification for room {room_to_be_aborted}, "
+-                            f"ignoring (already completed or unknown)"
+-                        )
+-                    # Send ACK back to decode endpoint
+-                    try:
+-                        na = NetworkAddress(decode_ip, decode_port)
+-                        self._send_multipart_locked(
+-                            na.to_tcp(),
+-                            [
+-                                b"ABORT_ACK",
+-                                str(room_to_be_aborted).encode("ascii"),
+-                            ],
+-                            is_ipv6=na.is_ipv6,
+-                        )
+-                        logger.debug(
+-                            f"Sent ABORT_ACK for room {room_to_be_aborted} to "
+-                            f"{decode_ip}:{decode_port}"
+-                        )
+-                    except Exception as e:
+-                        logger.debug(
+-                            f"Failed to send ABORT_ACK for room {room_to_be_aborted}: {e}"
+-                        )
++                    self._handle_abort(waiting_req_bytes)
+                     continue
+                 mooncake_session_id = waiting_req_bytes[3].decode("ascii")
++                if (
++                    len(waiting_req_bytes) == 7
++                    and waiting_req_bytes[5] in (b"CLAIM", b"ABORT")
++                    and waiting_req_bytes[6] in (b"REAL", b"DUMMY")
++                ):
++                    lazy_room = int(room)
++                    phase = waiting_req_bytes[5]
++                    if phase == b"CLAIM":
++                        promote = False
++                        with self.lazy_lock:
++                            claims = self.lazy_claims.setdefault(lazy_room, {})
++                            claims[mooncake_session_id] = (
++                                waiting_req_bytes[1].decode("ascii"),
++                                int(waiting_req_bytes[2].decode("ascii")),
++                                waiting_req_bytes[6] == b"DUMMY",
++                            )
++                            claim_count = len(claims)
++                            # All CLAIMs are in. Decide under lazy_lock so this
++                            # stays atomic against the sender-init drain: a
++                            # present non-Failed room flips now, an absent one
++                            # (sender not built, or concluded+cleared) is parked
++                            # for MooncakeKVSender.__init__, Failed is left
++                            # alone. .get() tolerates a concurrent clear().
++                            if claim_count == int(waiting_req_bytes[4].decode("ascii")):
++                                st = self.request_status.get(lazy_room)
++                                if st not in (None, KVPoll.Failed):
++                                    promote = True
++                                elif st is None:
++                                    self.lazy_claim_ready_rooms.add(lazy_room)
++                        if promote:
++                            self.update_status(lazy_room, KVPoll.WaitingForInput)
++                    else:
++                        self.record_failure(lazy_room, "Decode aborted lazy request")
++                        self.update_status(lazy_room, KVPoll.Failed)
++                        with self.lazy_lock:
++                            self.lazy_claims.pop(lazy_room, None)
++                            self.lazy_pending_send.pop(lazy_room, None)
++                            self.lazy_compute_done_time.pop(lazy_room, None)
++                    continue
+                 if room == "None":
+                     decode_kv_args = KVArgsRegisterInfo.from_zmq(waiting_req_bytes)
+                     decode_kv_args.requires_dcp_relayout = self.requires_dcp_relayout(
+@@ -1940,12 +2421,53 @@ class MooncakeKVManager(CommonKVManager):
+                             ),
+                             0,
+                         )
+-                        self.update_status(room, KVPoll.WaitingForInput)
++                        if self.lazy_alloc:
++                            # Same guard as lazy_stash_and_notify: a room absent
++                            # from request_status (or Failed) was concluded by
++                            # its sender, so a late indices message must not
++                            # resurrect or enqueue it. .get() tolerates a
++                            # concurrent clear().
++                            room_active = self.request_status.get(room) not in (
++                                None,
++                                KVPoll.Failed,
++                            )
++                            with self.lazy_lock:
++                                pending = self.lazy_pending_send.pop(room, None)
++                                # indices arrived: stop the compute-done timeout
++                                self.lazy_compute_done_time.pop(room, None)
++                            if pending is not None and room_active:
++                                self.add_transfer_request(
++                                    room,
++                                    pending["kv_indices"],
++                                    pending["index_slice"],
++                                    True,
++                                    aux_index=pending["aux_index"],
++                                    state_indices=pending["state_indices"],
++                                    num_kv_tokens=pending.get("num_kv_tokens"),
++                                )
++                            else:
++                                # Stash already released (timeout/abort) or room
++                                # dead: nothing will be enqueued, so drop the
++                                # registration rather than leak it (its only
++                                # other cleanup is the transfer worker's finally,
++                                # which requires an enqueue).
++                                self.transfer_infos.pop(room, None)
++                                if self.lazy_room_is_dummy(room) and room_active:
++                                    # Dummy rank (MLA asymmetric-TP): decode
++                                    # reads this room's KV from the real TP
++                                    # replica, so conclude locally like the
++                                    # eager transfer_worker dummy branch.
++                                    self.update_status(room, KVPoll.Success)
++                        else:
++                            self.update_status(room, KVPoll.WaitingForInput)
+ 
+         threading.Thread(target=bootstrap_thread).start()
+ 
+     def start_decode_thread(self):
++        """Start the decode message thread and the prefill heartbeat checker."""
++
+         def decode_thread():
++            """Dispatch prefill messages: aux data, abort ACKs, and room status."""
+             while True:
+                 msg = self.server_socket.recv_multipart()
+                 if msg[0] == MooncakeKVManager.AUX_DATA_HEADER:
+@@ -1978,11 +2500,8 @@ class MooncakeKVManager(CommonKVManager):
+                     self._handle_staging_req(msg)
+                     continue
+ 
+-                # Prefill acknowledges abort notification
+-                if msg[0] == b"ABORT_ACK":
+-                    # TODO(shangming): use this info to implement the deferred release mechanism if needed
+-                    ack_aborted_room = int(msg[1].decode("ascii"))
+-                    logger.debug(f"Received ABORT_ACK for room {ack_aborted_room}")
++                if msg[0] == self.ABORT_ACK_HEADER:
++                    self._handle_abort_ack(msg)
+                     continue
+ 
+                 bootstrap_room, status, prefill_rank = msg
+@@ -1990,6 +2509,24 @@ class MooncakeKVManager(CommonKVManager):
+                 bootstrap_room = int(bootstrap_room.decode("ascii"))
+                 prefill_rank = int(prefill_rank.decode("ascii"))
+ 
++                if status == self.LAZY_COMPUTE_DONE_STATUS:
++                    with self.lazy_lock:
++                        if (
++                            bootstrap_room in self.request_status
++                            and self.request_status[bootstrap_room] != KVPoll.Failed
++                        ):
++                            self.lazy_compute_done_tracker[bootstrap_room].add(
++                                prefill_rank
++                            )
++                            expected = self.required_prefill_response_num_table.get(
++                                bootstrap_room, 1
++                            )
++                            if len(self.lazy_compute_done_tracker[bootstrap_room]) >= expected:
++                                self.update_status(
++                                    bootstrap_room, KVPoll.WaitingForInput
++                                )
++                    continue
++
+                 if status == KVPoll.Success:
+                     if bootstrap_room in self.request_status:
+                         self.prefill_response_tracker[bootstrap_room].add(prefill_rank)
+@@ -2027,51 +2564,62 @@ class MooncakeKVManager(CommonKVManager):
+         num_kv_tokens: Optional[int] = None,
+         trace_ctx: Optional[Union[TraceReqContext, TraceNullContext]] = None,
+     ):
++        """Enqueue a computed KV chunk, sharded by the room decode sessions."""
+         assert self.disaggregation_mode == DisaggregationMode.PREFILL
+         assert not is_last_chunk or (is_last_chunk and aux_index is not None)
+ 
+-        if (
+-            bootstrap_room not in self.request_status
+-            or self.check_status(bootstrap_room) == KVPoll.Failed
+-        ):
+-            logger.debug(
+-                "Request with bootstrap_room=%s already failed", bootstrap_room
++        with self.abort_lock:
++            if (
++                bootstrap_room in self.aborted_rooms
++                or bootstrap_room not in self.request_status
++                or self.check_status(bootstrap_room) == KVPoll.Failed
++            ):
++                logger.debug(
++                    "Request with bootstrap_room=%s already failed or aborted",
++                    bootstrap_room,
++                )
++                return
++
++            if bootstrap_room not in self.transfer_infos:
++                # This means that the current rank is a dummy rank for this request,
++                # and it has already been marked as success, so there is no need to
++                # add further chunks into the transfer queue.
++                return
++
++            # NOTE(shangming): sharding according to the dst_infos to make sure
++            # requests with the same dst_sessions will be added into the same
++            # queue, which enables early abort with failed sessions.
++            dst_infos = self.transfer_infos[bootstrap_room].keys()
++            session_port_sum = sum(
++                int(session.rsplit(":", 1)[1]) for session in dst_infos
+             )
+-            return
++            shard_idx = session_port_sum % len(self.transfer_queues)
+ 
+-        if bootstrap_room not in self.transfer_infos:
+-            # This means that the current rank is a dummy rank for this request,
+-            # and it has already been marked as success, so there is no need to
+-            # add further chunks into the transfer queue.
+-            return
++            if trace_ctx is None:
++                trace_ctx = TraceNullContext()
+ 
+-        # NOTE(shangming): sharding according to the dst_infos to make sure
+-        # requests with the same dst_sessions will be added into the same
+-        # queue, which enables early abort with failed sessions.
+-        dst_infos = self.transfer_infos[bootstrap_room].keys()
+-        session_port_sum = sum(int(session.rsplit(":", 1)[1]) for session in dst_infos)
+-        shard_idx = session_port_sum % len(self.transfer_queues)
+-
+-        if trace_ctx is None:
+-            trace_ctx = TraceNullContext()
+-
+-        self.transfer_queues[shard_idx].put(
+-            TransferKVChunk(
+-                room=bootstrap_room,
+-                prefill_kv_indices=kv_indices,
+-                index_slice=index_slice,
+-                is_last_chunk=is_last_chunk,
+-                prefill_aux_index=aux_index,
+-                state_indices=state_indices,
+-                num_kv_tokens=num_kv_tokens,
+-                trace_ctx=trace_ctx,
++            self.room_queued_chunks[bootstrap_room] = (
++                self.room_queued_chunks.get(bootstrap_room, 0) + 1
++            )
++            self.transfer_queues[shard_idx].put(
++                TransferKVChunk(
++                    room=bootstrap_room,
++                    prefill_kv_indices=kv_indices,
++                    index_slice=index_slice,
++                    is_last_chunk=is_last_chunk,
++                    prefill_aux_index=aux_index,
++                    state_indices=state_indices,
++                    num_kv_tokens=num_kv_tokens,
++                    trace_ctx=trace_ctx,
++                )
+             )
+-        )
+ 
+     def get_session_id(self):
++        """Return this rank Mooncake transfer-engine session id."""
+         return self.engine.get_session_id()
+ 
+     def _on_heartbeat_success(self, bootstrap_addr: str):
++        """Drop concluded rooms from the heartbeat tracker for an address."""
+         current_rooms = self.addr_to_rooms_tracker[bootstrap_addr].copy()
+         for bootstrap_room in current_rooms:
+             # Remove KVPoll.Success requests from the tracker
+@@ -2079,6 +2627,7 @@ class MooncakeKVManager(CommonKVManager):
+                 self.addr_to_rooms_tracker[bootstrap_addr].discard(bootstrap_room)
+ 
+     def _run_one_probe_pass(self) -> None:
++        """Probe blacklisted sessions once and un-blacklist recovered ones."""
+         with self.session_lock:
+             snapshot = list(self.failed_sessions)
+         for session_id in snapshot:
+@@ -2106,6 +2655,7 @@ class MooncakeKVManager(CommonKVManager):
+                 logger.debug("Probe still failing for %s (rc=%d)", session_id, rc)
+ 
+     def _failed_session_probe_loop(self) -> None:
++        """Periodically probe blacklisted sessions until shutdown is set."""
+         logger.info(
+             "Starting failed-session probe loop (interval=%.1fs)",
+             self.failed_session_probe_interval,
+@@ -2117,6 +2667,7 @@ class MooncakeKVManager(CommonKVManager):
+ 
+ 
+ class MooncakeKVSender(CommonKVSender):
++    """Prefill-side per-request sender feeding computed KV to the manager."""
+ 
+     def __init__(
+         self,
+@@ -2127,6 +2678,7 @@ class MooncakeKVSender(CommonKVSender):
+         pp_rank: int,
+         req_has_disagg_prefill_dp_rank: bool = False,
+     ):
++        """Create the sender and finish any lazy claim that arrived early."""
+         super().__init__(
+             mgr,
+             bootstrap_addr,
+@@ -2137,7 +2689,28 @@ class MooncakeKVSender(CommonKVSender):
+         )
+         self.conclude_state = None
+         self.init_time = time.time()
++        # Lazy-alloc: non-final chunks buffered here until the final chunk
++        # stashes the full concatenated KV (decode has no indices yet).
++        self.lazy_kv_chunks: List[npt.NDArray[np.int32]] = []
++        # The stash is transferred as ONE chunk, so num_kv_tokens must cover
++        # every buffered chunk -- the DCP path rejects a None (see
++        # send_kvcache_dcp: "PD DCP transfer requires num_kv_tokens").
++        self.lazy_num_kv_tokens: int = 0
+         self._init_trace_ctx()
++        if self.kv_mgr.lazy_alloc:
++            # Lazy: finish the transition the bootstrap thread parked because
++            # this sender did not exist yet (see lazy_claim_ready_rooms).
++            promote = False
++            with self.kv_mgr.lazy_lock:
++                if self.bootstrap_room in self.kv_mgr.lazy_claim_ready_rooms:
++                    self.kv_mgr.lazy_claim_ready_rooms.discard(
++                        self.bootstrap_room
++                    )
++                    promote = True
++            if promote:
++                self.kv_mgr.update_status(
++                    self.bootstrap_room, KVPoll.WaitingForInput
++                )
+ 
+     @mooncake_trace_func(MooncakeRequestStage.MOONCAKE_SEND)
+     def send(
+@@ -2146,12 +2719,59 @@ class MooncakeKVSender(CommonKVSender):
+         state_indices: Optional[List] = None,
+         num_kv_tokens: Optional[int] = None,
+     ):
++        """Queue one computed chunk, or stash the full KV in lazy mode."""
+         kv_indices, index_slice, is_last_chunk, should_skip = (
+             self._prepare_send_indices(kv_indices, state_indices)
+         )
+         if should_skip:
+             return
+ 
++        if self.kv_mgr.lazy_alloc:
++            # Lazy: the room has no transfer_infos yet, so add_transfer_request
++            # would silently drop the chunk. Buffer non-final chunks and stash
++            # the FULL concatenation on the final one.
++            if self.kv_mgr.lazy_room_is_dummy(self.bootstrap_room):
++                # Dummy (MLA asymmetric-TP): decode reads this room's KV from the
++                # real TP replica, so neither stash nor notify -- that keeps
++                # decode's compute-done count to real ranks. Still record the
++                # time so the timeout guard applies; the room concludes Success
++                # when decode's empty (dummy) indices arrive.
++                if is_last_chunk:
++                    self.lazy_num_kv_tokens = 0
++                    with self.kv_mgr.lazy_lock:
++                        self.kv_mgr.lazy_compute_done_time[self.bootstrap_room] = (
++                            time.time()
++                        )
++                return
++            if not is_last_chunk:
++                self.lazy_kv_chunks.append(kv_indices)
++                self.lazy_num_kv_tokens += num_kv_tokens or 0
++                self._record_transfer_indices(kv_indices, state_indices)
++                return
++            if self.lazy_kv_chunks:
++                kv_indices = np.concatenate(self.lazy_kv_chunks + [kv_indices])
++                self.lazy_kv_chunks = []
++            # One deferred transfer carries every chunk, so the token count has
++            # to be the running total; keep None as None so a non-DCP peer still
++            # gets the "unknown" semantics instead of a bogus 0.
++            total_kv_tokens = self.lazy_num_kv_tokens + (num_kv_tokens or 0)
++            self.lazy_num_kv_tokens = 0
++            if num_kv_tokens is None and not total_kv_tokens:
++                total_kv_tokens = None
++            self.kv_mgr.lazy_stash_and_notify(
++                self.bootstrap_room,
++                kv_indices,
++                # The stash covers the whole concatenated KV, so the slice must
++                # match the (possibly CP-filtered) array length, not the
++                # unfiltered curr_idx running total.
++                slice(0, len(kv_indices)),
++                self.aux_index,
++                state_indices,
++                num_kv_tokens=total_kv_tokens,
++            )
++            self._record_transfer_indices(kv_indices, state_indices)
++            return
++
+         if not is_last_chunk:
+             self.kv_mgr.add_transfer_request(
+                 self.bootstrap_room,
+@@ -2175,6 +2795,7 @@ class MooncakeKVSender(CommonKVSender):
+         self._record_transfer_indices(kv_indices, state_indices)
+ 
+     def poll(self) -> KVPoll:
++        """Return the room poll status, applying bootstrap/lazy timeouts."""
+         if self.conclude_state is None:
+             status = self.kv_mgr.check_status(self.bootstrap_room)
+             if status in (KVPoll.Success, KVPoll.Failed):
+@@ -2184,12 +2805,84 @@ class MooncakeKVSender(CommonKVSender):
+                 timeout_result = self._check_bootstrap_timeout()
+                 if timeout_result is not None:
+                     return timeout_result
++            elif status == KVPoll.WaitingForInput and self.kv_mgr.lazy_alloc:
++                timeout_result = self._check_lazy_indices_timeout()
++                if timeout_result is not None:
++                    return timeout_result
+ 
+             return status
+         else:
+             return self.conclude_state
+ 
++    def _check_lazy_indices_timeout(self) -> Optional[KVPoll]:
++        """Lazy: after compute-done was stashed, guard against decode never
++        returning kv indices (e.g. decode died) so prefill does not hold the
++        stashed KV forever. Check-and-pop under the same lazy_lock the
++        bootstrap thread takes when the indices arrive: if they landed before
++        we got the lock, lazy_compute_done_time is already gone, so this
++        decision cannot race with an in-flight transfer."""
++        endpoints: List[Tuple[str, int]] = []
++        with self.kv_mgr.lazy_lock:
++            done_time = self.kv_mgr.lazy_compute_done_time.get(self.bootstrap_room)
++            if done_time is None:
++                return None
++            if time.time() - done_time < self.kv_mgr.lazy_indices_timeout:
++                return None
++            elapsed = time.time() - done_time
++            self.kv_mgr.lazy_pending_send.pop(self.bootstrap_room, None)
++            self.kv_mgr.lazy_compute_done_time.pop(self.bootstrap_room, None)
++            claims = self.kv_mgr.lazy_claims.pop(self.bootstrap_room, {})
++            endpoints = [
++                (decode_ip, decode_port)
++                for decode_ip, decode_port, _ in claims.values()
++            ]
++        logger.warning_once(
++            "Some lazy-alloc requests timed out waiting for decode kv indices "
++            "after compute-done. Relax with "
++            "'export SGLANG_DISAGGREGATION_LAZY_INDICES_TIMEOUT=600'."
++        )
++        self.kv_mgr.record_failure(
++            self.bootstrap_room,
++            f"Request {self.bootstrap_room} timed out after {elapsed:.1f}s "
++            "waiting for decode kv indices (lazy).",
++        )
++        self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Failed)
++        # Notify the decode endpoints so they fail immediately instead of
++        # holding allocated KV slots until their own waiting_timeout fires.
++        # Same id as lazy_stash_and_notify, for consistency across the lazy
++        # notifications (decode ignores the rank on Failed).
++        prefill_unique_rank = (
++            self.kv_mgr.attn_tp_rank * (self.kv_mgr.pp_size * self.kv_mgr.attn_cp_size)
++            + self.kv_mgr.pp_rank * self.kv_mgr.attn_cp_size
++            + self.kv_mgr.attn_cp_rank
++        )
++        for decode_ip, decode_port in endpoints:
++            # Non-blocking fire-and-forget: poll() runs on the scheduler thread.
++            self.kv_mgr._lazy_notify_decode(
++                decode_ip,
++                decode_port,
++                self.bootstrap_room,
++                KVPoll.Failed,
++                prefill_unique_rank,
++            )
++        self.conclude_state = KVPoll.Failed
++        return KVPoll.Failed
++
++    def clear(self) -> None:
++        """Drop this request lazy bookkeeping so a concluded room leaks nothing."""
++        super().clear()
++
++        if self.kv_mgr.lazy_alloc:
++            # Lazy: release the per-room lazy bookkeeping (claims, stashed KV
++            # indices, compute-done timer) so a concluded room leaks nothing.
++            with self.kv_mgr.lazy_lock:
++                self.kv_mgr.lazy_claims.pop(self.bootstrap_room, None)
++                self.kv_mgr.lazy_pending_send.pop(self.bootstrap_room, None)
++                self.kv_mgr.lazy_compute_done_time.pop(self.bootstrap_room, None)
++                self.kv_mgr.lazy_claim_ready_rooms.discard(self.bootstrap_room)
++
+     def failure_exception(self):
++        """Raise the failure that concluded this request, consuming its reason."""
+         # Explicitly set the status to failure since this request has failed in another rank
+         if self.conclude_state is None:
+             self.conclude_state = KVPoll.Failed
+@@ -2206,6 +2899,7 @@ class MooncakeKVSender(CommonKVSender):
+         )
+ 
+     def _init_trace_ctx(self):
++        """Create this request trace context (null when tracing is off)."""
+         if self.kv_mgr.enable_trace:
+             self.trace_ctx = TraceReqContext(
+                 rid=str(hex(self.bootstrap_room)),
+@@ -2221,23 +2915,173 @@ class MooncakeKVSender(CommonKVSender):
+         self.trace_ctx.trace_req_start()
+ 
+     def abort(self):
++        """Abort the request and finish its trace span."""
+         super().abort()
+         self.trace_ctx.abort(abort_info={"reason": "Aborted"})
+         self.trace_ctx.trace_req_finish()
+ 
+ 
+ class MooncakeKVReceiver(CommonKVReceiver):
++    """Decode-side per-request receiver: publishes metadata, polls status."""
++
+     def __init__(
+         self,
+         mgr: MooncakeKVManager,
+         bootstrap_addr: str,
+         bootstrap_room: Optional[int] = None,
+     ):
++        """Create the receiver and mark metadata as not yet published."""
+         self.session_id = mgr.get_session_id()
+         self.init_time = None
++        self.lazy_claim_time: Optional[float] = None
+         super().__init__(mgr, bootstrap_addr, bootstrap_room)
++        # Before metadata publication no remote writer can exist for this room.
++        self.metadata_sent = False
++
++    def init(self, prefill_dp_rank: int):
++        """Bootstrap the receiver and, in lazy mode, claim the room.
++
++        Raises when prefill and decode disagree on lazy-alloc: every later
++        request would fail the same way, so the mismatch is treated as a
++        deployment error rather than a per-request failure.
++        In lazy mode it then pulls the room back to Bootstrapping and sends
++        CLAIM so prefill may start computing; KV is allocated only after
++        prefill reports compute-done.
++        """
++        super().init(prefill_dp_rank)
++        if self.conclude_state is not None:
++            return
++        # Both sides must agree on lazy-alloc. A mismatch is a deployment error
++        # that no later request can survive, so this raises (see the helper).
++        self._check_lazy_alloc_agreement()
++        if not self.kv_mgr.lazy_alloc:
++            return
++        # Lazy: super().init() left the room at WaitingForInput, which is where
++        # eager decode sends its indices from. Lazy must not allocate -- nor
++        # send indices -- before prefill's compute-done, so pull the room back
++        # to Bootstrapping and claim it so prefill may start computing. The
++        # reset is guarded by the current value so a room already marked Failed
++        # (e.g. its prefill endpoint died during bootstrap) is never revived;
++        # the decode thread flips it to WaitingForInput once every prefill rank
++        # holding this request's KV reported compute-done.
++        if (
++            self.kv_mgr.request_status.get(self.bootstrap_room)
++            == KVPoll.WaitingForInput
++        ):
++            self.kv_mgr.request_status[self.bootstrap_room] = KVPoll.Bootstrapping
++        self.lazy_claim_time = time.time()
++        self._send_lazy_control(b"CLAIM")
++
++    def _check_lazy_alloc_agreement(self) -> None:
++        """Raise when prefill and decode disagree on
++        SGLANG_DISAGGREGATION_DECODE_LAZY_ALLOC.
++
++        The flag changes the handshake on both sides, so a mismatch neither
++        errors nor completes on its own: a lazy decode never sends kv indices
++        until prefill reports compute-done, which an eager prefill never does;
++        and a lazy prefill drops the indices an eager decode sent before it had
++        stashed the KV. Either way the request just parks until the 300s waiting
++        timeout, and the reason it reports points at the timeout, not the
++        config.
++
++        This is a deployment error, not a per-request one: every request routed
++        to this prefill would fail the same way, so raise and let the engine
++        stop instead of failing requests one by one. Raising here reaches the
++        scheduler's event loop, which has no handler for it, so the process
++        exits and the misconfiguration shows up in the log.
++
++        The prefill's value is advertised by its bootstrap server (/route); a
++        prefill whose code predates lazy-alloc does not advertise it and reads
++        as eager, which is what it is.
++        """
++        decode_lazy = bool(self.kv_mgr.lazy_alloc)
++        peer_lazy = None
++        for info in self.bootstrap_infos or []:
++            info_lazy = bool(info.get("lazy_alloc", False))
++            if info_lazy != decode_lazy:
++                peer_lazy = info_lazy
++                break
++        if peer_lazy is None:
++            return
++
++        raise RuntimeError(
++            "SGLANG_DISAGGREGATION_DECODE_LAZY_ALLOC mismatch between prefill and "
++            f"decode: decode={decode_lazy}, prefill={peer_lazy}. Both must be "
++            "started with the same value; every request routed to this prefill "
++            "would hang until the lazy timeout. "
++            f"{self.bootstrap_addr=} {self.bootstrap_room=}"
++        )
++
++    def _ensure_bootstrap_infos_or_fail(self) -> bool:
++        """Fail the room when prefill parallel info could not be fetched."""
++        if self.bootstrap_infos is not None:
++            return True
++        self.kv_mgr.record_failure(
++            self.bootstrap_room,
++            f"Could not fetch prefill parallel info from bootstrap_addr: {self.bootstrap_addr}",
++        )
++        self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Failed)
++        return False
++
++    def lazy_abort(self, reason: str):
++        """Fail a lazy request from the decode side and tell prefill to drop it.
++
++        Marks the receiver Failed with ``reason`` and sends ABORT so prefill
++        releases the stashed KV. No-op once the receiver has already concluded.
++        """
++        if self.conclude_state is not None:
++            return
++        self.kv_mgr.record_failure(self.bootstrap_room, reason)
++        self.conclude_state = KVPoll.Failed
++        self._send_lazy_control(b"ABORT")
++
++    def abort(self):
++        """Lazy: abort through the lazy control channel, not the generic one.
++
++        The scheduler calls this for /abort_request and for a client disconnect.
++        The base implementation notifies prefill with the generic 4-part ABORT,
++        which prefill's bootstrap thread dispatches on ``msg[0]`` to its
++        non-lazy branch -- that branch only marks the room Failed and leaves
++        ``lazy_pending_send`` / ``lazy_compute_done_time`` in place, so prefill
++        holds the stashed KV until its own indices timeout (measured: an aborted
++        request kept prefill busy for the full 30s). The lazy ABORT (the 7-part
++        control message) releases them immediately.
++
++        ``update_status`` first, matching the base: a room already marked Failed
++        is skipped by the decode thread's compute-done handler, so a late
++        compute-done cannot re-add a tracker entry for an aborted request.
++
++        Once metadata has been sent, prefill may already be writing into this
++        room's KV, so the generic ABORT is kept: only it starts the ABORT_ACK
++        quorum that ``is_kv_safe_to_release`` waits on before the KV is freed.
++        """
++        if not self.kv_mgr.lazy_alloc or self.metadata_sent:
++            super().abort()
++            return
++        self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Failed)
++        self.lazy_abort("Aborted by AbortReq.")
++
++    def _send_lazy_control(self, phase: bytes):
++        """Broadcast a lazy control message (CLAIM/ABORT) to prefill ranks."""
++        if not self._ensure_bootstrap_infos_or_fail():
++            return
++        for bootstrap_info in self.bootstrap_infos:
++            sock, lock = self._connect_to_bootstrap_server(bootstrap_info)
++            with lock:
++                sock.send_multipart(
++                    [
++                        str(self.bootstrap_room).encode("ascii"),
++                        self.kv_mgr.local_ip.encode("ascii"),
++                        str(self.kv_mgr.rank_port).encode("ascii"),
++                        self.session_id.encode("ascii"),
++                        str(self.required_dst_info_num).encode("ascii"),
++                        phase,
++                        b"DUMMY" if bootstrap_info["is_dummy"] else b"REAL",
++                    ]
++                )
+ 
+     def _register_kv_args(self) -> bool:
++        """Register this rank KV/aux/state buffers with every prefill rank."""
+         for bootstrap_info in self.bootstrap_infos:
+             packed_kv_data_ptrs = b"".join(
+                 struct.pack("Q", ptr) for ptr in self.kv_mgr.kv_args.kv_data_ptrs
+@@ -2321,6 +3165,46 @@ class MooncakeKVReceiver(CommonKVReceiver):
+                 return False
+         return True
+ 
++    def refresh_registration(self) -> bool:
++        """Re-register decode buffers after a remote transfer failure."""
++        if not self.bootstrap_infos:
++            logger.warning(
++                "Cannot refresh Mooncake registration: no bootstrap infos, "
++                "room=%s session_id=%s bootstrap_addr=%s",
++                self.bootstrap_room,
++                self.session_id,
++                self.bootstrap_addr,
++            )
++            return False
++
++        endpoint_key = tuple(
++            (info["rank_ip"], info["rank_port"]) for info in self.bootstrap_infos
++        )
++        refresh_key = (self.session_id, endpoint_key)
++        now = time.monotonic()
++        with self.kv_mgr.registration_refresh_lock:
++            last_sent = self.kv_mgr.registration_refresh_last_sent.get(refresh_key)
++            if last_sent is not None and now - last_sent < 1.0:
++                logger.info(
++                    "Skipping duplicate Mooncake registration refresh: "
++                    "room=%s session_id=%s age_ms=%.1f",
++                    self.bootstrap_room,
++                    self.session_id,
++                    (now - last_sent) * 1000,
++                )
++                return False
++            logger.warning(
++                "Refreshing Mooncake decode KV registration after transfer failure: "
++                "room=%s session_id=%s bootstrap_endpoints=%s",
++                self.bootstrap_room,
++                self.session_id,
++                endpoint_key,
++            )
++            if not self._register_kv_args():
++                return False
++            self.kv_mgr.registration_refresh_last_sent[refresh_key] = now
++        return True
++
+     def send_metadata(
+         self,
+         kv_indices: npt.NDArray[np.int32],
+@@ -2329,12 +3213,8 @@ class MooncakeKVReceiver(CommonKVReceiver):
+         decode_prefix_len: Optional[int] = None,
+         device_kv_indices: Optional[npt.NDArray[np.int32]] = None,
+     ):
+-        if self.bootstrap_infos is None:
+-            self.kv_mgr.record_failure(
+-                self.bootstrap_room,
+-                f"Could not fetch prefill parallel info from bootstrap_addr: {self.bootstrap_addr}",
+-            )
+-            self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Failed)
++        """Publish KV indices and staging/allocation info to prefill ranks."""
++        if not self._ensure_bootstrap_infos_or_fail():
+             return
+ 
+         self.chunk_staging_infos = []
+@@ -2346,6 +3226,9 @@ class MooncakeKVReceiver(CommonKVReceiver):
+                 self.bootstrap_room, self.bootstrap_infos, self
+             )
+ 
++        # A partial fan-out can leave a remote writer, so mark this before the
++        # first metadata send rather than after the loop completes.
++        self.metadata_sent = True
+         for bootstrap_info in self.bootstrap_infos:
+             sock, lock = self._connect_to_bootstrap_server(bootstrap_info)
+             is_dummy = bootstrap_info["is_dummy"]
+@@ -2383,13 +3266,65 @@ class MooncakeKVReceiver(CommonKVReceiver):
+                 return
+         self.init_time = time.time()
+ 
++    def begin_abort_quiescence(self) -> None:
++        """Notify prefill before releasing a room whose metadata was sent."""
++        if self.metadata_sent and not self.abort_notified:
++            self._send_abort_notification()
++
++    def _send_abort_notification(self) -> None:
++        """Notify paired prefill ranks and start ACK quorum tracking."""
++        if self.abort_notified or self.bootstrap_infos is None:
++            return
++        self.abort_notified = True
++        self.kv_mgr.expect_abort_acks(self.bootstrap_room, len(self.bootstrap_infos))
++        for bootstrap_info in self.bootstrap_infos:
++            try:
++                sock, lock = self._connect_to_bootstrap_server(bootstrap_info)
++                with lock:
++                    sock.send_multipart(
++                        [
++                            MooncakeKVManager.ABORT_HEADER,
++                            str(self.bootstrap_room).encode("ascii"),
++                            self.kv_mgr.local_ip.encode("ascii"),
++                            str(self.kv_mgr.rank_port).encode("ascii"),
++                        ]
++                    )
++            except Exception:
++                # An unreachable rank still belongs to the quorum. Keep the
++                # room quarantined instead of guessing that the write stopped.
++                logger.error(
++                    "Failed to send abort notification for room %s",
++                    self.bootstrap_room,
++                    exc_info=True,
++                )
++
++    def is_kv_safe_to_release(self) -> bool:
++        """Return whether this request's transferred KV is safe to release."""
++        if not self.abort_notified:
++            return True
++        return self.kv_mgr.abort_acks_complete(self.bootstrap_room)
++
++    def discard_abort_ack_state(self) -> None:
++        """Discard the paired prefill ranks' abort acknowledgement state."""
++        self.kv_mgr.discard_abort_ack_state(self.bootstrap_room)
++
+     def poll(self) -> KVPoll:
++        """Return the room poll status, applying lazy and waiting timeouts."""
+         if self.conclude_state is not None:
+             return self.conclude_state
+ 
+         status = self.kv_mgr.check_status(self.bootstrap_room)
+         if status in (KVPoll.Success, KVPoll.Failed):
+             self.conclude_state = status
++        elif status == KVPoll.Bootstrapping and self.kv_mgr.lazy_alloc:
++            if (
++                self.lazy_claim_time is not None
++                and time.time() - self.lazy_claim_time >= self.kv_mgr.waiting_timeout
++            ):
++                # Not just a local failure: prefill still holds the claim and
++                # would go on to compute this request, then keep its stashed KV
++                # until its own indices timeout, for a request nobody wants.
++                self.lazy_abort("Timed out waiting for lazy compute-done")
+         elif status == KVPoll.WaitingForInput:
+             timeout_result = self._check_waiting_timeout()
+             if timeout_result is not None:
+@@ -2397,10 +3332,22 @@ class MooncakeKVReceiver(CommonKVReceiver):
+ 
+         return status
+ 
++    def clear(self) -> None:
++        """Release the receiver's per-room state, including the lazy compute-done tracker."""
++        super().clear()
++        if self.kv_mgr.lazy_alloc:
++            # Pop the compute-done tracker under the lazy lock: the decode
++            # thread mutates the same tracker (compute-done counting), and an
++            # interleaving could otherwise leave an orphan entry behind.
++            with self.kv_mgr.lazy_lock:
++                self.kv_mgr.lazy_compute_done_tracker.pop(self.bootstrap_room, None)
++
+     def failure_exception(self):
++        """Raise the failure that concluded this request after abort quiescence."""
+         if self.conclude_state is None:
+             self.conclude_state = KVPoll.Failed
+ 
++        self.begin_abort_quiescence()
+         self.clear()
+ 
+         with self.kv_mgr.failure_lock:
+@@ -2414,4 +3361,23 @@ class MooncakeKVReceiver(CommonKVReceiver):
+ 
+ 
+ class MooncakeKVBootstrapServer(CommonKVBootstrapServer):
+-    pass
++    """Prefill bootstrap server that also advertises the lazy-alloc config."""
++
++    async def _handle_route_get(self, request: web.Request):
++        """Add ``lazy_alloc`` to per-rank /route responses for decode checks."""
++        resp = await super()._handle_route_get(request)
++        if resp.status != 200:
++            return resp
++        data = json.loads(resp.body)
++        # Annotate only the per-rank response (PrefillRankInfo, told apart by
++        # rank_ip). The aggregate response is unpacked with
++        # PrefillServerInfo(**data) on decode, so an extra key there would raise.
++        if "rank_ip" not in data:
++            return resp
++        # Advertise this prefill's lazy-alloc config so decode can reject a P/D
++        # mismatch at bootstrap instead of hanging the handshake. Read from the
++        # env here rather than carried in the register payload: the bootstrap
++        # server runs in the prefill's process, so it sees the same value, and
++        # this keeps the change out of the shared common/ code.
++        data["lazy_alloc"] = envs.SGLANG_DISAGGREGATION_DECODE_LAZY_ALLOC.get()
++        return web.json_response(data, status=200)
+diff --git a/python/sglang/srt/distributed/device_communicators/mooncake_transfer_engine.py b/python/sglang/srt/distributed/device_communicators/mooncake_transfer_engine.py
+index de7c011ec9..8018ff21c2 100644
+--- a/python/sglang/srt/distributed/device_communicators/mooncake_transfer_engine.py
++++ b/python/sglang/srt/distributed/device_communicators/mooncake_transfer_engine.py
+@@ -246,6 +246,7 @@ class MooncakeTransferEngine:
+                 session_id, buffers, peer_buffer_addresses, lengths
+             )
+         except Exception:
++            logger.exception("Failed to batch transfer sync write data.")
+             ret = -1
+             if not hasattr(self.engine, "batch_transfer_sync_write"):
+                 raise RuntimeError(

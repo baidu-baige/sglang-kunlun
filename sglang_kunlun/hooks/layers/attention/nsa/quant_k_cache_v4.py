@@ -1,3 +1,5 @@
+# Copyright 2026 Baidu, Inc.
+# Licensed under the Apache License, Version 2.0.
 """Plugin hook for DeepSeek-V4 unquantized half-precision key packing."""
 
 import torch

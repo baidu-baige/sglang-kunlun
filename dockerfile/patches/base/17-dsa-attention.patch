@@ -1,0 +1,3251 @@
+Subject: [PATCH 17/21] glm53: dsa-attention
+
+Align attention metadata, indexing and MLA. Check plugin targets, paged/ragged TopK and CP with draft graph replay.
+
+diff --git a/python/sglang/kernels/aot/python/sgl_kernel/flash_mla.py b/python/sglang/kernels/aot/python/sgl_kernel/flash_mla.py
+index bd8d558a68..53ba39ec34 100644
+--- a/python/sglang/kernels/aot/python/sgl_kernel/flash_mla.py
++++ b/python/sglang/kernels/aot/python/sgl_kernel/flash_mla.py
+@@ -10,6 +10,17 @@ except Exception as _e:
+ else:
+     _flashmla_import_error = None
+ 
++# C4: the AOT sgl-kernel extension only accepts the 656-byte FP8 sparse row.
++# FlashMLA DSV4 adds the 400-byte MXFP4 sparse-decode path; import it lazily.
++try:
++    from flash_mla.flash_mla_interface import (
++        dsv4_flash_mla_with_kvcache as _dsv4_flash_mla_with_kvcache,
++        dsv4_get_mla_metadata as _dsv4_get_mla_metadata,
++    )
++except Exception:
++    _dsv4_flash_mla_with_kvcache = None
++    _dsv4_get_mla_metadata = None
++
+ _IMPORT_ERROR = ImportError(
+     "Failed to load sgl_kernel.flashmla_ops extension. Ensure CUDA Driver >= 12.4"
+ )
+@@ -45,6 +56,7 @@ def get_mla_metadata(
+     num_heads_q: Optional[int] = None,
+     is_fp8_kvcache: bool = False,
+     topk: Optional[int] = None,
++    is_mxfp4_kvcache: bool = False,
+ ) -> Tuple[torch.Tensor, torch.Tensor]:
+     """
+     Arguments:
+@@ -65,6 +77,23 @@ def get_mla_metadata(
+     if cache_seqlens is None:
+         return FlashMLASchedMeta(), None
+ 
++    # C4: the MXFP4 (400B) sparse-decode path is served by the FlashMLA
++    # DSV4 kernel, which needs its own scheduler metadata tensors.
++    if is_mxfp4_kvcache and topk is not None:
++        if _dsv4_get_mla_metadata is None:
++            raise ImportError(
++                "MXFP4 DSA decode requires flash_mla.flash_mla_interface."
++                "dsv4_get_mla_metadata, which is unavailable in this image."
++            )
++        return _dsv4_get_mla_metadata(
++            cache_seqlens,
++            num_q_tokens_per_head_k,
++            num_heads_k,
++            num_heads_q,
++            is_fp8_kvcache,
++            topk,
++        )
++
+     assert num_q_tokens_per_head_k is not None
+     assert num_heads_k is not None
+ 
+@@ -129,6 +158,41 @@ def flash_mla_with_kvcache(
+ 
+     if softmax_scale is None:
+         softmax_scale = q.shape[-1] ** (-0.5)
++    # C4: MXFP4 sparse decode. The 400-byte packed row is served by the
++    # FlashMLA DSV4 kernel (SM100), instantiated for 64/128 query heads. In
++    # TP>1 SGLang passes only the local heads; pad up for the kernel then trim.
++    if (
++        indices is not None
++        and k_cache.shape[-1] == 400
++        and _dsv4_flash_mla_with_kvcache is not None
++    ):
++        original_hq = q.shape[2]
++        q_for_kernel = q
++        if original_hq not in (64, 128):
++            target_hq = 64 if original_hq < 64 else 128
++            q_for_kernel = torch.zeros(
++                (*q.shape[:2], target_hq, q.shape[3]),
++                dtype=q.dtype,
++                device=q.device,
++            )
++            q_for_kernel[:, :, :original_hq, :].copy_(q)
++        out, lse = _dsv4_flash_mla_with_kvcache(
++            q=q_for_kernel,
++            k_cache=k_cache,
++            block_table=block_table,
++            cache_seqlens=cache_seqlens,
++            head_dim_v=head_dim_v,
++            tile_scheduler_metadata=tile_scheduler_metadata,
++            num_splits=num_splits,
++            softmax_scale=softmax_scale,
++            causal=causal,
++            is_fp8_kvcache=is_fp8_kvcache,
++            indices=indices,
++        )
++        if q_for_kernel is not q:
++            out = out[:, :, :original_hq, :]
++            lse = lse[:, :original_hq, :]
++        return out, lse
+     if isinstance(tile_scheduler_metadata, FlashMLASchedMeta):
+         return _flash_mla_with_kvcache_sched_meta(
+             q=q,
+diff --git a/python/sglang/kernels/ops/attention/dsa/cp_split.py b/python/sglang/kernels/ops/attention/dsa/cp_split.py
+index d20f3aca39..1a1276071d 100644
+--- a/python/sglang/kernels/ops/attention/dsa/cp_split.py
++++ b/python/sglang/kernels/ops/attention/dsa/cp_split.py
+@@ -12,7 +12,9 @@ def dsa_cp_round_robin_split_q_seqs_kernel(
+     in_seqs_ptr,
+     out_seqs_ptr,
+     bs_idx_ptr,
+-    tokens: tl.constexpr,
++    # Runtime loop bound (number of sequences in the batch); a constexpr here compiled a
++    # new kernel per (batch size, cp_rank).
++    tokens,
+     cp_size: tl.constexpr,
+     cp_rank: tl.constexpr,
+ ):
+diff --git a/python/sglang/kernels/ops/attention/dsa/dequant_k_cache.py b/python/sglang/kernels/ops/attention/dsa/dequant_k_cache.py
+index e2a60a21ac..648807703c 100644
+--- a/python/sglang/kernels/ops/attention/dsa/dequant_k_cache.py
++++ b/python/sglang/kernels/ops/attention/dsa/dequant_k_cache.py
+@@ -214,6 +214,24 @@ def dequantize_k_cache_paged(
+     # [:, 528:]
+     input_rope = quant_k_cache[:, dim_nope + num_tiles * 4 :].view(torch.bfloat16)
+ 
++    # Process multiple tokens per CTA for long cached prefixes. The original
++    # kernel launches five tiny CTAs per token, which dominates large tables.
++    # Keep the existing small-input path; both produce the same BF16 values.
++    # 中文说明：
++    # - 原 kernel 每个 token 要起 num_blocks_per_token（5）个很小的 CTA，
++    #   命中前缀很长（token 数上万）时，启动的 CTA 数量成了主要开销。
++    # - 新 kernel 一个 CTA 处理 BLOCK_TOKENS=8 个 token，CTA 数降为原来的约 1/40。
++    # - 只在 num_tokens >= 4096 时启用；小输入沿用原路径，避免影响短请求。
++    # - 两条路径只做 FP8*scale -> BF16 与 rope 拷贝，输出数值逐位一致。
++    if num_tokens >= 4096:
++        _dequantize_k_cache_paged_tiled_kernel[(triton.cdiv(num_tokens, 8),)](
++            output, quant_k_cache, input_nope_s, input_rope,
++            page_table_1_flattened, num_tokens, quant_k_cache.stride(0),
++            input_nope_s.stride(0), input_rope.stride(0),
++            BLOCK_TOKENS=8, num_warps=4,
++        )
++        return output
++
+     _dequantize_k_cache_paged_kernel[(num_tokens, num_blocks_per_token)](
+         output,
+         input_nope_q,
+@@ -588,6 +606,35 @@ def _gather_dequant_requant_fp8_paged_kernel(
+         tl.store(dst_ptr, data, mask=mask)
+ 
+ 
++@triton.jit
++def _dequantize_k_cache_paged_tiled_kernel(
++    out, q, scales, rope, table,
++    N, QS: tl.constexpr, SS: tl.constexpr, RS: tl.constexpr,
++    BLOCK_TOKENS: tl.constexpr,
++):
++    # 分块去量化 kernel：一个 CTA 处理 BLOCK_TOKENS 个 token 的整行 KV（576 维）。
++    # 输入每个 token 的布局：[0:512) 为 FP8 的 nope，[512:528) 为 4 个 fp32 scale
++    # （每 128 维共用一个），其后为 64 维 bf16 的 rope；输出为 [N, 576] 的 bf16。
++    # 当前 token 行号；超出 N 的尾部行用 mask 屏蔽，避免越界读写
++    rows = tl.program_id(0) * BLOCK_TOKENS + tl.arange(0, BLOCK_TOKENS)
++    # 通过 page table 把逻辑 token 行映射成 KV 缓存里的物理槽位
++    ids = tl.load(table + rows, mask=rows < N, other=0)
++    cols = tl.arange(0, 512)
++    # nope 部分：加载 FP8 数据并转 fp32，乘以所在 128 维分组对应的 scale，再转 bf16 写出
++    x = tl.load(q + ids[:, None] * QS + cols[None, :],
++                mask=rows[:, None] < N, other=0.0).to(tl.float32)
++    s = tl.load(scales + ids[:, None] * SS + (cols[None, :] // 128),
++                mask=rows[:, None] < N, other=0)
++    tl.store(out + rows[:, None] * 576 + cols[None, :],
++             (x * s).to(tl.bfloat16), mask=rows[:, None] < N)
++    # rope 部分本身就是 bf16，不需要去量化，直接拷贝到输出的 [512:576)
++    rc = tl.arange(0, 64)
++    r = tl.load(rope + ids[:, None] * RS + rc[None, :],
++                mask=rows[:, None] < N, other=0)
++    tl.store(out + rows[:, None] * 576 + 512 + rc[None, :],
++             r, mask=rows[:, None] < N)
++
++
+ if __name__ == "__main__":
+     raise Exception("UT is in quant_k_cache.py")
+ 
+diff --git a/python/sglang/kernels/ops/attention/dsa/transform_index.py b/python/sglang/kernels/ops/attention/dsa/transform_index.py
+index 2d7dd105e1..2c329a10fd 100644
+--- a/python/sglang/kernels/ops/attention/dsa/transform_index.py
++++ b/python/sglang/kernels/ops/attention/dsa/transform_index.py
+@@ -5,6 +5,8 @@ import torch
+ import triton
+ import triton.language as tl
+ 
++from sglang.srt.environ import envs
++
+ 
+ def transform_index_page_table_prefill(**kwargs):
+     return transform_index_page_table_prefill_fast(**kwargs)
+@@ -70,7 +72,11 @@ def transform_index_page_table_prefill_kernel(
+     topk_indices_ptr: torch.Tensor,
+     cu_seqlens_q_ptr: torch.Tensor,
+     result_ptr: torch.Tensor,
+-    page_table_stride_0: tl.constexpr,
++    # Runtime (not constexpr): page_table is a per-batch [bs, max_seqlen_k] gather, so
++    # stride(0) == max_seqlen_k changes almost every batch. As a constexpr it forced a
++    # fresh Triton JIT compile (~90 ms on the scheduler thread) per new width; as a
++    # runtime int it only specializes on ==1 / %16, i.e. a bounded set of variants.
++    page_table_stride_0,
+     page_table_stride_1: tl.constexpr,
+     topk_indices_stride_0: tl.constexpr,
+     topk_indices_stride_1: tl.constexpr,
+@@ -122,6 +128,124 @@ def transform_index_page_table_prefill_kernel(
+     )
+ 
+ 
++@triton.jit(
++    do_not_specialize=[
++        "page_table_stride_0",
++        "page_table_stride_1",
++        "topk_indices_stride_0",
++        "topk_indices_stride_1",
++        "result_stride_0",
++        "result_stride_1",
++    ],
++    do_not_specialize_on_alignment=[
++        "page_table_ptr",
++        "topk_indices_ptr",
++        "cu_seqlens_q_ptr",
++        "result_ptr",
++    ],
++)
++def transform_index_page_table_prefill_threaded_kernel(
++    page_table_ptr: torch.Tensor,
++    topk_indices_ptr: torch.Tensor,
++    cu_seqlens_q_ptr: torch.Tensor,
++    result_ptr: torch.Tensor,
++    page_table_stride_0,
++    page_table_stride_1,
++    topk_indices_stride_0,
++    topk_indices_stride_1,
++    result_stride_0,
++    result_stride_1,
++    PAGE_TABLE_IS_EXPANDED: tl.constexpr,
++    TOPK: tl.constexpr,
++    BLOCK_Q: tl.constexpr,
++    BLOCK_TOPK: tl.constexpr,
++):
++    """Translate topk indices to KV slots for P-side threaded prefill.
++
++    Strides are runtime arguments so request-length changes do not load a new
++    CUDA module while another thread runs collectives or events. D-side MTP
++    verify and draft extend keep using transform_index_page_table_prefill_kernel.
++    """
++    request_id = tl.program_id(0)
++    query_offsets = tl.program_id(1) * BLOCK_Q + tl.arange(0, BLOCK_Q)
++    topk_offsets = tl.program_id(2) * BLOCK_TOPK + tl.arange(0, BLOCK_TOPK)
++
++    query_start = tl.load(cu_seqlens_q_ptr + request_id)
++    query_end = tl.load(cu_seqlens_q_ptr + request_id + 1)
++    # Grid axis 1 spans the batch-max extend len; fully-masked blocks store nothing.
++    if query_start + tl.program_id(1) * BLOCK_Q >= query_end:
++        return
++    token_indices = query_start + query_offsets
++    mask = (token_indices[:, None] < query_end) & (topk_offsets[None, :] < TOPK)
++
++    loaded_topk_indices = tl.load(
++        topk_indices_ptr
++        + token_indices[:, None] * topk_indices_stride_0
++        + topk_offsets[None, :] * topk_indices_stride_1,
++        mask=mask,
++        other=-1,
++    )
++    valid_topk_mask = mask & (loaded_topk_indices >= 0)
++
++    if PAGE_TABLE_IS_EXPANDED:
++        page_table_rows = token_indices
++    else:
++        page_table_rows = token_indices * 0 + request_id
++    loaded_kv_indices = tl.load(
++        page_table_ptr
++        + page_table_rows[:, None] * page_table_stride_0
++        + loaded_topk_indices * page_table_stride_1,
++        mask=valid_topk_mask,
++        other=-1,
++    )
++    tl.store(
++        result_ptr
++        + token_indices[:, None] * result_stride_0
++        + topk_offsets[None, :] * result_stride_1,
++        loaded_kv_indices,
++        mask=mask,
++    )
++
++
++_USE_THREADED_PREFILL_KERNEL = False
++
++
++def warmup_transform_index_page_table_prefill(device) -> None:
++    """Load all prefill tile/layout variants before concurrent AS and forward."""
++    global _USE_THREADED_PREFILL_KERNEL
++    # 中文：设为 0 时 P 侧线程化 prefill 也使用原始 kernel，与 D 保持一致。
++    if not envs.SGLANG_DSA_THREADED_TRANSFORM_KERNEL.get():
++        return
++    pointer = torch.empty(1, dtype=torch.int32, device=device)
++    # 中文：只编译并加载，不执行 kernel；指针不需要承载真实页表。
++    # stride 不再专门化，指针对齐也不产生新变体，故只需覆盖这六种组合。
++    for expanded in (False, True):
++        for block_q in (1, 2, 4):
++            kernel = transform_index_page_table_prefill_threaded_kernel.warmup(
++                pointer,
++                pointer,
++                pointer,
++                pointer,
++                17,
++                1,
++                2048,
++                1,
++                2048,
++                1,
++                PAGE_TABLE_IS_EXPANDED=expanded,
++                TOPK=2048,
++                BLOCK_Q=block_q,
++                BLOCK_TOPK=256,
++                num_warps=4,
++                grid=(1, 1, 8),
++            )
++            if hasattr(kernel, "result"):
++                kernel = kernel.result()
++            kernel._init_handles()
++    # 中文：只有 P 侧线程化 prefill 会调用本预加载，之后改用去特化 kernel。
++    _USE_THREADED_PREFILL_KERNEL = True
++
++
+ def transform_index_page_table_decode_fast(
+     page_table: torch.Tensor,
+     topk_indices: torch.Tensor,
+@@ -185,7 +309,12 @@ def transform_index_page_table_prefill_fast(
+         triton.cdiv(max_extend_len, block_q),
+         triton.cdiv(topk_indices.shape[1], block_topk),
+     )
+-    transform_index_page_table_prefill_kernel[grid](
++    kernel = (
++        transform_index_page_table_prefill_threaded_kernel
++        if _USE_THREADED_PREFILL_KERNEL
++        else transform_index_page_table_prefill_kernel
++    )
++    kernel[grid](
+         page_table,
+         topk_indices,
+         cu_seqlens_q,
+diff --git a/python/sglang/kernels/ops/attention/dsa/triton_kernel.py b/python/sglang/kernels/ops/attention/dsa/triton_kernel.py
+index 0d29698040..0b16ae4981 100644
+--- a/python/sglang/kernels/ops/attention/dsa/triton_kernel.py
++++ b/python/sglang/kernels/ops/attention/dsa/triton_kernel.py
+@@ -194,3 +194,29 @@ def get_valid_kv_indices(
+         bs,
+         topk,
+     )
++
++
++def act_quant_fp4(
++    x: torch.Tensor, block_size: int = 128
++) -> Tuple[torch.Tensor, torch.Tensor]:
++    """C4: quantize 128-wide DSA indexer activations to packed E2M1 FP4.
++
++    Delegates to the baseline DSV4 Triton quantizer (32-value UE8M0 groups),
++    which produces the exact layout the DeepGEMM fp8_fp4 MQA-logits kernels
++    consume. Returns:
++        - packed data with shape ``(*x.shape[:-1], 64)`` and dtype int8
++        - packed UE8M0 scales with shape ``(*x.shape[:-1], 1)`` and dtype int32
++    """
++    assert x.is_contiguous(), "Input tensor must be contiguous"
++    assert block_size == 128, "DSA FP4 indexer currently requires block_size=128"
++    assert x.size(-1) == 128, "DSA FP4 indexer currently requires head_dim=128"
++
++    from sglang.kernels.ops.attention.dsv4.fp4_indexer import (
++        quantize_fp4_indexer_tensor,
++    )
++
++    original_shape = x.shape[:-1]
++    y_flat, s_flat = quantize_fp4_indexer_tensor(x.view(-1, 128).contiguous())
++    y = y_flat.view(*original_shape, 64)
++    s = s_flat.view(*original_shape, 1)
++    return y, s
+diff --git a/python/sglang/kernels/ops/attention/dsa_metadata.py b/python/sglang/kernels/ops/attention/dsa_metadata.py
+index 21a1fedb44..2cbff0530f 100644
+--- a/python/sglang/kernels/ops/attention/dsa_metadata.py
++++ b/python/sglang/kernels/ops/attention/dsa_metadata.py
+@@ -205,6 +205,7 @@ def fused_dsa_decode_metadata(
+         "page_table_stride_0",
+         "real_page_table_stride_0",
+         "max_seqlen_k",
++        "max_context_len",
+     ]
+ )
+ def _fused_dsa_target_verify_metadata_kernel(
+@@ -234,6 +235,7 @@ def _fused_dsa_target_verify_metadata_kernel(
+     dsa_index_topk: tl.constexpr,
+     real_page_size: tl.constexpr,
+     next_n: tl.constexpr,
++    max_context_len,
+     HAS_REAL_PAGE_TABLE: tl.constexpr,
+     HAS_PAGED_MQA_CTX_LENS: tl.constexpr,
+     HAS_PAGE_TABLE_1: tl.constexpr,
+@@ -248,7 +250,7 @@ def _fused_dsa_target_verify_metadata_kernel(
+         offs_b = tl.arange(0, BLOCK_BS)
+         mask_b = offs_b < bs
+         seq = tl.load(seq_lens + offs_b * seq_lens_stride, mask=mask_b, other=0)
+-        cache_seq = seq.to(tl.int32) + next_n
++        cache_seq = tl.minimum(seq.to(tl.int32) + next_n, max_context_len)
+         cu = tl.cumsum(cache_seq, 0)
+ 
+         tl.store(cache_seqlens + offs_b, cache_seq, mask=mask_b)
+@@ -259,12 +261,14 @@ def _fused_dsa_target_verify_metadata_kernel(
+         mask_e = offs_e < expanded_size
+         req_row = offs_e // next_n
+         draft_off = offs_e - req_row * next_n
+-        base_seq = tl.load(
+-            seq_lens + req_row * seq_lens_stride,
++        # Match the eager path: expand from the already-clamped total cache
++        # length, rather than clamping each draft position independently.
++        clamped_cache_seq = tl.load(
++            cache_seqlens + req_row,
+             mask=mask_e,
+             other=0,
+         ).to(tl.int32)
+-        expanded_seq = base_seq + draft_off + 1
++        expanded_seq = clamped_cache_seq - next_n + draft_off + 1
+         expanded_seq = tl.where(mask_e, expanded_seq, 0)
+         dsa_seq = tl.minimum(expanded_seq, dsa_index_topk)
+         dsa_cu = tl.cumsum(dsa_seq, 0)
+@@ -279,7 +283,7 @@ def _fused_dsa_target_verify_metadata_kernel(
+                 paged_mqa_ctx_lens_2d
+                 + req_row * paged_mqa_ctx_lens_stride_0
+                 + draft_off * paged_mqa_ctx_lens_stride_1,
+-                base_seq + next_n,
++                clamped_cache_seq,
+                 mask=mask_e,
+             )
+         return
+@@ -354,6 +358,7 @@ def fused_dsa_target_verify_metadata(
+     real_page_size: int,
+     next_n: int,
+     paged_mqa_ctx_lens_2d: torch.Tensor = None,
++    max_context_len: Optional[int] = None,
+ ) -> None:
+     assert seq_lens.is_cuda
+     assert req_pool_indices.is_cuda
+@@ -369,6 +374,8 @@ def fused_dsa_target_verify_metadata(
+         dsa_cu_seqlens_k[:1].zero_()
+         return
+     assert next_n > 0
++    if max_context_len is None:
++        max_context_len = req_to_token.shape[1]
+ 
+     has_real_page_table = real_page_size > 1
+     if has_real_page_table:
+@@ -431,6 +438,7 @@ def fused_dsa_target_verify_metadata(
+         dsa_index_topk,
+         real_page_size,
+         next_n,
++        max_context_len,
+         has_real_page_table,
+         has_paged_mqa_ctx_lens,
+         has_page_table_1,
+diff --git a/python/sglang/srt/layers/attention/dsa/dsa_backend_mtp_precompute.py b/python/sglang/srt/layers/attention/dsa/dsa_backend_mtp_precompute.py
+index e4b90b7efe..c730dc0df2 100644
+--- a/python/sglang/srt/layers/attention/dsa/dsa_backend_mtp_precompute.py
++++ b/python/sglang/srt/layers/attention/dsa/dsa_backend_mtp_precompute.py
+@@ -237,7 +237,11 @@ class DeepseekSparseAttnBackendMTPPrecomputeMixin:
+         seq_lens_cpu: torch.Tensor,
+     ) -> PrecomputedMetadata:
+         """Precompute metadata for target verify mode."""
+-        max_seqlen_k = self.decode_cuda_graph_metadata[bs].page_table_1.shape[1]
++        page_table_1 = self.decode_cuda_graph_metadata[bs].page_table_1
++        max_seqlen_k = min(
++            page_table_1.shape[1] if page_table_1 is not None else self.req_to_token.shape[1],
++            self.max_context_len,
++        )
+         seqlens_expanded_size = bs * self.speculative_num_draft_tokens
+ 
+         if _is_cuda and not _is_hip:
+@@ -293,6 +297,7 @@ class DeepseekSparseAttnBackendMTPPrecomputeMixin:
+                 dsa_index_topk=self.dsa_index_topk,
+                 real_page_size=self.real_page_size,
+                 next_n=self.speculative_num_draft_tokens,
++                max_context_len=self.max_context_len,
+             )
+ 
+             flashmla_metadata = None
+@@ -318,6 +323,7 @@ class DeepseekSparseAttnBackendMTPPrecomputeMixin:
+ 
+         # Cache seqlens with draft tokens
+         cache_seqlens = (seq_lens + self.speculative_num_draft_tokens).to(torch.int32)
++        cache_seqlens.clamp_(max=self.max_context_len)
+         cu_seqlens_k = compute_cu_seqlens(cache_seqlens)
+ 
+         # Page indices (repeated for each draft token)
+@@ -340,6 +346,7 @@ class DeepseekSparseAttnBackendMTPPrecomputeMixin:
+             bs * self.speculative_num_draft_tokens,
+             self.speculative_num_draft_tokens,
+         )
++        seqlens_expanded.clamp_(max=self.max_context_len)
+ 
+         # Compute DSA seqlens
+         dsa_cache_seqlens = compute_dsa_seqlens(seqlens_expanded, self.dsa_index_topk)
+diff --git a/python/sglang/srt/layers/attention/dsa/dsa_indexer.py b/python/sglang/srt/layers/attention/dsa/dsa_indexer.py
+index 79136182bd..42fc20f011 100644
+--- a/python/sglang/srt/layers/attention/dsa/dsa_indexer.py
++++ b/python/sglang/srt/layers/attention/dsa/dsa_indexer.py
+@@ -2,6 +2,8 @@ from __future__ import annotations
+ 
+ import contextlib
+ import logging
++from abc import ABC, abstractmethod
++from dataclasses import dataclass
+ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
+ 
+ import torch
+@@ -14,14 +16,6 @@ from sglang.kernels.ops.attention.fused_store_index_cache import (
+ from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype, is_fp8_fnuz
+ from sglang.srt.compilation.compilation_config import register_split_op
+ from sglang.srt.environ import envs
+-from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import BaseIndexerMetadata
+-from sglang.srt.layers.attention.dsa.dsa_npu_indexer import DSANPUIndexerMixin
+-from sglang.srt.layers.attention.dsa.dsa_prefill_cuda_graph import (
+-    GRAPH_WEIGHTS_PROJ_LORA_ERROR,
+-    _is_in_piecewise_or_breakable_cuda_graph,
+-    bcg_dsa_indexer_prefill_split,
+-    pcg_dsa_indexer_prefill_split,
+-)
+ from sglang.srt.layers.attention.dsa.paged_mqa_logits_backend import (
+     DSAPagedMQALogitsBackend,
+ )
+@@ -31,21 +25,20 @@ from sglang.srt.layers.attention.dsa.utils import (
+     is_dsa_prefill_cp_in_seq_split,
+     is_graph_dsa_split_op_surface,
+ )
++from sglang.srt.layers.dp_attention import attn_tp_all_gather_into_tensor
+ from sglang.srt.layers.layernorm import LayerNorm, RMSNorm
+ from sglang.srt.layers.utils import MultiPlatformOp
++from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
++    eager_on_graph,
++)
+ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
+     is_in_breakable_cuda_graph,
+ )
+ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
++    get_tc_piecewise_forward_context,
+     is_in_tc_piecewise_cuda_graph,
+ )
+-from sglang.srt.runtime_context import (
+-    get_device,
+-    get_exec,
+-    get_parallel,
+-    get_schedule,
+-    get_server_args,
+-)
++from sglang.srt.runtime_context import get_parallel, get_server_args
+ from sglang.srt.state_capturer.indexer_topk import (
+     maybe_capture_indexer_topk,
+ )
+@@ -63,6 +56,7 @@ from sglang.srt.utils.custom_op import register_custom_op
+ 
+ logger = logging.getLogger(__name__)
+ 
++global _use_multi_stream
+ _is_cuda = is_cuda()
+ _is_hip = is_hip()
+ _is_npu = is_npu()
+@@ -108,6 +102,10 @@ if _is_cuda:
+ if _use_aiter:
+     from aiter.ops.cache import indexer_k_quant_and_cache
+ 
++if is_npu():
++    import torch_npu
++    from sglang.srt.hardware_backend.npu.utils import get_indexer_weight_stream
++
+ from sglang.srt.distributed import (
+     get_attn_tp_group,
+ )
+@@ -115,6 +113,7 @@ from sglang.srt.distributed.parallel_state import get_pp_group
+ from sglang.srt.layers import deep_gemm_wrapper
+ from sglang.srt.layers.cp.base import get_cp_strategy
+ from sglang.srt.layers.cp.utils import is_cp_v2_active
++from sglang.srt.layers.communicator import ScatterMode
+ from sglang.srt.layers.linear import ReplicatedLinear
+ from sglang.srt.layers.quantization.base_config import QuantizationConfig
+ from sglang.srt.layers.rotary_embedding import get_rope_wrapper
+@@ -122,15 +121,165 @@ from sglang.srt.layers.utils.cp_utils import cp_all_gather_rerange_output
+ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+ from sglang.srt.model_executor.forward_context import (
+     get_attn_backend,
++    get_req_to_token_pool,
+     get_token_to_kv_pool,
+ )
+ from sglang.srt.model_executor.runner import get_is_capture_mode
++from sglang.srt.runtime_context import get_server_args
+ 
++_use_ag_after_qlora = envs.SGLANG_USE_AG_AFTER_QLORA.get()
+ if TYPE_CHECKING:
+     from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
+ 
+ 
+ DUAL_STREAM_TOKEN_THRESHOLD = 1024 if _is_cuda else 0
++PAGED_MQA_LOGITS_BYTES_PER_ELEM = 4
++GRAPH_WEIGHTS_PROJ_LORA_ERROR = (
++    "DSA indexer weights_proj LoRA is incompatible with "
++    "piecewise/breakable CUDA graph; remove the explicit "
++    "prefill cuda-graph backend override or drop "
++    "indexer.weights_proj from the LoRA target modules."
++)
++
++
++@dataclass(frozen=True)
++class PagedMQAScheduleMetadata:
++    """Capture-stable DeepGEMM schedules for bounded logits chunks."""
++
++    max_rows: int
++    num_rows: int
++    schedules: Tuple[torch.Tensor, ...]
++    topk_plans: Tuple[Optional[torch.Tensor], ...]
++    cu_seqlens_q: Tuple[torch.Tensor, ...]
++
++    def copy_(self, other: "PagedMQAScheduleMetadata") -> None:
++        """Copy schedule tensors from another metadata instance in place."""
++        assert self.max_rows == other.max_rows
++        assert self.num_rows == other.num_rows
++        assert len(self.schedules) == len(other.schedules)
++        for dst, src in zip(self.schedules, other.schedules, strict=True):
++            dst.copy_(src)
++        for dst, src in zip(self.topk_plans, other.topk_plans, strict=True):
++            if dst is not None:
++                assert src is not None
++                dst.copy_(src)
++
++
++PagedMQASchedule = Union[torch.Tensor, PagedMQAScheduleMetadata]
++
++
++def build_paged_mqa_schedule_metadata(
++    context_lens: torch.Tensor,
++    block_kv: int,
++    num_sms: int,
++    max_seq_len: int,
++) -> Optional[PagedMQASchedule]:
++    """Build a normal schedule or bounded per-query-row chunk schedules."""
++    if context_lens.numel() == 0:
++        return None
++    max_chunk_mb = envs.SGLANG_DSA_PAGED_MQA_LOGITS_MAX_CHUNK_MB.get()
++    if max_chunk_mb <= 0:
++        raise ValueError("SGLANG_DSA_PAGED_MQA_LOGITS_MAX_CHUNK_MB must be positive")
++    if max_seq_len <= 0:
++        raise ValueError("max_seq_len must be positive")
++
++    # CuTe DSL owns a different native next_n layout and schedule rebuild path.
++    # The bounded chunk implementation below is for the default DeepGEMM backend.
++    if get_server_args().dsa_paged_mqa_logits_backend == "cutedsl":
++        return deep_gemm.get_paged_mqa_logits_metadata(
++            context_lens, block_kv, num_sms
++        )
++
++    # A (B, next_n) tensor uses DeepGEMM's native single-launch path, where
++    # the kernel walks next_n internally. Chunking would flatten it to one row
++    # per token and silently switch the kernel to kNextN=1, which can deadlock
++    # in fetch_next_task. Keep the native layout intact; per-token (N, 1)
++    # layouts still use chunking for the long-context memory bound.
++    if context_lens.dim() == 2 and context_lens.size(1) > 1:
++        return deep_gemm.get_paged_mqa_logits_metadata(
++            context_lens, block_kv, num_sms
++        )
++
++    max_rows = max(
++        1,
++        max_chunk_mb
++        * 1024
++        * 1024
++        // (max_seq_len * PAGED_MQA_LOGITS_BYTES_PER_ELEM),
++    )
++    num_rows = context_lens.numel()
++    if num_rows <= max_rows:
++        return deep_gemm.get_paged_mqa_logits_metadata(
++            context_lens, block_kv, num_sms
++        )
++
++    # Native layouts must return above instead of being flattened into the
++    # generic chunk schedule, which would change the kernel's next_n shape.
++    assert not (
++        context_lens.dim() == 2 and context_lens.size(1) > 1
++    ), f"native paged-MQA layout {tuple(context_lens.shape)} must not be chunked"
++
++    flat_context_lens = context_lens.reshape(-1, 1)
++    schedules = []
++    topk_plans = []
++    cu_seqlens_q = []
++    for start in range(0, num_rows, max_rows):
++        rows = flat_context_lens[start : start + max_rows]
++        schedules.append(
++            deep_gemm.get_paged_mqa_logits_metadata(rows, block_kv, num_sms)
++        )
++        if envs.SGLANG_OPT_USE_TOPK_V2.get():
++            from sglang.kernels.ops.attention.dsv4.topk import plan_topk_v2
++
++            topk_plans.append(plan_topk_v2(rows.reshape(-1)))
++        else:
++            topk_plans.append(None)
++        cu_seqlens_q.append(
++            torch.arange(
++                rows.shape[0] + 1,
++                dtype=torch.int32,
++                device=context_lens.device,
++            )
++        )
++    return PagedMQAScheduleMetadata(
++        max_rows=max_rows,
++        num_rows=num_rows,
++        schedules=tuple(schedules),
++        topk_plans=tuple(topk_plans),
++        cu_seqlens_q=tuple(cu_seqlens_q),
++    )
++
++
++def _is_in_piecewise_or_breakable_cuda_graph() -> bool:
++    return is_in_tc_piecewise_cuda_graph() or is_in_breakable_cuda_graph()
++
++
++def _uses_dsa_attention_backend(forward_batch: ForwardBatch) -> bool:
++    attn_backend = get_attn_backend()
++    server_args = get_server_args()
++    prefill_backend, decode_backend = server_args.get_attention_backends()
++    prefill_backend = (
++        getattr(attn_backend, "prefill_attention_backend_str", None) or prefill_backend
++    )
++    decode_backend = (
++        getattr(attn_backend, "decode_attention_backend_str", None) or decode_backend
++    )
++
++    if forward_batch.forward_mode.is_decode_or_idle():
++        backend_name = decode_backend
++    elif (
++        forward_batch.forward_mode.is_target_verify()
++        or forward_batch.forward_mode.is_draft_extend_v2()
++    ):
++        backend_name = (
++            decode_backend
++            if server_args.speculative_attention_mode == "decode"
++            else prefill_backend
++        )
++    else:
++        backend_name = prefill_backend
++
++    return backend_name in ("dsa", "nsa")
+ 
+ 
+ if _is_cuda:
+@@ -139,10 +288,59 @@ if _is_cuda:
+         fused_k_indexer_norm_rope,
+         fused_k_indexer_norm_rope_store,
+     )
+-    from sglang.srt.layers.attention.dsa.dsa_prefill_cuda_graph import (
+-        logits_head_gate_graph,
+-        scale_head_gate_graph,
+-    )
++
++    def _scale_head_gate_graph_fake_impl(
++        weights_raw: torch.Tensor,
++        n_heads_inv_sqrt: float,
++        softmax_scale: float,
++        q_scale: torch.Tensor,
++    ) -> torch.Tensor:
++        return torch.empty(
++            (weights_raw.shape[0], weights_raw.shape[1], q_scale.shape[-1]),
++            dtype=torch.float32,
++            device=weights_raw.device,
++        )
++
++    # In-graph (PCG/BCG) head gate for the fused path: weights_proj is folded
++    # into wk_weights_proj, so weights_raw is precomputed and there is no GEMM.
++    @register_custom_op(fake_impl=_scale_head_gate_graph_fake_impl)
++    def scale_head_gate_graph(
++        weights_raw: torch.Tensor,
++        n_heads_inv_sqrt: float,
++        softmax_scale: float,
++        q_scale: torch.Tensor,
++    ) -> torch.Tensor:
++        """Apply the head-gate scale in a graph-capturable custom op."""
++        weights = weights_raw * n_heads_inv_sqrt
++        return weights.unsqueeze(-1) * q_scale * softmax_scale
++
++    def _logits_head_gate_graph_fake_impl(
++        x: torch.Tensor,
++        weight: torch.Tensor,
++        n_heads_inv_sqrt: float,
++        softmax_scale: float,
++        q_scale: torch.Tensor,
++    ) -> torch.Tensor:
++        return torch.empty(
++            (x.shape[0], weight.shape[0], q_scale.shape[-1]),
++            dtype=torch.float32,
++            device=x.device,
++        )
++
++    # In-graph (PCG/BCG) head gate for the NON-prefill path
++    @register_custom_op(fake_impl=_logits_head_gate_graph_fake_impl)
++    def logits_head_gate_graph(
++        x: torch.Tensor,
++        weight: torch.Tensor,
++        n_heads_inv_sqrt: float,
++        softmax_scale: float,
++        q_scale: torch.Tensor,
++    ) -> torch.Tensor:
++        """Compute and scale logits in a graph-capturable custom op."""
++        out = torch.mm(x, weight.t(), out_dtype=torch.float32)
++        weights = out * n_heads_inv_sqrt
++        weights = weights.unsqueeze(-1) * q_scale * softmax_scale
++        return weights
+ 
+     @register_custom_op(mutates_args=["topk_indices"])
+     @register_split_op()
+@@ -181,6 +379,79 @@ def _broadcast_indexer_topk_from_rank0(
+     return topk_indices
+ 
+ 
++class BaseIndexerMetadata(ABC):
++    """Backend-neutral metadata interface for DSA indexer operations."""
++
++    @abstractmethod
++    def get_seqlens_int32(self) -> torch.Tensor:
++        """
++        Return: (batch_size,) int32 tensor
++        """
++
++    @abstractmethod
++    def get_page_table_64(self) -> torch.Tensor:
++        """
++        Return: (batch_size, num_blocks) int32, page table.
++                The page size of the table is 64.
++        """
++
++    @abstractmethod
++    def get_page_table_1(self) -> torch.Tensor:
++        """
++        Return: (batch_size, num_blocks) int32, page table.
++                The page size of the table is 1.
++        """
++
++    @abstractmethod
++    def get_seqlens_expanded(self) -> torch.Tensor:
++        """
++        Return: (sum_extend_seq_len,) int32 tensor
++        """
++
++    def get_indexer_kvcache_range(self) -> Tuple[torch.Tensor, torch.Tensor]:
++        """
++        Return: (tokens, ), (tokens, ) int32, k_start and k_end in kv cache(token,xxx) for each token.
++        """
++
++    def get_indexer_seq_len_cpu(self) -> torch.Tensor:
++        """
++        Return: seq lens for each batch.
++        """
++
++    def get_indexer_seq_len(self) -> torch.Tensor:
++        """
++        Return: seq lens for each batch.
++        """
++
++    def get_dsa_extend_len_cpu(self) -> List[int]:
++        """
++        Return: extend seq lens for each batch.
++        """
++
++    def get_token_to_batch_idx(self) -> torch.Tensor:
++        """
++        Return: batch idx for each token.
++        """
++
++    @abstractmethod
++    def topk_transform(
++        self,
++        logits: torch.Tensor,
++        topk: int,
++    ) -> torch.Tensor:
++        """
++        Perform topk selection on the logits and possibly transform the result.
++
++        NOTE that attention backend may override this function to do some
++        transformation, which means the result of this topk_transform may not
++        be the topk indices of the input logits.
++
++        Return: Anything, since it will be passed to the attention backend
++                for further processing on sparse attention computation.
++                Don't assume it is the topk indices of the input logits.
++        """
++
++
+ def rotate_activation(x: torch.Tensor) -> torch.Tensor:
+     # from sgl_kernel import hadamard_transform
+     if _is_hip:
+@@ -197,11 +468,13 @@ def rotate_activation(x: torch.Tensor) -> torch.Tensor:
+     return hadamard_transform(x, scale=hidden_size**-0.5)
+ 
+ 
+-class Indexer(DSANPUIndexerMixin, MultiPlatformOp):
++class Indexer(MultiPlatformOp):
++    """Run DSA indexer projections, KV-cache writes, and top-k selection."""
++
+     _MQA_LOGITS_BYTES_PER_ELEM = 4
+     _MQA_LOGITS_STATIC_SKIP_ELEMS = 8_000_000
+     _MQA_LOGITS_TOTAL_MEM_FRACTION = 0.3
+-    _mqa_logits_budget_bytes: Dict[int, int] = {}
++    _mqa_logits_budget_bytes: Dict[Tuple[int, float], int] = {}
+ 
+     @staticmethod
+     def _mqa_logits_free_mem_fraction() -> float:
+@@ -226,6 +499,7 @@ class Indexer(DSANPUIndexerMixin, MultiPlatformOp):
+         quant_config: Optional[QuantizationConfig] = None,
+         alt_stream: Optional[torch.cuda.Stream] = None,
+         config=None,
++        is_nextn: bool = False,
+     ):
+         super().__init__()
+         self.hidden_size = hidden_size
+@@ -235,6 +509,7 @@ class Indexer(DSANPUIndexerMixin, MultiPlatformOp):
+         self.index_topk = index_topk
+         self.q_lora_rank = q_lora_rank
+         self.layer_id = layer_id
++        self.is_nextn = is_nextn
+         self.use_dsa_indexer_fusion = (
+             _is_cuda
+             and not envs.SGLANG_DISABLE_DSA_INDEXER_FUSION.get()
+@@ -244,8 +519,10 @@ class Indexer(DSANPUIndexerMixin, MultiPlatformOp):
+         self.dsa_enable_prefill_cp = is_dsa_enable_prefill_cp()
+         if self.dsa_enable_prefill_cp:
+             self.cp_size = get_parallel().attn_cp_size
++            self.cp_rank = get_parallel().attn_cp_rank
+         else:
+             self.cp_size = None
++            self.cp_rank = None
+         if _is_cuda:
+             self.sm_count = deep_gemm.get_num_sms()
+             self.half_device_sm_count = ceil_align(self.sm_count // 2, 8)
+@@ -301,7 +578,7 @@ class Indexer(DSANPUIndexerMixin, MultiPlatformOp):
+             base=rope_theta,  # type: ignore
+             rope_scaling=rope_scaling,
+             is_neox_style=is_neox_style,
+-            device=get_device().device,
++            device=get_server_args().device,
+         )
+         self.block_size = block_size
+         self.scale_fmt = scale_fmt
+@@ -312,7 +589,7 @@ class Indexer(DSANPUIndexerMixin, MultiPlatformOp):
+             self.num_local_tokens = getattr(config, "index_local_tokens", 0)
+ 
+         self.paged_mqa_logits_backend = DSAPagedMQALogitsBackend.resolve(
+-            get_exec().kernel.dsa_paged_mqa_logits_backend
++            get_server_args().dsa_paged_mqa_logits_backend
+         )
+ 
+     @contextlib.contextmanager
+@@ -473,8 +750,6 @@ class Indexer(DSANPUIndexerMixin, MultiPlatformOp):
+             self.alt_stream.wait_stream(current_stream)
+             query = self._maybe_rotate(query)
+ 
+-            # Gather the full key on alt_stream so the CP all-gather overlaps
+-            # with the query rotate above on the current stream.
+             with torch.cuda.stream(self.alt_stream):
+                 if is_cp_v2_active(forward_batch):
+                     key = get_cp_strategy().materialize_full_indexer_k_cache(
+@@ -509,6 +784,7 @@ class Indexer(DSANPUIndexerMixin, MultiPlatformOp):
+         self,
+         x: torch.Tensor,
+         positions: torch.Tensor,
++        enable_dual_stream: bool,
+     ):
+         # Non-fusion path only; self.wk does not exist when fusion is on.
+         key, _ = self.wk(x)
+@@ -771,6 +1047,14 @@ class Indexer(DSANPUIndexerMixin, MultiPlatformOp):
+         # attn_tp_size > 1 or MAX_LEN padding mode can leave padding in the
+         # hidden states; q_offset is the real (unpadded) q length.
+         q_offset = sum(metadata.get_dsa_extend_len_cpu())
++        assert q_offset <= q_fp8.shape[0]
++        if q_offset == 0:
++            return torch.full(
++                (q_fp8.shape[0], self.index_topk),
++                -1,
++                dtype=torch.int32,
++                device=q_fp8.device,
++            )
+ 
+         B = metadata.get_seqlens_int32().shape[0]
+         next_n = q_offset // B if B > 0 else 0
+@@ -825,6 +1109,61 @@ class Indexer(DSANPUIndexerMixin, MultiPlatformOp):
+         assert len(weights.shape) == 3
+         weights = weights.squeeze(2)
+ 
++        if isinstance(schedule_metadata, PagedMQAScheduleMetadata):
++            assert schedule_metadata.num_rows == q_offset
++            # A chunked schedule and the native single-launch path are
++            # mutually exclusive. Catch an inconsistent schedule on host.
++            assert not use_dg_native, (
++                "chunked schedule reached the native paged-MQA launch "
++                f"(B={B}, next_n={next_n})"
++            )
++            seqlens_flat = seqlens_32.reshape(-1)[:q_offset]
++            page_table_1 = metadata.get_page_table_1()
++            topk_result = torch.full(
++                (q_fp8.shape[0], self.index_topk),
++                -1,
++                dtype=torch.int32,
++                device=q_fp8.device,
++            )
++            for chunk_idx, schedule_chunk in enumerate(
++                schedule_metadata.schedules
++            ):
++                start = chunk_idx * schedule_metadata.max_rows
++                end = min(start + schedule_metadata.max_rows, q_offset)
++                lengths_chunk = seqlens_flat[start:end]
++                logits_chunk = deep_gemm.fp8_paged_mqa_logits(
++                    q_fp8[start:end].unsqueeze(1),
++                    kv_cache_fp8,
++                    weights[start:end],
++                    lengths_chunk.unsqueeze(-1),
++                    block_tables[start:end],
++                    schedule_chunk,
++                    max_seq_len,
++                    clean_logits=False,
++                )
++                self._mask_init_and_local_tokens(logits_chunk, lengths_chunk)
++                topk_result[start:end].copy_(
++                    metadata.topk_transform(
++                        logits_chunk,
++                        self.index_topk,
++                        ke_offset=lengths_chunk,
++                        cu_seqlens_q_override=schedule_metadata.cu_seqlens_q[
++                            chunk_idx
++                        ],
++                        page_table_1_override=(
++                            page_table_1[start:end]
++                            if page_table_1 is not None
++                            else None
++                        ),
++                        real_page_table_override=block_tables[start:end],
++                        topk_v2_plan_override=schedule_metadata.topk_plans[
++                            chunk_idx
++                        ],
++                    )
++                )
++                del logits_chunk
++            return topk_result
++
+         if self.paged_mqa_logits_backend.is_aiter():
+             logits = aiter_paged_mqa_logits(
+                 q_fp8,
+@@ -898,15 +1237,31 @@ class Indexer(DSANPUIndexerMixin, MultiPlatformOp):
+         return topk_result
+ 
+     def _get_mqa_logits_budget_bytes(self, device_index: int) -> int:
+-        free_mem_fraction = self._mqa_logits_free_mem_fraction()
+-        cached_budget = self._mqa_logits_budget_bytes.get(device_index)
++        requested_fraction = self._mqa_logits_free_mem_fraction()
++        # draft 前向仍持有 target 激活，单独限制预算，避免提高 target 预算后挤占显存。
++        free_mem_fraction = (
++            min(requested_fraction, 0.2) if self.is_nextn else requested_fraction
++        )
++        cache_key = (device_index, free_mem_fraction)
++        cached_budget = self._mqa_logits_budget_bytes.get(cache_key)
+         if cached_budget is not None:
+             return cached_budget
++        if free_mem_fraction != requested_fraction:
++            target_budget = self._mqa_logits_budget_bytes.get(
++                (device_index, requested_fraction)
++            )
++            if target_budget is not None:
++                # 复用 target 首次查询的空闲显存快照，避免在其激活存活时再次同步查询。
++                budget_bytes = max(
++                    1, int(target_budget * free_mem_fraction / requested_fraction)
++                )
++                self._mqa_logits_budget_bytes[cache_key] = budget_bytes
++                return budget_bytes
+ 
+         total_mem = torch.cuda.get_device_properties(device_index).total_memory
+ 
+         total_mem_budget = int(total_mem * self._MQA_LOGITS_TOTAL_MEM_FRACTION)
+-        mem_fraction_static = get_schedule().mem_fraction_static
++        mem_fraction_static = get_server_args().mem_fraction_static
+         if mem_fraction_static is None:
+             static_budget = total_mem_budget
+         else:
+@@ -930,7 +1285,7 @@ class Indexer(DSANPUIndexerMixin, MultiPlatformOp):
+         budget_bytes = min(int(free_mem * free_mem_fraction), static_budget)
+ 
+         budget_bytes = max(1, budget_bytes)
+-        self._mqa_logits_budget_bytes[device_index] = budget_bytes
++        self._mqa_logits_budget_bytes[cache_key] = budget_bytes
+         return budget_bytes
+ 
+     def _should_chunk_mqa_logits(
+@@ -1151,6 +1506,8 @@ class Indexer(DSANPUIndexerMixin, MultiPlatformOp):
+                 topk_indices_offset_override=topk_offset_chunk,
+             )
+             topk_result[start:end] = raw_topk_chunk
++            # 消费操作已排到当前流；下一块分配前释放引用，只保留一块大 logits 临时张量。
++            del logits_chunk
+             start = end
+ 
+         return topk_result
+@@ -1162,6 +1519,7 @@ class Indexer(DSANPUIndexerMixin, MultiPlatformOp):
+         forward_batch: ForwardBatch,
+         layer_id: int,
+         act_quant,
++        enable_dual_stream: bool,
+         metadata: BaseIndexerMetadata,
+         return_indices: bool = True,
+         *,
+@@ -1204,7 +1562,7 @@ class Indexer(DSANPUIndexerMixin, MultiPlatformOp):
+                 out_cache_loc=out_cache_loc,
+             )
+         else:
+-            key = self._get_k_bf16(x, positions)
++            key = self._get_k_bf16(x, positions, enable_dual_stream)
+             if num_tokens is not None:
+                 assert num_tokens <= key.shape[0]
+                 key = key[:num_tokens]
+@@ -1392,6 +1750,94 @@ class Indexer(DSANPUIndexerMixin, MultiPlatformOp):
+ 
+         return topk_result
+ 
++    def forward_indexer(
++        self,
++        q_fp8: torch.Tensor,
++        weights: torch.Tensor,
++        forward_batch: ForwardBatch,
++        topk: int,
++        layer_id: int,
++    ) -> Optional[torch.Tensor]:
++        """Run the CUDA indexer path and return selected KV-cache indices."""
++        assert not _is_in_piecewise_or_breakable_cuda_graph(), (
++            "DSA forward_indexer (non-CUDA loop path) not supported under "
++            "piecewise/breakable CUDA graph"
++        )
++        if not _is_npu:
++            from sglang.kernels.ops.attention.dsa.tilelang_kernel import fp8_index
++
++        page_size = get_token_to_kv_pool().page_size
++        assert page_size == 64, "only support page size 64"
++
++        assert len(weights.shape) == 3
++        weights = weights.squeeze(-1)
++
++        # logits = deep_gemm.fp8_mqa_logits(q_fp8, kv_fp8, weights, ks, ke)
++        k_fp8_list = []
++        k_scale_list = []
++
++        topk_indices_list = []
++
++        block_tables = get_req_to_token_pool().req_to_token[
++            forward_batch.req_pool_indices, :
++        ]
++        strided_indices = torch.arange(
++            0, block_tables.shape[-1], page_size, device="cuda"
++        )
++        block_tables = block_tables[:, strided_indices] // page_size
++
++        q_len_start = 0
++
++        for i in range(forward_batch.batch_size):
++            seq_len = forward_batch.seq_lens[i].item()
++            q_len = (
++                forward_batch.extend_seq_lens_cpu[i]
++                if forward_batch.forward_mode.is_extend()
++                else 1
++            )
++            q_len_end = q_len_start + q_len
++
++            q_fp8_partial = q_fp8[q_len_start:q_len_end]
++            q_fp8_partial = q_fp8_partial.unsqueeze(0).contiguous()
++
++            weights_partial = weights[q_len_start:q_len_end]
++            weights_partial = weights_partial.squeeze(-1).unsqueeze(0).contiguous()
++
++            k_fp8 = get_token_to_kv_pool().get_index_k_continuous(
++                layer_id,
++                seq_len,
++                block_tables[i],
++            )
++            k_scale = get_token_to_kv_pool().get_index_k_scale_continuous(
++                layer_id,
++                seq_len,
++                block_tables[i],
++            )
++
++            k_fp8 = k_fp8.view(torch.float8_e4m3fn).unsqueeze(0).contiguous()
++            k_scale = k_scale.view(torch.float32).squeeze(-1).unsqueeze(0).contiguous()
++
++            index_score = fp8_index(
++                q_fp8_partial,
++                weights_partial,
++                k_fp8,
++                k_scale,
++            )
++            end_pos = seq_len
++            topk_indices = index_score.topk(min(topk, end_pos), dim=-1)[1].squeeze(0)
++
++            pad_len = ceil_align(topk_indices.shape[-1], 2048) - topk_indices.shape[-1]
++            topk_indices = torch.nn.functional.pad(
++                topk_indices, (0, pad_len), "constant", -1
++            )
++
++            topk_indices_list.append(topk_indices)
++
++            q_len_start = q_len_end
++
++        topk_indices = torch.cat(topk_indices_list, dim=0)
++        return topk_indices
++
+     def _store_index_k_cache(
+         self,
+         forward_batch: ForwardBatch,
+@@ -1474,6 +1920,20 @@ class Indexer(DSANPUIndexerMixin, MultiPlatformOp):
+             index_k_scale=k_scale,
+         )
+ 
++    def forward_xpu(
++        self,
++        x: torch.Tensor,
++        q_lora: torch.Tensor,
++        positions: torch.Tensor,
++        forward_batch: ForwardBatch,
++        layer_id: int,
++        return_indices: bool = True,
++    ) -> Optional[torch.Tensor]:
++        """Run the XPU indexer path using the shared CUDA-compatible flow."""
++        return self.forward_cuda(
++            x, q_lora, positions, forward_batch, layer_id, return_indices
++        )
++
+     def forward_cuda(
+         self,
+         x: torch.Tensor,
+@@ -1533,6 +1993,7 @@ class Indexer(DSANPUIndexerMixin, MultiPlatformOp):
+                 forward_batch,
+                 layer_id,
+                 act_quant,
++                enable_dual_stream,
+                 metadata,
+                 return_indices,
+             )
+@@ -1619,11 +2080,7 @@ class Indexer(DSANPUIndexerMixin, MultiPlatformOp):
+                 weights = self._apply_q_scale_and_softmax_scale(weights, q_scale)
+         else:
+             query, key, weights_raw = self._get_q_k_bf16(
+-                q_lora,
+-                x,
+-                positions,
+-                enable_dual_stream,
+-                forward_batch=forward_batch,
++                q_lora, x, positions, enable_dual_stream, forward_batch=forward_batch
+             )
+ 
+             if enable_dual_stream:
+@@ -1812,6 +2269,470 @@ class Indexer(DSANPUIndexerMixin, MultiPlatformOp):
+                         metadata,
+                     )
+         else:
+-            raise NotImplementedError("DSA indexer only supports CUDA, HIP, and NPU")
++            topk_result = self.forward_indexer(
++                q_fp8.contiguous(),
++                weights,
++                forward_batch,
++                topk=self.index_topk,
++                layer_id=layer_id,
++            )
+         topk_result = _broadcast_indexer_topk_from_rank0(topk_result)
+         return maybe_capture_indexer_topk(layer_id, topk_result)
++
++    def forward_npu(
++        self,
++        x: torch.Tensor,
++        q_lora: torch.Tensor,
++        positions: torch.Tensor,
++        forward_batch: ForwardBatch,
++        layer_id: int,
++        layer_scatter_modes=None,
++        dynamic_scale: torch.Tensor = None,
++    ) -> torch.Tensor:
++        """Run the NPU-specific indexer and sparse-attention preparation path."""
++        if get_attn_backend().forward_metadata.seq_lens_cpu_int is None:
++            actual_seq_lengths_kv = get_attn_backend().forward_metadata.seq_lens
++        else:
++            actual_seq_lengths_kv = get_attn_backend().forward_metadata.seq_lens_cpu_int
++        is_prefill = (
++            forward_batch.forward_mode.is_extend()
++            and not forward_batch.forward_mode.is_draft_extend_v2()
++            and not forward_batch.forward_mode.is_target_verify()
++        )
++
++        bs = q_lora.shape[0]
++
++        if self.rotary_emb.is_neox_style:
++            if not hasattr(forward_batch, "npu_indexer_sin_cos_cache"):
++                cos_sin = self.rotary_emb.cos_sin_cache[positions]
++                cos, sin = cos_sin.chunk(2, dim=-1)
++                cos = cos.repeat(1, 2).view(-1, 1, 1, self.rope_head_dim)
++                sin = sin.repeat(1, 2).view(-1, 1, 1, self.rope_head_dim)
++                forward_batch.npu_indexer_sin_cos_cache = (sin, cos)
++            else:
++                sin, cos = forward_batch.npu_indexer_sin_cos_cache
++
++            if self.alt_stream is not None:
++                self.alt_stream.wait_stream(torch.npu.current_stream())
++                with torch.npu.stream(self.alt_stream):
++                    q_lora = (
++                        (q_lora, dynamic_scale) if dynamic_scale is not None else q_lora
++                    )
++                    q = self.wq_b(q_lora)[
++                        0
++                    ]  # [bs, 1536] @ [1536, 64 * 128] = [bs, 64 * 128]
++                    wq_b_event = self.alt_stream.record_event()
++                    q = q.view(bs, self.n_heads, self.head_dim)  # [bs, 64, 128]
++                    q_pe, q_nope = torch.split(
++                        q,
++                        [self.rope_head_dim, self.head_dim - self.rope_head_dim],
++                        dim=-1,
++                    )  # [bs, 64, 64 + 64]
++                    q_pe = q_pe.view(bs, self.n_heads, 1, self.rope_head_dim)
++                    q_pe = torch_npu.npu_rotary_mul(q_pe, cos, sin).view(
++                        bs, self.n_heads, self.rope_head_dim
++                    )  # [bs, n, d]
++                    q = torch.cat([q_pe, q_nope], dim=-1)
++                    q.record_stream(self.alt_stream)
++                    q_rope_event = self.alt_stream.record_event()
++            else:
++                q_lora = (
++                    (q_lora, dynamic_scale) if dynamic_scale is not None else q_lora
++                )
++                q = self.wq_b(q_lora)[
++                    0
++                ]  # [bs, 1536] @ [1536, 64 * 128] = [bs, 64 * 128]
++                q = q.view(bs, self.n_heads, self.head_dim)  # [bs, 64, 128]
++                q_pe, q_nope = torch.split(
++                    q,
++                    [self.rope_head_dim, self.head_dim - self.rope_head_dim],
++                    dim=-1,
++                )  # [bs, 64, 64 + 64]
++                q_pe = q_pe.view(bs, self.n_heads, 1, self.rope_head_dim)
++                q_pe = torch_npu.npu_rotary_mul(q_pe, cos, sin).view(
++                    bs, self.n_heads, self.rope_head_dim
++                )  # [bs, n, d]
++                q = torch.cat([q_pe, q_nope], dim=-1)
++
++            if envs.SGLANG_NPU_USE_MULTI_STREAM.get():
++                indexer_weight_stream = get_indexer_weight_stream()
++                indexer_weight_stream.wait_stream(torch.npu.current_stream())
++                with torch.npu.stream(indexer_weight_stream):
++                    x = x.view(-1, self.hidden_size)
++                    weights = self.weights_proj(x.float())[0].to(torch.bfloat16)
++                    weights.record_stream(indexer_weight_stream)
++                    weights_event = indexer_weight_stream.record_event()
++            else:
++                x = x.view(-1, self.hidden_size)
++                weights = self.weights_proj(x.float())[0].to(torch.bfloat16)
++
++            k_proj = self.wk(x)[0]  # [b, s, 7168] @ [7168, 128] = [b, s, 128]
++            k = self.k_norm(k_proj)
++            if (
++                _use_ag_after_qlora
++                and layer_scatter_modes.layer_input_mode == ScatterMode.SCATTERED
++                and layer_scatter_modes.attn_mode == ScatterMode.TP_ATTN_FULL
++            ):
++                k = scattered_to_tp_attn_full(k, forward_batch)
++            k_pe, k_nope = torch.split(
++                k,
++                [self.rope_head_dim, self.head_dim - self.rope_head_dim],
++                dim=-1,
++            )  # [bs, 64 + 64]
++
++            k_pe = k_pe.view(-1, 1, 1, self.rope_head_dim)
++            k_pe = torch.ops.npu.npu_rotary_mul(k_pe, cos, sin).view(
++                bs, 1, self.rope_head_dim
++            )  # [bs, 1, d]
++            k = torch.cat([k_pe, k_nope.unsqueeze(1)], dim=-1)  # [bs, 1, 128]
++
++        else:
++            if envs.SGLANG_NPU_USE_MULTI_STREAM.get():
++                indexer_weight_stream = get_indexer_weight_stream()
++                indexer_weight_stream.wait_stream(torch.npu.current_stream())
++                with torch.npu.stream(indexer_weight_stream):
++                    x = x.view(-1, self.hidden_size)
++                    weights = self.weights_proj(x.float())[0].to(torch.bfloat16)
++                    weights.record_stream(indexer_weight_stream)
++                    weights_event = indexer_weight_stream.record_event()
++            else:
++                x = x.view(-1, self.hidden_size)
++                weights = self.weights_proj(x.float())[0].to(torch.bfloat16)
++
++            q_lora = (q_lora, dynamic_scale) if dynamic_scale is not None else q_lora
++            q = self.wq_b(q_lora)[0]  # [bs, 1536] @ [1536, 64 * 128] = [bs, 64 * 128]
++            q = q.view(bs, self.n_heads, self.head_dim)  # [bs, 64, 128]
++            q_pe, q_nope = torch.split(
++                q,
++                [self.rope_head_dim, self.head_dim - self.rope_head_dim],
++                dim=-1,
++            )  # [bs, 64, 64 + 64]
++
++            k_proj = self.wk(x)[0]  # [b, s, 7168] @ [7168, 128] = [b, s, 128]
++            k = self.k_norm(k_proj)
++            k_pe, k_nope = torch.split(
++                k,
++                [self.rope_head_dim, self.head_dim - self.rope_head_dim],
++                dim=-1,
++            )  # [bs, 64 + 64]
++
++            k_pe = k_pe.unsqueeze(1)
++
++            if layer_id == 0:
++                self.rotary_emb.sin_cos_cache = (
++                    self.rotary_emb.cos_sin_cache.index_select(0, positions)
++                )
++
++            q_pe, k_pe = self.rotary_emb(positions, q_pe, k_pe)
++            k_pe = k_pe.squeeze(1)
++            q = torch.cat([q_pe, q_nope], dim=-1)
++            k = torch.cat([k_pe, k_nope], dim=-1)
++
++        if (
++            is_prefill
++            and self.dsa_enable_prefill_cp
++            and forward_batch.attn_cp_metadata is not None
++        ):
++            k = cp_all_gather_rerange_output(
++                k.contiguous().view(-1, self.head_dim),
++                self.cp_size,
++                forward_batch,
++                torch.npu.current_stream(),
++            )
++
++        get_token_to_kv_pool().set_index_k_buffer(
++            layer_id, forward_batch.out_cache_loc, k
++        )
++        if is_prefill:
++            if (
++                self.dsa_enable_prefill_cp
++                and forward_batch.attn_cp_metadata is not None
++            ):
++                get_attn_backend().forward_metadata.actual_seq_lengths_q = (
++                    forward_batch.attn_cp_metadata.actual_seq_q_prev_tensor,
++                    forward_batch.attn_cp_metadata.actual_seq_q_next_tensor,
++                )
++                if sum(forward_batch.extend_prefix_lens_cpu) > 0:
++                    total_kv_len_prev_tensor = (
++                        forward_batch.attn_cp_metadata.kv_len_prev_tensor
++                        + forward_batch.extend_prefix_lens.squeeze()
++                    )
++                    total_kv_len_next_tensor = (
++                        forward_batch.attn_cp_metadata.kv_len_next_tensor
++                        + forward_batch.extend_prefix_lens.squeeze()
++                    )
++                    get_attn_backend().forward_metadata.actual_seq_lengths_kv = (
++                        total_kv_len_prev_tensor,
++                        total_kv_len_next_tensor,
++                    )
++                else:
++                    get_attn_backend().forward_metadata.actual_seq_lengths_kv = (
++                        forward_batch.attn_cp_metadata.kv_len_prev_tensor,
++                        forward_batch.attn_cp_metadata.kv_len_next_tensor,
++                    )
++                actual_seq_lengths_q = (
++                    get_attn_backend().forward_metadata.actual_seq_lengths_q
++                )
++                actual_seq_lengths_kv = (
++                    get_attn_backend().forward_metadata.actual_seq_lengths_kv
++                )
++            else:
++                actual_seq_lengths_kv = forward_batch.seq_lens
++                actual_seq_lengths_q = forward_batch.extend_seq_lens.cumsum(dim=0)
++        else:
++            if get_attn_backend().forward_metadata.actual_seq_lengths_q is None:
++                if (
++                    forward_batch.forward_mode.is_draft_extend_v2()
++                    or forward_batch.forward_mode.is_target_verify()
++                ):
++                    num_draft_tokens = get_attn_backend().speculative_num_draft_tokens
++                    actual_seq_lengths_q = torch.arange(
++                        num_draft_tokens,
++                        num_draft_tokens + bs,
++                        num_draft_tokens,
++                        dtype=torch.int32,
++                        device=k.device,
++                    )
++                else:
++                    actual_seq_lengths_q = torch.tensor(
++                        [1 + i * 1 for i in range(bs)],
++                        dtype=torch.int32,
++                        device=k.device,
++                    )
++            else:
++                actual_seq_lengths_q = (
++                    get_attn_backend().forward_metadata.actual_seq_lengths_q
++                )
++
++        past_key_states = get_token_to_kv_pool().get_index_k_buffer(layer_id)
++
++        if self.rotary_emb.is_neox_style and self.alt_stream is not None:
++            torch.npu.current_stream().wait_event(q_rope_event)
++        if envs.SGLANG_NPU_USE_MULTI_STREAM.get():
++            torch.npu.current_stream().wait_event(weights_event)
++        if (
++            _use_ag_after_qlora
++            and layer_scatter_modes.layer_input_mode == ScatterMode.SCATTERED
++            and layer_scatter_modes.attn_mode == ScatterMode.TP_ATTN_FULL
++        ):
++            weights = scattered_to_tp_attn_full(weights, forward_batch)
++        block_table = get_attn_backend().forward_metadata.block_tables
++        if (
++            is_prefill
++            and self.dsa_enable_prefill_cp
++            and forward_batch.attn_cp_metadata is not None
++        ):
++            block_table = block_table[: actual_seq_lengths_q[0].numel()]
++            topk_indices = self.do_npu_cp_balance_indexer(
++                q.view(-1, self.n_heads, self.head_dim),
++                past_key_states,
++                weights,
++                actual_seq_lengths_q,
++                actual_seq_lengths_kv,
++                block_table,
++            )
++            return topk_indices
++        else:
++            block_table = (
++                block_table[: actual_seq_lengths_q.size()[0]]
++                if is_prefill
++                else block_table
++            )
++
++            topk_indices = torch_npu.npu_lightning_indexer(
++                query=q.view(-1, self.n_heads, self.head_dim),
++                key=past_key_states,
++                weights=weights,
++                actual_seq_lengths_query=actual_seq_lengths_q.to(torch.int32),
++                actual_seq_lengths_key=actual_seq_lengths_kv.to(k.device).to(
++                    torch.int32
++                ),
++                block_table=block_table,
++                layout_query="TND",
++                layout_key="PA_BSND",
++                sparse_count=self.index_topk,
++                sparse_mode=3,
++            )
++            # Keep DSA top-k as [T, K]; NPU attention expands it when needed.
++            return topk_indices[0].squeeze(1)
++
++    def do_npu_cp_balance_indexer(
++        self,
++        q,
++        past_key_states,
++        indexer_weights,
++        actual_seq_lengths_q,
++        actual_seq_lengths_kv,
++        block_table,
++    ):
++        """Run the NPU context-parallel indexer for two balanced query halves."""
++        q_prev, q_next = torch.split(q, (q.size(0) + 1) // 2, dim=0)
++        weights_prev, weights_next = None, None
++        if indexer_weights is not None:
++            weights_prev, weights_next = torch.split(
++                indexer_weights, (indexer_weights.size(0) + 1) // 2, dim=0
++            )
++            weights_prev = weights_prev.contiguous().view(-1, weights_prev.shape[-1])
++            weights_next = weights_next.contiguous().view(-1, weights_next.shape[-1])
++
++        actual_seq_lengths_q_prev, actual_seq_lengths_q_next = actual_seq_lengths_q
++        actual_seq_lengths_kv_prev, actual_seq_lengths_kv_next = actual_seq_lengths_kv
++
++        topk_indices_prev = torch_npu.npu_lightning_indexer(
++            query=q_prev,
++            key=past_key_states,
++            weights=weights_prev,
++            actual_seq_lengths_query=actual_seq_lengths_q_prev.to(
++                device=q.device, dtype=torch.int32
++            ),
++            actual_seq_lengths_key=actual_seq_lengths_kv_prev.to(
++                device=q.device, dtype=torch.int32
++            ),
++            block_table=block_table,
++            layout_query="TND",
++            layout_key="PA_BSND",
++            sparse_count=self.index_topk,
++            sparse_mode=3,
++        )
++        topk_indices_next = torch_npu.npu_lightning_indexer(
++            query=q_next,
++            key=past_key_states,
++            weights=weights_next,
++            actual_seq_lengths_query=actual_seq_lengths_q_next.to(
++                device=q.device, dtype=torch.int32
++            ),
++            actual_seq_lengths_key=actual_seq_lengths_kv_next.to(
++                device=q.device, dtype=torch.int32
++            ),
++            block_table=block_table,
++            layout_query="TND",
++            layout_key="PA_BSND",
++            sparse_count=self.index_topk,
++            sparse_mode=3,
++        )
++        return topk_indices_prev[0], topk_indices_next[0]
++
++
++@register_custom_op(mutates_args=["topk_result"])
++@register_split_op()
++def pcg_dsa_indexer_prefill_split(
++    layer_id: int,
++    x: torch.Tensor,
++    q_lora: torch.Tensor,
++    positions: torch.Tensor,
++    topk_result: torch.Tensor,
++) -> None:
++    """Execute the graph-capturable DSA prefill indexer split operation."""
++    # Default in-graph indexer path for non-CP prefill: runs the whole indexer
++    # (q/k proj, head gate, k-cache store, topk) as one eager split op. PCG calls
++    # this as a split op; BCG uses the explicit eager wrapper below.
++    #
++    # Output contract (differs from the eager `forward` path): a split op returns
++    # None, so results are delivered only by mutating `topk_result` in place. The
++    # call site pre-allocates it at a static, padded shape and a downstream
++    # captured graph reads it at a fixed address; eager code instead allocates
++    # and returns a fresh, naturally-sized tensor each call.
++    assert _is_cuda, "Internal error: DSA graph dispatch is only supported on CUDA"
++    from sglang.kernels.ops.attention.dsa.triton_kernel import act_quant
++
++    forward_context = get_tc_piecewise_forward_context()
++    forward_batch = forward_context.forward_batch
++    indexer = forward_context.dsa_indexers[layer_id]
++    metadata = get_attn_backend().get_indexer_metadata(layer_id, forward_batch)
++
++    extend_num_tokens = forward_batch.extend_num_tokens
++    # Empty buffer encodes return_indices=False for graph dispatch.
++    return_indices = topk_result.numel() != 0
++    k_only = not return_indices or (
++        indexer._should_skip_logits_computation(forward_batch)
++        and not indexer.dsa_enable_prefill_cp
++    )
++    if k_only:
++        indexer._forward_cuda_k_only(
++            x,
++            positions,
++            forward_batch,
++            layer_id,
++            act_quant,
++            enable_dual_stream=False,
++            metadata=metadata,
++            return_indices=return_indices,
++            num_tokens=extend_num_tokens,
++            topk_result=topk_result,
++        )
++        return
++
++    # Fused path stores K (no-Hadamard) and computes q_fp8 + head gate in the
++    # fused kernels, sliced to the unpadded count. Single stream: the split op is
++    # captured, so the dual-stream overlap is disabled.
++    if indexer.use_dsa_indexer_fusion:
++        q_fp8, weights = indexer._fused_q_prepare_and_store(
++            x,
++            q_lora,
++            positions,
++            forward_batch,
++            layer_id,
++            act_quant,
++            num_tokens=extend_num_tokens,
++            enable_dual_stream=False,
++        )
++        indexer._get_topk_ragged(
++            False,
++            forward_batch,
++            layer_id,
++            q_fp8,
++            weights,
++            metadata,
++            topk_result,
++        )
++        return
++
++    query, key, _ = indexer._get_q_k_bf16(
++        q_lora,
++        x,
++        positions,
++        enable_dual_stream=False,
++        forward_batch=forward_batch,
++    )
++    q_fp8, q_scale = act_quant(query, indexer.block_size, indexer.scale_fmt)
++    # Reuse the compiled head-gate util shared with the eager path.
++    weights = indexer._get_logits_head_gate(x, q_scale)
++    # Store K cache + ragged top-k, sliced to the unpadded count and writing into
++    # the static padded topk_result buffer (the graph contract). Mirrors the eager
++    # path's store + _get_topk_ragged.
++    indexer._store_index_k_cache(
++        forward_batch=forward_batch,
++        layer_id=layer_id,
++        key=key[:extend_num_tokens],
++        act_quant=act_quant,
++        out_cache_loc=forward_batch.out_cache_loc[:extend_num_tokens],
++    )
++    indexer._get_topk_ragged(
++        False,
++        forward_batch,
++        layer_id,
++        q_fp8[:extend_num_tokens],
++        weights,
++        metadata,
++        topk_result,
++    )
++
++
++bcg_dsa_indexer_prefill_split = eager_on_graph(True)(pcg_dsa_indexer_prefill_split)
++
++
++def scattered_to_tp_attn_full(
++    hidden_states: torch.Tensor,
++    forward_batch,
++) -> torch.Tensor:
++    """Gather locally scattered hidden states across the attention TP group."""
++    hidden_states, local_hidden_states = (
++        torch.empty(
++            (forward_batch.input_ids.shape[0], hidden_states.shape[1]),
++            dtype=hidden_states.dtype,
++            device=hidden_states.device,
++        ),
++        hidden_states,
++    )
++    attn_tp_all_gather_into_tensor(hidden_states, local_hidden_states.contiguous())
++    return hidden_states
+diff --git a/python/sglang/srt/layers/attention/dsa/dsa_indexer_metadata.py b/python/sglang/srt/layers/attention/dsa/dsa_indexer_metadata.py
+index a351182638..bb50bdb2fc 100644
+--- a/python/sglang/srt/layers/attention/dsa/dsa_indexer_metadata.py
++++ b/python/sglang/srt/layers/attention/dsa/dsa_indexer_metadata.py
+@@ -110,6 +110,10 @@ class DSAIndexerMetadata(BaseIndexerMetadata):
+     def get_seqlens_expanded(self) -> torch.Tensor:
+         return self.attn_metadata.dsa_seqlens_expanded
+ 
++    def get_cu_seqlens_k(self) -> torch.Tensor:
++        """Return cumulative key sequence lengths for the DSA indexer."""
++        return self.attn_metadata.cu_seqlens_k
++
+     def get_indexer_kvcache_range(self) -> Tuple[torch.Tensor, torch.Tensor]:
+         return self.attn_metadata.indexer_k_start_end
+ 
+@@ -134,10 +138,17 @@ class DSAIndexerMetadata(BaseIndexerMetadata):
+         ke_offset: Optional[torch.Tensor] = None,
+         batch_idx_list: Optional[List[int]] = None,
+         topk_indices_offset_override: Optional[torch.Tensor] = None,
++        cu_seqlens_q_override: Optional[torch.Tensor] = None,
++        page_table_1_override: Optional[torch.Tensor] = None,
++        real_page_table_override: Optional[torch.Tensor] = None,
++        topk_v2_plan_override: Optional[torch.Tensor] = None,
+     ) -> torch.Tensor:
+         if topk_indices_offset_override is not None:
+             cu_topk_indices_offset = topk_indices_offset_override
+             cu_seqlens_q_topk = None
++        elif cu_seqlens_q_override is not None:
++            cu_seqlens_q_topk = cu_seqlens_q_override
++            cu_topk_indices_offset = cu_seqlens_q_override[:-1]
+         elif cu_seqlens_q is not None:
+             cu_seqlens_q = cu_seqlens_q.to(torch.int32)
+             cu_seqlens_q_topk = compute_cu_seqlens(cu_seqlens_q)
+@@ -165,4 +176,7 @@ class DSAIndexerMetadata(BaseIndexerMetadata):
+             row_starts=ks,
+             batch_idx_list=batch_idx_list,
+             force_unfused_topk=self.force_unfused_topk,
++            page_table_1_override=page_table_1_override,
++            real_page_table_override=real_page_table_override,
++            topk_v2_plan_override=topk_v2_plan_override,
+         )
+diff --git a/python/sglang/srt/layers/attention/dsa/dsa_topk_backend.py b/python/sglang/srt/layers/attention/dsa/dsa_topk_backend.py
+index c80315fd82..2d409a4062 100644
+--- a/python/sglang/srt/layers/attention/dsa/dsa_topk_backend.py
++++ b/python/sglang/srt/layers/attention/dsa/dsa_topk_backend.py
+@@ -87,6 +87,9 @@ class DSATopKBackend(Enum):
+         row_starts: Optional[torch.Tensor] = None,
+         batch_idx_list: Optional[List[int]] = None,
+         force_unfused_topk: bool = False,
++        page_table_1_override: Optional[torch.Tensor] = None,
++        real_page_table_override: Optional[torch.Tensor] = None,
++        topk_v2_plan_override: Optional[torch.Tensor] = None,
+     ) -> torch.Tensor:
+         if not envs.SGLANG_DSA_FUSE_TOPK.get() or force_unfused_topk:
+             return self.topk_func(logits, lengths, topk, row_starts=row_starts)
+@@ -102,6 +105,11 @@ class DSATopKBackend(Enum):
+         # exactly this case (see dsa_drop_wide_page_table), so once the shape
+         # matches we commit to v2 and never silently fall back to the legacy
+         # page_size=1 path from here.
++        paged_real_table = (
++            real_page_table_override
++            if real_page_table_override is not None
++            else attn_metadata.real_page_table
++        )
+         if (
+             self.should_use_topk_v2()
+             and topk_transform_method == TopkTransformMethod.PAGED
+@@ -110,14 +118,26 @@ class DSATopKBackend(Enum):
+             and 0 < topk <= 2048
+             and lengths.shape[0]
+             == logits.shape[0]
+-            == attn_metadata.real_page_table.shape[0]
++            == paged_real_table.shape[0]
+         ):
+-            return _topk_transform_v2_paged(logits, lengths, topk, attn_metadata)
++            return _topk_transform_v2_paged(
++                logits,
++                lengths,
++                topk,
++                attn_metadata,
++                page_table=real_page_table_override,
++                plan=topk_v2_plan_override,
++            )
+ 
+         # The legacy transforms below read attn_metadata.page_table_1 (page_size=1),
+         # which is always present here: the fold only drops it for the decode case
+         # dispatched to v2 above.
+-        assert attn_metadata.page_table_1 is not None
++        page_table_1 = (
++            page_table_1_override
++            if page_table_1_override is not None
++            else attn_metadata.page_table_1
++        )
++        assert page_table_1 is not None
+ 
+         if self.is_sgl_kernel():
+             from sgl_kernel import (
+@@ -127,9 +147,9 @@ class DSATopKBackend(Enum):
+ 
+             if topk_transform_method == TopkTransformMethod.PAGED:
+                 page_table_size_1 = (
+-                    attn_metadata.page_table_1[batch_idx_list]
++                    page_table_1[batch_idx_list]
+                     if batch_idx_list is not None
+-                    else attn_metadata.page_table_1
++                    else page_table_1
+                 )
+                 return fast_topk_transform_fused(
+                     score=logits,
+@@ -188,7 +208,7 @@ class DSATopKBackend(Enum):
+                 )
+                 return flashinfer.top_k_page_table_transform(
+                     logits.contiguous(),
+-                    attn_metadata.page_table_1.contiguous(),
++                    page_table_1.contiguous(),
+                     lengths.contiguous(),
+                     topk,
+                     row_to_batch=row_to_batch,
+@@ -263,6 +283,8 @@ def _topk_transform_v2_paged(
+     lengths: torch.Tensor,
+     topk: int,
+     attn_metadata,
++    page_table: Optional[torch.Tensor] = None,
++    plan: Optional[torch.Tensor] = None,
+ ) -> torch.Tensor:
+     """Fused top-k + page-table transform via the DeepSeek-V4 v2 JIT kernel.
+ 
+@@ -307,7 +329,7 @@ def _topk_transform_v2_paged(
+     ), f"v2 top-k expects fp32 scores with unit row stride and 16B-aligned score_stride, got {logits.dtype=} {logits.stride()=}"
+     assert 0 < topk <= 2048, f"v2 top-k supports 0 < topk <= 2048, got {topk=}"
+ 
+-    page_table = attn_metadata.real_page_table
++    page_table = page_table if page_table is not None else attn_metadata.real_page_table
+     assert page_table.dtype == torch.int32
+     lengths_i32 = lengths.to(torch.int32)
+ 
+@@ -315,7 +337,7 @@ def _topk_transform_v2_paged(
+     # refreshed in-place under CUDA graph) and reused across layers. A missing or
+     # mismatched plan means the caller skipped that preprocessing -- fail loudly
+     # rather than silently recompute it per layer.
+-    plan = attn_metadata.topk_v2_plan
++    plan = plan if plan is not None else attn_metadata.topk_v2_plan
+     assert (
+         plan is not None and plan.shape[0] == num_rows + 1
+     ), "topk_v2_plan must be preprocessed per forward (see DSAMetadata.topk_v2_plan)"
+diff --git a/python/sglang/srt/layers/attention/dsa_backend.py b/python/sglang/srt/layers/attention/dsa_backend.py
+index 37fcbe4042..729a645aef 100644
+--- a/python/sglang/srt/layers/attention/dsa_backend.py
++++ b/python/sglang/srt/layers/attention/dsa_backend.py
+@@ -15,11 +15,10 @@ from typing import (
+ import torch
+ 
+ from sglang.srt.configs.model_config import get_dsa_index_topk, is_deepseek_dsa
+-from sglang.srt.runtime_context import get_parallel, get_spec
++from sglang.srt.runtime_context import get_parallel
+ 
+ logger = logging.getLogger(__name__)
+ from sglang.kernels.ops.attention.dsa.dequant_k_cache import (
+-    concat_cast_kv_fp8_pad,
+     dequantize_k_cache_paged,
+     gather_dequant_requant_fp8_paged,
+ )
+@@ -31,7 +30,6 @@ from sglang.kernels.ops.attention.dsa.transform_index import (
+ from sglang.kernels.ops.attention.utils import (
+     concat_mla_absorb_q_general,
+     mla_quantize_and_rope_for_fp8,
+-    q8kv8_topk_length_from_indices,
+     seqlens_expand_triton,
+ )
+ from sglang.kernels.ops.kvcache.cache_ops import concat_and_cast_q_fp8_pad
+@@ -42,7 +40,11 @@ from sglang.srt.layers.attention.dsa.dsa_backend_mtp_precompute import (
+     PrecomputedMetadata,
+     compute_cu_seqlens,
+ )
+-from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import DSAIndexerMetadata
++from sglang.srt.layers.attention.dsa.dsa_indexer import (
++    BaseIndexerMetadata,
++    PagedMQASchedule,
++    build_paged_mqa_schedule_metadata,
++)
+ from sglang.srt.layers.attention.dsa.dsa_topk_backend import (
+     DSATopKBackend,
+     TopkTransformMethod,
+@@ -58,10 +60,6 @@ from sglang.srt.layers.attention.dsa.utils import (
+     pad_dsa_cache_seqlens,
+     should_use_dsa_fused_topk,
+ )
+-from sglang.srt.layers.attention.trtllm_mla_backend import (
+-    grow_multi_ctas_kv_counter_buffer_if_needed,
+-    make_persistent_multi_ctas_kv_counter_buffer,
+-)
+ from sglang.srt.layers.cp.base import get_cp_strategy
+ from sglang.srt.layers.cp.utils import is_cp_v2_active
+ from sglang.srt.layers.utils.cp_utils import (
+@@ -223,13 +221,13 @@ class DSAMetadata:
+     flashmla_metadata: Optional[DSAFlashMLAMetadata] = None
+     # DeepGEMM schedule metadata for paged MQA logits (decode/target_verify/draft_extend only).
+     # Precomputed once per forward batch and reused across layers.
+-    paged_mqa_schedule_metadata: Optional[torch.Tensor] = None
++    paged_mqa_schedule_metadata: Optional[PagedMQASchedule] = None
+     # 2D context_lens used to build the schedule above; the indexer reuses it
+     # as DG's `context_lens` arg so the broadcast doesn't rebuild per layer.
+     paged_mqa_ctx_lens_2d: Optional[torch.Tensor] = None
+     # Precomputed once per forward batch and reused across layers: the
+     # DeepSeek-V4 top-k v2 plan (cluster-threshold metadata) for the folded
+-    # decode top-k transform. None unless the SGL top-k v2 path is enabled.
++    # decode top-k transform. None unless SGLANG_OPT_USE_TOPK_V2 and decode.
+     topk_v2_plan: Optional[torch.Tensor] = None
+     # The sum of sequence lengths for key, prefill only
+     seq_lens_sum: Optional[int] = None
+@@ -271,14 +269,111 @@ def _cat(tensors: list[torch.Tensor], dim: int = -1) -> torch.Tensor:
+     return _compiled_cat([qk_nope, qk_rope], dim=dim)
+ 
+ 
++@dataclass(frozen=True)
++class DSAIndexerMetadata(BaseIndexerMetadata):
++    """Expose DSA indexer metadata through the backend-neutral interface."""
++
++    attn_metadata: DSAMetadata
++    topk_transform_method: TopkTransformMethod
++    topk_backend: DSATopKBackend = DSATopKBackend.SGL_KERNEL
++    paged_mqa_schedule_metadata: Optional[PagedMQASchedule] = None
++    paged_mqa_ctx_lens_2d: Optional[torch.Tensor] = None
++    force_unfused_topk: bool = False
++
++    def get_seqlens_int32(self) -> torch.Tensor:
++        """Return the cached sequence lengths as an int32 tensor."""
++        return self.attn_metadata.cache_seqlens_int32
++
++    def get_page_table_64(self) -> torch.Tensor:
++        """Return the page table for 64-token pages."""
++        return self.attn_metadata.real_page_table
++
++    def get_page_table_1(self) -> torch.Tensor:
++        """Return the page table for one-token pages."""
++        return self.attn_metadata.page_table_1
++
++    def get_seqlens_expanded(self) -> torch.Tensor:
++        """Return the expanded DSA sequence lengths."""
++        return self.attn_metadata.dsa_seqlens_expanded
++
++    def get_cu_seqlens_k(self) -> torch.Tensor:
++        """Return cumulative key sequence lengths."""
++        return self.attn_metadata.cu_seqlens_k
++
++    def get_indexer_kvcache_range(self) -> Tuple[torch.Tensor, torch.Tensor]:
++        """Return the start and end offsets of the indexer KV cache."""
++        return self.attn_metadata.indexer_k_start_end
++
++    def get_indexer_seq_len(self) -> torch.Tensor:
++        """Return the indexer sequence lengths."""
++        return self.attn_metadata.indexer_seq_lens
++
++    def get_indexer_seq_len_cpu(self) -> torch.Tensor:
++        """Return the CPU copy of the indexer sequence lengths."""
++        return self.attn_metadata.indexer_seq_lens_cpu
++
++    def get_dsa_extend_len_cpu(self) -> List[int]:
++        """Return DSA extension lengths as a Python list."""
++        return self.attn_metadata.dsa_extend_seq_lens_list
++
++    def get_token_to_batch_idx(self) -> torch.Tensor:
++        """Return the token-to-request batch index mapping."""
++        return self.attn_metadata.token_to_batch_idx
++
++    def topk_transform(
++        self,
++        logits: torch.Tensor,
++        topk: int,
++        ks: Optional[torch.Tensor] = None,
++        cu_seqlens_q: Optional[torch.Tensor] = None,
++        ke_offset: Optional[torch.Tensor] = None,
++        batch_idx_list: Optional[List[int]] = None,
++        topk_indices_offset_override: Optional[torch.Tensor] = None,
++        cu_seqlens_q_override: Optional[torch.Tensor] = None,
++        page_table_1_override: Optional[torch.Tensor] = None,
++        real_page_table_override: Optional[torch.Tensor] = None,
++        topk_v2_plan_override: Optional[torch.Tensor] = None,
++    ) -> torch.Tensor:
++        """Transform indexer logits into the requested top-k representation."""
++        if topk_indices_offset_override is not None:
++            cu_topk_indices_offset = topk_indices_offset_override
++            cu_seqlens_q_topk = None
++        elif cu_seqlens_q_override is not None:
++            cu_seqlens_q_topk = cu_seqlens_q_override
++            cu_topk_indices_offset = cu_seqlens_q_override[:-1]
++        elif cu_seqlens_q is not None:
++            cu_seqlens_q = cu_seqlens_q.to(torch.int32)
++            cu_seqlens_q_topk = compute_cu_seqlens(cu_seqlens_q)
++            cu_topk_indices_offset = torch.repeat_interleave(
++                cu_seqlens_q_topk[:-1],
++                cu_seqlens_q,
++            )
++        else:
++            cu_seqlens_q_topk = self.attn_metadata.cu_seqlens_q
++            cu_topk_indices_offset = self.attn_metadata.topk_indices_offset
++        if ke_offset is not None:
++            seq_lens_topk = ke_offset
++        else:
++            seq_lens_topk = self.get_seqlens_expanded()
++        return self.topk_backend.topk_transform(
++            logits=logits,
++            lengths=seq_lens_topk,
++            topk=topk,
++            topk_transform_method=self.topk_transform_method,
++            attn_metadata=self.attn_metadata,
++            cu_seqlens_q_topk=cu_seqlens_q_topk,
++            topk_indices_offset=cu_topk_indices_offset,
++            row_starts=ks,
++            batch_idx_list=batch_idx_list,
++            force_unfused_topk=self.force_unfused_topk,
++            page_table_1_override=page_table_1_override,
++            real_page_table_override=real_page_table_override,
++            topk_v2_plan_override=topk_v2_plan_override,
++        )
++
++
+ _DSA_IMPL_T: TypeAlias = Literal[
+-    "flashmla_sparse",
+-    "flashmla_sparse_q8",
+-    "flashmla_kv",
+-    "flashinfer_sparse_mla",
+-    "fa3",
+-    "tilelang",
+-    "trtllm",
++    "flashmla_sparse", "flashmla_sparse_q8", "flashmla_kv", "fa3", "tilelang", "trtllm"
+ ]
+ 
+ 
+@@ -312,6 +407,14 @@ class DeepseekSparseAttnBackend(
+         self.dsa_kv_cache_store_fp8 = (
+             model_runner.token_to_kv_pool.dsa_kv_cache_store_fp8
+         )
++        # C4: MXFP4 latent KV also stores a pre-quantized cache row, so it
++        # shares the fp8 'already quantized' fast paths via *_store_quantized.
++        self.dsa_kv_cache_store_mxfp4 = getattr(
++            model_runner.token_to_kv_pool, "dsa_kv_cache_store_mxfp4", False
++        )
++        self.dsa_kv_cache_store_quantized = (
++            self.dsa_kv_cache_store_fp8 or self.dsa_kv_cache_store_mxfp4
++        )
+         self.dsa_index_topk = get_dsa_index_topk(model_runner.model_config.hf_config)
+         self.max_context_len = model_runner.model_config.context_len
+         self.num_q_heads = (
+@@ -387,7 +490,9 @@ class DeepseekSparseAttnBackend(
+         # Speculative decoding
+         self.topk = model_runner.server_args.speculative_eagle_topk or 0
+         self.speculative_num_steps = speculative_num_steps
+-        self.speculative_num_draft_tokens = get_spec().speculative_num_draft_tokens
++        self.speculative_num_draft_tokens = (
++            model_runner.server_args.speculative_num_draft_tokens
++        )
+         self.speculative_step_id = speculative_step_id
+         self.use_fused_topk = should_use_dsa_fused_topk(
+             model_runner.server_args, seed_dsa_topk_from_draft_extend
+@@ -434,65 +539,9 @@ class DeepseekSparseAttnBackend(
+         # Q8KV8 dispatch (no-ops for other backends).
+         self._q8kv8_identity_scale: Optional[torch.Tensor] = None
+         self._q8kv8_qpad_buf: Optional[torch.Tensor] = None
+-        # Persistent (grow-only) fp8 KV destination for the Q8KV8 prefill
+-        # gather: [capacity_rows, 576].  Avoids a fresh torch.zeros
+-        # (alloc + full-buffer FillFunctor) per layer per call; only the
+-        # `topk` -1-sentinel landing-pad rows need zeroing each call, and
+-        # the gather kernel fuses that in.  Same single-stream reuse
+-        # argument as `_q8kv8_qpad_buf`.
+-        self._q8kv8_kv_buf: Optional[torch.Tensor] = None
+-        # Per-row valid-topk early-exit (SGLANG_ENABLE_DSA_Q8KV8_TOPK_LENGTH):
+-        # rows whose topk indices end in a -1 pad run skip whole topk blocks
+-        # in-kernel.
+-        self._q8kv8_topk_length_enabled: bool = (
+-            envs.SGLANG_ENABLE_DSA_Q8KV8_TOPK_LENGTH.get()
+-        )
+-        # Persistent (grow-only) kernel-output buffers (out/max_logits/lse).
+-        self._q8kv8_out_bufs: Optional[tuple] = None
+-        # Fused non-prefix KV prep (cast-concat k/k_rope directly into the
+-        # fp8 buffer; SGLANG_ENABLE_DSA_Q8KV8_KV_CAT_FUSION).
+-        self._q8kv8_kv_cat_fusion: bool = (
+-            envs.SGLANG_ENABLE_DSA_Q8KV8_KV_CAT_FUSION.get()
+-        )
+-
+-        # Born-fp8 q handshake (SGLANG_ENABLE_DSA_Q8KV8_BORN_FP8_Q): when the
+-        # model's q-prep decides (via q8kv8_born_fp8_q_eligible) that this
+-        # batch's forward_extend is guaranteed to hit
+-        # _forward_flashmla_sparse_q8kv8, it writes the padded fp8 q directly
+-        # (fused absorbed-bmm + concat + cast) into _q8kv8_born_q_buf and
+-        # stashes (num_tokens, layer_id); the helper consumes the stash
+-        # instead of rebuilding q_fp8.  Same single-stream reuse argument as
+-        # _q8kv8_qpad_buf.  The bf16 q that flows through the attention API in
+-        # that mode is a NaN-poisoned sentinel: any code path that reads it by
+-        # mistake fails loudly instead of producing silently wrong output.
+-        self._q8kv8_born_q_buf: Optional[torch.Tensor] = None
+-        self._q8kv8_born_q_stash: Optional[Tuple[int, int]] = None
+-        self._q8kv8_born_q_sentinel: Optional[torch.Tensor] = None
+-        self._q8kv8_born_q_tbo = model_runner.server_args.enable_two_batch_overlap
+-
+-        from sglang.kernels.ops.attention.flash_mla_sm120 import (
+-            _validate_flashinfer_sparse_mla_backend,
+-        )
+-
+-        uses_flashinfer_sparse_mla = _validate_flashinfer_sparse_mla_backend(
+-            model_arch=model_runner.model_config.hf_config.architectures[0],
+-            device_sm_major=self.device_sm_major,
+-            kv_cache_dtype=self.kv_cache_dtype,
+-            prefill_impl=self.dsa_prefill_impl,
+-            decode_impl=self.dsa_decode_impl,
+-        )
+ 
+-        if uses_flashinfer_sparse_mla:
+-            self.workspace_buffer = get_buffer(
+-                "dsa_flashinfer_sparse_mla_workspace",
+-                lambda: torch.zeros(
+-                    envs.SGLANG_FLASHINFER_WORKSPACE_SIZE.get(),
+-                    dtype=torch.uint8,
+-                    device=model_runner.device,
+-                ),
+-            )
+         # Allocate global workspace buffer for TRT-LLM kernels (ragged attention on SM100/B200, or trtllm decode)
+-        elif self.device_sm_major >= 10 or self.dsa_decode_impl == "trtllm":
++        if self.device_sm_major >= 10 or self.dsa_decode_impl == "trtllm":
+             self.workspace_buffer = get_buffer(
+                 "dsa_trtllm_workspace",
+                 lambda: torch.empty(
+@@ -501,16 +550,8 @@ class DeepseekSparseAttnBackend(
+                     device=model_runner.device,
+                 ),
+             )
+-            self._multi_ctas_kv_counter_buffer = (
+-                make_persistent_multi_ctas_kv_counter_buffer(
+-                    torch.device(self.device),
+-                    self.num_q_heads,
+-                    max_batch_size=model_runner.max_running_requests,
+-                )
+-            )
+         else:
+             self.workspace_buffer = None
+-            self._multi_ctas_kv_counter_buffer = None
+ 
+     def _make_aiter_dsa_decode_metadata_buffer(
+         self,
+@@ -679,8 +720,11 @@ class DeepseekSparseAttnBackend(
+         metadata: DSAMetadata,
+         seqlens_32_2d: torch.Tensor,
+     ) -> None:
+-        new_schedule = deep_gemm.get_paged_mqa_logits_metadata(
+-            seqlens_32_2d, 64, deep_gemm.get_num_sms()
++        new_schedule = build_paged_mqa_schedule_metadata(
++            seqlens_32_2d,
++            64,
++            deep_gemm.get_num_sms(),
++            metadata.real_page_table.shape[1] * metadata.page_size,
+         )
+         if metadata.paged_mqa_schedule_metadata is None:
+             object.__setattr__(metadata, "paged_mqa_schedule_metadata", new_schedule)
+@@ -696,8 +740,8 @@ class DeepseekSparseAttnBackend(
+         # that dispatches to `_topk_transform_v2_paged` -- decode AND MTP
+         # target-verify / draft-extend, whose expanded row count is exactly what v2
+         # sees -- otherwise the helper's plan-present assertion fires. None only
+-        # when the SGL v2 path is disabled; such metadata is never dispatched to v2.
+-        if not self.dsa_topk_backend.should_use_topk_v2():
++        # when the fold is disabled; such metadata is never dispatched to v2.
++        if not envs.SGLANG_OPT_USE_TOPK_V2.get():
+             return None
+         from sglang.kernels.ops.attention.dsv4.topk import plan_topk_v2
+ 
+@@ -782,6 +826,8 @@ class DeepseekSparseAttnBackend(
+             draft_token_num = 0
+ 
+         cache_seqlens_int32 = (forward_batch.seq_lens + draft_token_num).to(torch.int32)
++        if draft_token_num > 0:
++            cache_seqlens_int32.clamp_(max=self.max_context_len)
+         cu_seqlens_k = compute_cu_seqlens(cache_seqlens_int32)
+         if forward_batch.seq_lens_cpu is not None:
+             max_seqlen_k = int(
+@@ -792,6 +838,7 @@ class DeepseekSparseAttnBackend(
+             # batches; graph replay uses the static page-table width, so only this
+             # eager (e.g. over-capture-bs) fallback needs a length here.
+             max_seqlen_k = int(forward_batch.seq_lens.max().item()) + draft_token_num
++        max_seqlen_k = min(max_seqlen_k, self.max_context_len)
+         # [b, max_seqlen_k]
+         page_table = self.req_to_token_pool.req_to_token[
+             forward_batch.req_pool_indices, :max_seqlen_k
+@@ -1014,6 +1061,7 @@ class DeepseekSparseAttnBackend(
+         )
+         dsa_cu_seqlens_k = compute_cu_seqlens(dsa_cache_seqlens_int32)
+         dsa_cu_seqlens_q = self.get_device_int32_arange(len(dsa_cu_seqlens_k))
++        real_page_table = self._transform_table_1_to_real(page_table)
+ 
+         paged_mqa_schedule_metadata = None
+         paged_mqa_ctx_lens_2d = None
+@@ -1031,8 +1079,11 @@ class DeepseekSparseAttnBackend(
+             # NOTE: block_kv arg must be 64 here — DG computes SPLIT_KV =
+             # block_kv * 4 and both DG's and the indexer's compute kernels
+             # require SPLIT_KV = 256; this is independent of the cache page size.
+-            paged_mqa_schedule_metadata = deep_gemm.get_paged_mqa_logits_metadata(
+-                paged_mqa_ctx_lens_2d, 64, deep_gemm.get_num_sms()
++            paged_mqa_schedule_metadata = build_paged_mqa_schedule_metadata(
++                paged_mqa_ctx_lens_2d,
++                64,
++                deep_gemm.get_num_sms(),
++                real_page_table.shape[1] * self.real_page_size,
+             )
+ 
+         metadata = DSAMetadata(
+@@ -1060,7 +1111,7 @@ class DeepseekSparseAttnBackend(
+             dsa_cu_seqlens_k=dsa_cu_seqlens_k,
+             dsa_seqlens_expanded=seqlens_expanded,
+             dsa_extend_seq_lens_list=extend_seq_lens_cpu,
+-            real_page_table=self._transform_table_1_to_real(page_table),
++            real_page_table=real_page_table,
+             dsa_max_seqlen_q=1,
+             topk_indices_offset=topk_indices_offset,
+             indexer_k_start_end=indexer_k_start_end,
+@@ -1168,12 +1219,12 @@ class DeepseekSparseAttnBackend(
+         # page_size=1 table. This MUST match the exact condition under which
+         # `DSATopKBackend.topk_transform` dispatches decode PAGED to
+         # `_topk_transform_v2_paged` -- otherwise the legacy transform would read a
+-        # dropped (None) table. Hence: SGL top-k backend AND fused top-k AND v2
+-        # enabled AND index_topk in the kernel's supported range, on CUDA with
+-        # page_size>1. Excludes HIP (its indexer reads page_table_1), hisparse
+-        # (needs page_size=1 loc translation), and spec decoding (MTP precompute
+-        # fast-path + target-verify/draft-extend still consume the wide table).
+-        # Computed once from stable config; the graph is captured once per process.
++        # dropped (None) table. Hence: fused top-k AND v2 enabled AND index_topk in
++        # the kernel's supported range, on CUDA with page_size>1. Excludes HIP (its
++        # indexer reads page_table_1), hisparse (needs page_size=1 loc translation),
++        # and spec decoding (MTP precompute fast-path + target-verify/draft-extend
++        # still consume the wide table). Computed once from stable config; the graph
++        # is captured once per process.
+         self.dsa_drop_wide_page_table = (
+             is_cuda()
+             and not _is_hip
+@@ -1181,9 +1232,9 @@ class DeepseekSparseAttnBackend(
+             and self.hisparse_coordinator is None
+             and not self.speculative_num_draft_tokens
+             and self.use_fused_topk
+-            and self.dsa_topk_backend.should_use_topk_v2()
++            and envs.SGLANG_OPT_USE_TOPK_V2.get()
+             and self.dsa_index_topk is not None
+-            and 0 < self.dsa_index_topk <= 2048
++            and self.dsa_index_topk <= 2048
+         )
+ 
+         max_ctx_len = self.req_to_token.shape[1]
+@@ -1293,17 +1344,18 @@ class DeepseekSparseAttnBackend(
+             cache_seqlens_int32 = (seq_lens + self.speculative_num_draft_tokens).to(
+                 torch.int32
+             )
++            cache_seqlens_int32.clamp_(max=self.max_context_len)
+             cu_seqlens_k = compute_cu_seqlens(cache_seqlens_int32)
+             max_seqlen_q = 1
+             real_rows = bs * self.speculative_num_draft_tokens
+             if self.dsa_drop_wide_page_table:
+                 page_table_1 = None
+-                max_seqlen_k = self.req_to_token.shape[1]
++                max_seqlen_k = min(self.req_to_token.shape[1], self.max_context_len)
+             else:
+                 page_table_1 = self.decode_cuda_graph_metadata["page_table"][
+                     :real_rows, :
+                 ]
+-                max_seqlen_k = page_table_1.shape[1]
++                max_seqlen_k = min(page_table_1.shape[1], self.max_context_len)
+ 
+             cu_seqlens_q = torch.arange(
+                 0,
+@@ -1316,7 +1368,7 @@ class DeepseekSparseAttnBackend(
+             extend_seq_lens_cpu = [self.speculative_num_draft_tokens] * bs
+ 
+             seqlens_int32_cpu = [
+-                self.speculative_num_draft_tokens + kv_len
++                min(self.speculative_num_draft_tokens + kv_len, self.max_context_len)
+                 for kv_len in seq_lens.tolist()
+             ]
+             seqlens_expanded = torch.cat(
+@@ -1374,8 +1426,11 @@ class DeepseekSparseAttnBackend(
+             paged_mqa_ctx_lens_2d = self._build_paged_mqa_schedule_2d_ctx_lens(
+                 forward_mode, cache_seqlens_int32, seqlens_expanded, bs
+             )
+-            paged_mqa_schedule_metadata = deep_gemm.get_paged_mqa_logits_metadata(
+-                paged_mqa_ctx_lens_2d, 64, deep_gemm.get_num_sms()
++            paged_mqa_schedule_metadata = build_paged_mqa_schedule_metadata(
++                paged_mqa_ctx_lens_2d,
++                64,
++                deep_gemm.get_num_sms(),
++                real_page_table.shape[1] * self.real_page_size,
+             )
+ 
+         metadata = DSAMetadata(
+@@ -1484,7 +1539,9 @@ class DeepseekSparseAttnBackend(
+                 metadata.dsa_cache_seqlens_int32.copy_(dsa_cache_seqlens)
+                 seqlens_expanded = cache_seqlens
+         elif forward_mode.is_target_verify():
+-            max_seqlen_k = self._graph_page_table_width(metadata)
++            max_seqlen_k = min(
++                self._graph_page_table_width(metadata), self.max_context_len
++            )
+ 
+             if is_cuda() and not _is_hip:
+                 from sglang.kernels.ops.attention.dsa_metadata import (
+@@ -1520,6 +1577,7 @@ class DeepseekSparseAttnBackend(
+                     real_page_size=self.real_page_size,
+                     next_n=self.speculative_num_draft_tokens,
+                     paged_mqa_ctx_lens_2d=paged_mqa_ctx_lens_2d,
++                    max_context_len=self.max_context_len,
+                 )
+                 target_verify_ctx_lens_written = paged_mqa_ctx_lens_2d is not None
+                 cache_seqlens = metadata.cache_seqlens_int32
+@@ -1536,6 +1594,7 @@ class DeepseekSparseAttnBackend(
+                 cache_seqlens = (seq_lens + self.speculative_num_draft_tokens).to(
+                     torch.int32
+                 )
++                cache_seqlens.clamp_(max=self.max_context_len)
+                 metadata.cache_seqlens_int32.copy_(cache_seqlens)
+                 metadata.cu_seqlens_k[1:].copy_(
+                     torch.cumsum(cache_seqlens, dim=0, dtype=torch.int32)
+@@ -1560,6 +1619,7 @@ class DeepseekSparseAttnBackend(
+                     self.speculative_num_draft_tokens * bs,
+                     self.speculative_num_draft_tokens,
+                 )
++                seqlens_expanded.clamp_(max=self.max_context_len)
+                 metadata.dsa_seqlens_expanded.copy_(seqlens_expanded)
+                 dsa_cache_seqlens = compute_dsa_seqlens(
+                     seqlens_expanded, self.dsa_index_topk
+@@ -1983,6 +2043,17 @@ class DeepseekSparseAttnBackend(
+                     if topk_indices_offset.ndim == 1
+                     else topk_indices_offset
+                 )
++                if topk_indices_offset.shape[0] < q_nope.shape[0]:
++                    topk_indices_offset = torch.cat(
++                        [
++                            topk_indices_offset,
++                            topk_indices_offset.new_zeros(
++                                q_nope.shape[0] - topk_indices_offset.shape[0],
++                                topk_indices_offset.shape[1],
++                            ),
++                        ],
++                        dim=0,
++                    )
+                 topk_indices = torch.where(
+                     mask, topk_indices + topk_indices_offset, topk_indices
+                 )
+@@ -2069,24 +2140,6 @@ class DeepseekSparseAttnBackend(
+                             page_table_1=page_table_1,
+                             sm_scale=layer.scaling,
+                             v_head_dim=layer.v_head_dim,
+-                            layer_id=layer.layer_id,
+-                        )
+-                    if self._q8kv8_kv_cat_fusion:
+-                        # Fused path: no bf16 concat materialization — k and
+-                        # k_rope are cast-concatenated straight into the fp8
+-                        # buffer inside the helper.
+-                        return self._forward_flashmla_sparse_q8kv8(
+-                            q_nope=q_nope,
+-                            q_rope=q_rope,
+-                            kv_bf16=None,
+-                            kv_k=k,
+-                            kv_k_rope=k_rope,
+-                            paged_kv_cache=None,
+-                            page_table_1_flattened=None,
+-                            page_table_1=page_table_1,
+-                            sm_scale=layer.scaling,
+-                            v_head_dim=layer.v_head_dim,
+-                            layer_id=layer.layer_id,
+                         )
+                     kv_cache = _cat([k, k_rope], dim=-1)
+                     return self._forward_flashmla_sparse_q8kv8(
+@@ -2098,7 +2151,6 @@ class DeepseekSparseAttnBackend(
+                         page_table_1=page_table_1,
+                         sm_scale=layer.scaling,
+                         v_head_dim=layer.v_head_dim,
+-                        layer_id=layer.layer_id,
+                     )
+ 
+                 # bf16 path (dsa_impl == "flashmla_sparse").
+@@ -2107,9 +2159,19 @@ class DeepseekSparseAttnBackend(
+                         self.forward_metadata.page_table_1_flattened
+                     )
+                     assert page_table_1_flattened is not None
+-                    kv_cache = dequantize_k_cache_paged(
+-                        kv_cache, page_table_1_flattened
+-                    )
++                    if self.dsa_kv_cache_store_mxfp4:
++                        # C4: dequantize the packed MXFP4 rows back to bf16
++                        # (nope + rope) for the bf16 sparse-prefill kernel.
++                        cache_k_nope, cache_k_rope = (
++                            forward_batch.token_to_kv_pool.get_mla_kv_buffer(
++                                layer, page_table_1_flattened
++                            )
++                        )
++                        kv_cache = _cat([cache_k_nope, cache_k_rope], dim=-1)
++                    else:
++                        kv_cache = dequantize_k_cache_paged(
++                            kv_cache, page_table_1_flattened
++                        )
+                 else:
+                     kv_cache = _cat([k, k_rope], dim=-1)
+ 
+@@ -2121,20 +2183,6 @@ class DeepseekSparseAttnBackend(
+                 page_table_1=page_table_1,
+                 sm_scale=layer.scaling,
+                 v_head_dim=layer.v_head_dim,
+-                topk_length=metadata.dsa_cache_seqlens_int32,
+-            )
+-        elif dsa_impl == "flashinfer_sparse_mla":
+-            if q_rope is not None:
+-                q_all = concat_mla_absorb_q_general(q_nope, q_rope)
+-            if topk_transform_method == TopkTransformMethod.RAGGED:
+-                page_table_1 = topk_indices
+-            return self._forward_flashinfer_sparse_mla(
+-                q_all=q_all,
+-                kv_cache=kv_cache,
+-                page_table_1=page_table_1,
+-                seq_lens=metadata.dsa_cache_seqlens_int32,
+-                sm_scale=layer.scaling,
+-                skip_softmax_threshold_scale_factor=envs.SGLANG_SKIP_SOFTMAX_PREFILL_THRESHOLD_SCALE_FACTOR.get(),
+             )
+         elif dsa_impl == "flashmla_kv":
+             if q_rope is not None:
+@@ -2278,18 +2326,6 @@ class DeepseekSparseAttnBackend(
+                 page_table_1=page_table_1,
+                 sm_scale=layer.scaling,
+                 v_head_dim=layer.v_head_dim,
+-                topk_length=metadata.dsa_cache_seqlens_int32,
+-            )
+-        elif self.dsa_decode_impl == "flashinfer_sparse_mla":
+-            if q_all is None:
+-                q_all = concat_mla_absorb_q_general(q_nope, q_rope)
+-            return self._forward_flashinfer_sparse_mla(
+-                q_all=q_all,
+-                kv_cache=kv_cache,
+-                page_table_1=page_table_1,
+-                seq_lens=metadata.dsa_cache_seqlens_int32,
+-                sm_scale=layer.scaling,
+-                skip_softmax_threshold_scale_factor=envs.SGLANG_SKIP_SOFTMAX_DECODE_THRESHOLD_SCALE_FACTOR.get(),
+             )
+         elif self.dsa_decode_impl == "flashmla_kv":
+             if q_rope is not None:
+@@ -2393,7 +2429,6 @@ class DeepseekSparseAttnBackend(
+         v_head_dim: int,
+         page_table_1: torch.Tensor,
+         sm_scale: float,
+-        topk_length: Optional[torch.Tensor] = None,
+     ) -> torch.Tensor:
+         from sgl_kernel.flash_mla import flash_mla_sparse_fwd
+ 
+@@ -2422,25 +2457,12 @@ class DeepseekSparseAttnBackend(
+         # indices shape must be (s_q, h_kv=1, topk), keep h_kv=1 unchanged
+         indices_input = page_table_1.unsqueeze(1)
+ 
+-        # topk_length is the per-row count of valid indices
+-        # (`dsa_cache_seqlens_int32` = seqlens clipped to `index_topk`). Rows
+-        # whose context is shorter than `index_topk` have their indices
+-        # tail-padded with -1; passing the valid length lets the kernel skip
+-        # the padded tail instead of scanning the full topk width. The output
+-        # is unchanged: the kernel masks -1 indices either way.
+-        if topk_length is not None and topk_length.shape[0] != num_tokens:
+-            # Metadata rows are expected to match q rows (the DP/CP padding
+-            # helpers keep them aligned); fall back to full-width compute if
+-            # they ever diverge.
+-            topk_length = None
+-
+         o, _, _ = flash_mla_sparse_fwd(
+             q=q_input,
+             kv=kv_cache,
+             indices=indices_input,
+             sm_scale=sm_scale,
+             d_v=v_head_dim,
+-            topk_length=topk_length,
+         )
+ 
+         # Trim output back to original num_heads if we padded
+@@ -2449,97 +2471,6 @@ class DeepseekSparseAttnBackend(
+ 
+         return o
+ 
+-    def q8kv8_born_fp8_q_eligible(
+-        self, forward_batch: ForwardBatch, num_heads: int
+-    ) -> bool:
+-        """True iff this batch's forward_extend is guaranteed to consume q via
+-        ``_forward_flashmla_sparse_q8kv8`` (born-fp8 q handshake precondition).
+-
+-        Must stay in lockstep with the forward_extend dispatch: a True here
+-        while dispatch takes any other branch would leak the NaN sentinel into
+-        a real attention kernel (loud NaNs, not silent corruption, but still a
+-        failed forward).
+-        """
+-        if self.dsa_prefill_impl != "flashmla_sparse_q8":
+-            return False
+-        # RAGGED routing requires exactly EXTEND (excludes decode/idle, MIXED,
+-        # target-verify and draft-extend, which use dsa_decode_impl anyway).
+-        if forward_batch.forward_mode != ForwardMode.EXTEND:
+-            return False
+-        # Per-batch dense fallback (il <= threshold) reads bf16 q directly.
+-        if self.use_mha:
+-            return False
+-        if self.hisparse_coordinator is not None:
+-            return False
+-        # TBO interleaves two micro-batches through one backend instance; the
+-        # single-slot stash handshake is not safe there.
+-        if self._q8kv8_born_q_tbo:
+-            return False
+-        if is_dsa_enable_prefill_cp():
+-            return False
+-        if (
+-            self.get_topk_transform_method(forward_batch.forward_mode)
+-            != TopkTransformMethod.RAGGED
+-        ):
+-            return False
+-        # Mirror the helper's head-padding compatibility check.
+-        if num_heads % 64 != 0 and 64 % num_heads != 0:
+-            return False
+-        return True
+-
+-    def q8kv8_acquire_born_q_buffer(
+-        self, num_tokens: int, num_heads: int, head_dim: int, device: torch.device
+-    ) -> torch.Tensor:
+-        """Padded fp8 q destination for the born-fp8 kernel (grow-only).
+-
+-        Pad rows [num_heads:pad_heads] are zeroed at allocation and never
+-        written afterwards (the fused kernel only writes the active heads),
+-        matching the _q8kv8_qpad_buf invariant the SM90 kernel relies on.
+-        """
+-        pad = 64
+-        padded_heads = num_heads if num_heads % pad == 0 else pad
+-        buf = self._q8kv8_born_q_buf
+-        if (
+-            buf is None
+-            or buf.shape[0] < num_tokens
+-            or buf.shape[1] != padded_heads
+-            or buf.shape[2] != head_dim
+-        ):
+-            buf = torch.zeros(
+-                (num_tokens, padded_heads, head_dim),
+-                dtype=torch.float8_e4m3fn,
+-                device=device,
+-            )
+-            self._q8kv8_born_q_buf = buf
+-        return buf[:num_tokens]
+-
+-    def q8kv8_stash_born_q(self, num_tokens: int, layer_id: int) -> None:
+-        if self._q8kv8_born_q_stash is not None:
+-            raise RuntimeError(
+-                "q8kv8 born-fp8 q stash was never consumed (previous stash "
+-                f"{self._q8kv8_born_q_stash}, new ({num_tokens}, {layer_id})): "
+-                "the eligibility predicate fired but forward_extend dispatched "
+-                "away from _forward_flashmla_sparse_q8kv8."
+-            )
+-        self._q8kv8_born_q_stash = (num_tokens, layer_id)
+-
+-    def q8kv8_born_q_sentinel(
+-        self, num_tokens: int, num_heads: int, v_head_dim: int, device: torch.device
+-    ) -> torch.Tensor:
+-        """NaN-poisoned bf16 stand-in for q_nope_out in born-fp8 mode.
+-
+-        Only its shape/dtype/device are ever legitimately used downstream; a
+-        NaN payload turns any accidental read into loud NaN output.
+-        """
+-        numel = num_tokens * num_heads * v_head_dim
+-        buf = self._q8kv8_born_q_sentinel
+-        if buf is None or buf.numel() < numel:
+-            buf = torch.full(
+-                (numel,), float("nan"), dtype=torch.bfloat16, device=device
+-            )
+-            self._q8kv8_born_q_sentinel = buf
+-        return buf[:numel].view(num_tokens, num_heads, v_head_dim)
+-
+     def _forward_flashmla_sparse_q8kv8(
+         self,
+         q_nope: torch.Tensor,
+@@ -2550,9 +2481,6 @@ class DeepseekSparseAttnBackend(
+         sm_scale: float,
+         paged_kv_cache: Optional[torch.Tensor] = None,
+         page_table_1_flattened: Optional[torch.Tensor] = None,
+-        layer_id: Optional[int] = None,
+-        kv_k: Optional[torch.Tensor] = None,
+-        kv_k_rope: Optional[torch.Tensor] = None,
+     ) -> torch.Tensor:
+         """Native FP8 (q8 x kv8) sparse-prefill attention (SM90 JIT kernel).
+ 
+@@ -2587,37 +2515,12 @@ class DeepseekSparseAttnBackend(
+         required_padding = 64
+         need_padding = num_heads % required_padding != 0
+ 
+-        # Born-fp8 fast path (SGLANG_ENABLE_DSA_Q8KV8_BORN_FP8_Q): the model's
+-        # q-prep already wrote the padded fp8 q (fused absorbed-bmm + concat +
+-        # cast); consume the stash instead of rebuilding it.  q_nope here is
+-        # the NaN sentinel (shape-only); q_rope's bf16 content is valid but
+-        # unused.
+-        born = self._q8kv8_born_q_stash
+-        if born is not None:
+-            self._q8kv8_born_q_stash = None
+-            born_tokens, born_layer_id = born
+-            if born_tokens != num_tokens or (
+-                layer_id is not None and born_layer_id != layer_id
+-            ):
+-                raise RuntimeError(
+-                    "q8kv8 born-fp8 q stash mismatch: stashed "
+-                    f"(num_tokens={born_tokens}, layer_id={born_layer_id}) but "
+-                    f"consuming (num_tokens={num_tokens}, layer_id={layer_id})."
+-                )
+-            q_fp8 = self._q8kv8_born_q_buf[:num_tokens]
+-            expected_heads = required_padding if need_padding else num_heads
+-            if q_fp8.shape[1] != expected_heads or q_fp8.shape[2] != head_dim:
+-                raise RuntimeError(
+-                    "q8kv8 born-fp8 q buffer shape mismatch: got "
+-                    f"{tuple(q_fp8.shape)}, expected (*, {expected_heads}, "
+-                    f"{head_dim})."
+-                )
+         # Build the fp8 q.  concat_and_cast_q_fp8_pad fuses the nope/rope
+         # concat with the bf16->fp8 cast in one Triton kernel (bit-exact vs
+         # concat + .to(fp8)); it requires power-of-two head/dim counts (a
+         # tl.arange constraint), so non-power-of-two head counts fall back to
+         # the generic concat + cast.
+-        elif need_padding:
++        if need_padding:
+             if required_padding % num_heads != 0:
+                 raise ValueError(
+                     f"num_heads={num_heads} cannot be padded to {required_padding}; "
+@@ -2661,84 +2564,20 @@ class DeepseekSparseAttnBackend(
+         # Mapping many slots onto one shared row would serialize the kernel's
+         # KV gather; distinct zero rows are value-identical (zero KV
+         # contributes nothing to the softmax-weighted sum) at full speed.
+-        #
+-        # The destination is a persistent grow-only buffer instead of a fresh
+-        # torch.zeros: rows [0, num_kv_tokens) are fully overwritten every
+-        # call (gather kernel / cast-copy), so only the pad rows
+-        # [num_kv_tokens, num_kv_tokens + topk) - exactly the rows the SM90
+-        # kernel's -1 clamp (pad_base + slot) can read - need zeroing, and
+-        # they need it EVERY call because a previous, larger call may have
+-        # left real KV data there.  The gather kernel fuses the pad-row
+-        # zeroing; the bf16 path zeroes the tail explicitly.
+         topk = page_table_1.shape[-1]
+-        if paged_kv_cache is not None:
+-            num_kv_tokens = page_table_1_flattened.shape[0]
+-        elif kv_k is not None:
+-            num_kv_tokens = kv_k.shape[0]
+-        else:
+-            num_kv_tokens = kv_bf16.shape[0]
+-        total_kv_rows = num_kv_tokens + topk
+-        kv_buf = self._q8kv8_kv_buf
+-        if kv_buf is None or kv_buf.shape[0] < total_kv_rows:
+-            kv_buf = torch.empty(
+-                (total_kv_rows, head_dim),
+-                dtype=torch.float8_e4m3fn,
+-                device=dev,
+-            )
+-            self._q8kv8_kv_buf = kv_buf
+         if paged_kv_cache is not None:
+             kv_padded = gather_dequant_requant_fp8_paged(
+                 paged_kv_cache,
+                 page_table_1_flattened,
+                 extra_rows=topk,
+-                out=kv_buf[:total_kv_rows],
+-            ).view(-1, 1, head_dim)
+-        elif kv_k is not None:
+-            # Fused non-prefix KV prep (SGLANG_ENABLE_DSA_Q8KV8_KV_CAT_FUSION):
+-            # cast-concat k/k_rope straight into the fp8 buffer + zero the pad
+-            # band in ONE kernel — the bf16 _cat materialization, the copy_
+-            # cast and the zero_ tail all disappear.  Same store-cast as the
+-            # gather kernel (bit-identical bytes).
+-            kv_padded = concat_cast_kv_fp8_pad(
+-                kv_buf[:total_kv_rows], kv_k, kv_k_rope, num_kv_tokens
+             ).view(-1, 1, head_dim)
+         else:
+-            kv_padded = kv_buf[:total_kv_rows]
+-            # bf16 -> fp8 cast copy, same op as the previous fresh-buffer
+-            # path (bit-identical bytes).
+-            kv_padded[:num_kv_tokens].copy_(kv_bf16.view(num_kv_tokens, head_dim))
+-            kv_padded[num_kv_tokens:].zero_()
+-            kv_padded = kv_padded.view(-1, 1, head_dim)
+-
+-        # Per-row valid-topk count = last non-pad position + 1.  Bit-exact
+-        # vs topk_length=None: the skipped tail blocks contain only -1 pads
+-        # (masked to zero contribution today), and -1 entries inside the
+-        # consumed range still take the kernel's clamp+mask path.  The
+-        # backscan's cost is proportional to the trailing pad run, so rows
+-        # with a full topk (all rows at long context) pay ~one block read.
+-        topk_length = None
+-        if self._q8kv8_topk_length_enabled:
+-            topk_length = q8kv8_topk_length_from_indices(page_table_1)
+-
+-        # Persistent kernel-output buffers (out / max_logits / lse): the
+-        # wrapper otherwise torch.empty's all three per layer-call.  The
+-        # kernel fully overwrites the active [:s_q] rows and everything runs
+-        # on one stream, so reuse is safe — same argument as _q8kv8_qpad_buf.
+-        s_q, pad_heads = q_fp8.shape[0], q_fp8.shape[1]
+-        out_bufs = self._q8kv8_out_bufs
+-        if (
+-            out_bufs is None
+-            or out_bufs[0].shape[0] < s_q
+-            or out_bufs[0].shape[1] != pad_heads
+-        ):
+-            out_bufs = (
+-                torch.empty(
+-                    s_q, pad_heads, v_head_dim, dtype=torch.bfloat16, device=dev
+-                ),
+-                torch.empty(s_q, pad_heads, dtype=torch.float32, device=dev),
+-                torch.empty(s_q, pad_heads, dtype=torch.float32, device=dev),
++            kv_padded = kv_bf16.new_zeros(
++                (kv_bf16.shape[0] + topk, *kv_bf16.shape[1:]),
++                dtype=torch.float8_e4m3fn,
+             )
+-            self._q8kv8_out_bufs = out_bufs
++            kv_padded[: kv_bf16.shape[0]].copy_(kv_bf16)
++            kv_padded = kv_padded.view(-1, 1, head_dim)
+ 
+         o, _, _ = sparse_mla_q8kv8_prefill_fwd(
+             q=q_fp8,
+@@ -2749,10 +2588,7 @@ class DeepseekSparseAttnBackend(
+             kv_scale=identity_scale,
+             d_v=v_head_dim,
+             attn_sink=None,
+-            topk_length=topk_length,
+-            out=out_bufs[0][:s_q],
+-            max_logits=out_bufs[1][:s_q],
+-            lse=out_bufs[2][:s_q],
++            topk_length=None,
+         )
+ 
+         # Trim the output back to the original head count if we padded.
+@@ -2760,35 +2596,6 @@ class DeepseekSparseAttnBackend(
+             o = o[:, :num_heads, :]
+         return o
+ 
+-    def _forward_flashinfer_sparse_mla(
+-        self,
+-        q_all: torch.Tensor,
+-        kv_cache: torch.Tensor,
+-        page_table_1: torch.Tensor,
+-        seq_lens: torch.Tensor,
+-        sm_scale: float,
+-        skip_softmax_threshold_scale_factor: float | None,
+-    ) -> torch.Tensor:
+-        from sglang.kernels.ops.attention.flash_mla_sm120 import (
+-            flashinfer_sparse_mla_forward,
+-        )
+-
+-        assert self.workspace_buffer is not None
+-        return flashinfer_sparse_mla_forward(
+-            q=q_all,
+-            kv_cache=kv_cache,
+-            indices=page_table_1,
+-            seq_lens=seq_lens,
+-            workspace_buffer=self.workspace_buffer,
+-            page_size=self.real_page_size,
+-            kv_cache_dim=self.kv_cache_dim,
+-            qk_nope_head_dim=self.qk_nope_head_dim,
+-            kv_lora_rank=self.kv_lora_rank,
+-            qk_rope_head_dim=self.qk_rope_head_dim,
+-            sm_scale=sm_scale,
+-            skip_softmax_threshold_scale_factor=skip_softmax_threshold_scale_factor,
+-        )
+-
+     def _forward_flashmla_kv(
+         self,
+         q_all: torch.Tensor,
+@@ -2820,7 +2627,7 @@ class DeepseekSparseAttnBackend(
+         kv_cache = kv_cache.view(-1, self.real_page_size, 1, self.kv_cache_dim)
+         assert self.real_page_size == 64, "only page size 64 is supported"
+ 
+-        if not self.dsa_kv_cache_store_fp8:
++        if not self.dsa_kv_cache_store_quantized:
+             # inefficiently quantize the whole cache
+             kv_cache = quantize_k_cache(kv_cache)
+ 
+@@ -3226,15 +3033,6 @@ class DeepseekSparseAttnBackend(
+         batch_size = page_table_1.shape[0]
+         _, num_heads, head_dim = q_all.shape
+ 
+-        self._multi_ctas_kv_counter_buffer = (
+-            grow_multi_ctas_kv_counter_buffer_if_needed(
+-                self._multi_ctas_kv_counter_buffer,
+-                torch.device(self.device),
+-                self.num_q_heads,
+-                batch_size,
+-            )
+-        )
+-
+         q = q_all.view(batch_size, 1, num_heads, head_dim)
+         kv = kv_cache.view(-1, 1, self.real_page_size, self.kv_cache_dim)
+         block_tables = page_table_1.unsqueeze(1)
+@@ -3263,7 +3061,6 @@ class DeepseekSparseAttnBackend(
+             bmm1_scale=bmm1_scale,
+             backend="trtllm-gen",
+             skip_softmax_threshold_scale_factor=envs.SGLANG_SKIP_SOFTMAX_DECODE_THRESHOLD_SCALE_FACTOR.get(),
+-            multi_ctas_kv_counter_buffer=self._multi_ctas_kv_counter_buffer,
+         )
+ 
+         return out
+@@ -3337,7 +3134,7 @@ class DeepseekSparseAttnBackend(
+ 
+         # Set MLA implementation only if not using MHA
+         if not self.use_mha and self.enable_auto_select_prefill_impl:
+-            if self.dsa_kv_cache_store_fp8:
++            if self.dsa_kv_cache_store_quantized:
+                 if (
+                     is_blackwell()
+                     and forward_batch is not None
+@@ -3363,7 +3160,7 @@ class DeepseekSparseAttnBackend(
+         """
+         if (
+             # disable for MTP
+-            self.dsa_kv_cache_store_fp8
++            self.dsa_kv_cache_store_quantized
+             # flashmla_sparse_q8 shares flashmla_sparse's RAGGED prefill routing — the q8
+             # dispatch lives inside the RAGGED branch of forward_extend; without this the
+             # transform is PAGED, the q8 path is skipped, and the bf16 kernel crashes on
+@@ -3408,6 +3205,7 @@ class DeepseekSparseAttnBackend(
+             num_heads_q=num_heads_q,
+             is_fp8_kvcache=True,
+             topk=self.dsa_index_topk,
++            is_mxfp4_kvcache=self.dsa_kv_cache_store_mxfp4,
+         )
+ 
+         return DSAFlashMLAMetadata(
+diff --git a/python/sglang/srt/layers/attention/nsa/page_table.py b/python/sglang/srt/layers/attention/nsa/page_table.py
+new file mode 100644
+index 0000000000..d90485c5a6
+--- /dev/null
++++ b/python/sglang/srt/layers/attention/nsa/page_table.py
+@@ -0,0 +1,233 @@
++"""Triton-based gather kernels for building page/block tables for NSA attention."""
++
++from __future__ import annotations
++
++import torch
++import triton
++import triton.language as tl
++
++
++@triton.jit
++def _gather_page_table_kernel(
++    req_to_token_ptr,
++    req_pool_indices_ptr,
++    output_ptr,
++    req_to_token_stride_0: tl.constexpr,
++    req_to_token_stride_1: tl.constexpr,
++    req_pool_indices_stride: tl.constexpr,
++    output_stride_0: tl.constexpr,
++    output_stride_1: tl.constexpr,
++    max_len,
++    REPEATS: tl.constexpr,
++    BLOCK_SIZE: tl.constexpr,
++):
++    """Triton kernel: gather token slots for one request into output rows.
++
++    Grid is (num_source_rows, cdiv(max_len, BLOCK_SIZE)). Each program handles
++    one request row (program_id(0)) and one column block (program_id(1)):
++    it resolves the request's pool index, loads that request's token slots from
++    ``req_to_token``, and writes them to ``REPEATS`` consecutive output rows
++    (each source row expands to ``REPEATS`` output rows for speculative decoding).
++
++    Args:
++        req_to_token_ptr: Base pointer to the [num_reqs, max_tokens] token table.
++        req_pool_indices_ptr: Pointer to the per-source-row request pool indices.
++        output_ptr: Base pointer to the output token table.
++        req_to_token_stride_0/1: Row/column strides of ``req_to_token``.
++        req_pool_indices_stride: Stride of the ``req_pool_indices`` array.
++        output_stride_0/1: Row/column strides of ``output``.
++        max_len: Number of token columns to copy per row (bounds mask).
++        REPEATS: Number of output rows produced per source row (compile-time).
++        BLOCK_SIZE: Column block size processed per program (compile-time).
++    """
++    source_row = tl.program_id(0)
++    req_idx = tl.load(
++        req_pool_indices_ptr + source_row * req_pool_indices_stride
++    )
++
++    cols = tl.program_id(1) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
++    mask = cols < max_len
++    values = tl.load(
++        req_to_token_ptr
++        + req_idx * req_to_token_stride_0
++        + cols * req_to_token_stride_1,
++        mask=mask,
++    )
++    for repeat_idx in tl.static_range(REPEATS):
++        output_row = source_row * REPEATS + repeat_idx
++        tl.store(
++            output_ptr + output_row * output_stride_0 + cols * output_stride_1,
++            values,
++            mask=mask,
++        )
++
++
++@triton.jit
++def _gather_block_table_kernel(
++    req_to_token_ptr,
++    req_pool_indices_ptr,
++    output_ptr,
++    req_to_token_stride_0: tl.constexpr,
++    req_to_token_stride_1: tl.constexpr,
++    req_pool_indices_stride: tl.constexpr,
++    output_stride_0: tl.constexpr,
++    output_stride_1: tl.constexpr,
++    num_blocks,
++    REPEATS: tl.constexpr,
++    PAGE_SIZE: tl.constexpr,
++    BLOCK_SIZE: tl.constexpr,
++):
++    """Triton kernel: gather page IDs for one request into output rows.
++
++    Grid is (num_source_rows, cdiv(num_blocks, BLOCK_SIZE)). Each program handles
++    one request row (program_id(0)) and one block chunk (program_id(1)): it loads
++    the token slot at the start of each page (``blocks * PAGE_SIZE``), converts it
++    to a page ID via integer division by ``PAGE_SIZE``, and writes the page IDs to
++    ``REPEATS`` consecutive output rows.
++
++    Args:
++        req_to_token_ptr: Base pointer to the [num_reqs, max_tokens] token table.
++        req_pool_indices_ptr: Pointer to the per-source-row request pool indices.
++        output_ptr: Base pointer to the output block (page) table.
++        req_to_token_stride_0/1: Row/column strides of ``req_to_token``.
++        req_pool_indices_stride: Stride of the ``req_pool_indices`` array.
++        output_stride_0/1: Row/column strides of ``output``.
++        num_blocks: Number of pages/blocks to emit per row (bounds mask).
++        REPEATS: Number of output rows produced per source row (compile-time).
++        PAGE_SIZE: Number of tokens per page (compile-time).
++        BLOCK_SIZE: Number of blocks processed per program (compile-time).
++    """
++    source_row = tl.program_id(0)
++    req_idx = tl.load(
++        req_pool_indices_ptr + source_row * req_pool_indices_stride
++    )
++
++    blocks = tl.program_id(1) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
++    mask = blocks < num_blocks
++    token_cols = blocks * PAGE_SIZE
++    token_slots = tl.load(
++        req_to_token_ptr
++        + req_idx * req_to_token_stride_0
++        + token_cols * req_to_token_stride_1,
++        mask=mask,
++    )
++    page_ids = token_slots // PAGE_SIZE
++    for repeat_idx in tl.static_range(REPEATS):
++        output_row = source_row * REPEATS + repeat_idx
++        tl.store(
++            output_ptr + output_row * output_stride_0 + blocks * output_stride_1,
++            page_ids,
++            mask=mask,
++        )
++
++
++def gather_page_table_into(
++    req_to_token: torch.Tensor,
++    req_pool_indices: torch.Tensor,
++    output: torch.Tensor,
++    max_len: int,
++    repeats: int = 1,
++) -> torch.Tensor:
++    """Gather request rows directly into an existing token-granularity table.
++
++    For each request in ``req_pool_indices``, copies its first ``max_len`` token
++    slots from ``req_to_token`` into ``output``. Each source row is expanded into
++    ``repeats`` consecutive output rows (used by speculative decoding). The write
++    happens in place; a view sized to the populated region is returned.
++
++    Args:
++        req_to_token: [num_reqs, max_tokens] int32 token table.
++        req_pool_indices: 1-D int32/int64 request pool indices to gather.
++        output: Pre-allocated int32 output table to write into.
++        max_len: Number of token columns to copy per row.
++        repeats: Output rows produced per source row (default 1).
++
++    Returns:
++        View of ``output`` shaped [num_source_rows * repeats, max_len].
++    """
++    num_source_rows = req_pool_indices.shape[0]
++    num_output_rows = num_source_rows * repeats
++    assert req_to_token.dtype == output.dtype == torch.int32
++    assert req_pool_indices.dtype in (torch.int32, torch.int64)
++    assert repeats > 0 and max_len >= 0
++    assert output.shape[0] >= num_output_rows and output.shape[1] >= max_len
++
++    if num_output_rows == 0 or max_len == 0:
++        return output[:num_output_rows, :max_len]
++
++    block_size = 4096
++    grid = (num_source_rows, triton.cdiv(max_len, block_size))
++    _gather_page_table_kernel[grid](
++        req_to_token,
++        req_pool_indices,
++        output,
++        req_to_token.stride(0),
++        req_to_token.stride(1),
++        req_pool_indices.stride(0),
++        output.stride(0),
++        output.stride(1),
++        max_len,
++        REPEATS=repeats,
++        BLOCK_SIZE=block_size,
++        num_warps=8,
++    )
++    return output[:num_output_rows, :max_len]
++
++
++def gather_block_table_into(
++    req_to_token: torch.Tensor,
++    req_pool_indices: torch.Tensor,
++    output: torch.Tensor,
++    max_len: int,
++    page_size: int,
++    repeats: int = 1,
++) -> torch.Tensor:
++    """Gather page IDs directly into an existing page-granularity table.
++
++    For each request in ``req_pool_indices``, derives the page ID of each page by
++    reading the token slot at the page boundary and dividing by ``page_size``,
++    writing ``cdiv(max_len, page_size)`` page IDs into ``output``. Each source row
++    expands into ``repeats`` consecutive output rows. Writes in place and returns
++    a view sized to the populated region.
++
++    Args:
++        req_to_token: [num_reqs, max_tokens] int32 token table.
++        req_pool_indices: 1-D int32/int64 request pool indices to gather.
++        output: Pre-allocated int32 output block table to write into.
++        max_len: Max token length used to compute the number of pages.
++        page_size: Number of tokens per page (must be > 1).
++        repeats: Output rows produced per source row (default 1).
++
++    Returns:
++        View of ``output`` shaped [num_source_rows * repeats, num_blocks].
++    """
++    assert page_size > 1
++    num_source_rows = req_pool_indices.shape[0]
++    num_output_rows = num_source_rows * repeats
++    num_blocks = triton.cdiv(max_len, page_size)
++    assert req_to_token.dtype == output.dtype == torch.int32
++    assert req_pool_indices.dtype in (torch.int32, torch.int64)
++    assert repeats > 0 and max_len >= 0
++    assert output.shape[0] >= num_output_rows and output.shape[1] >= num_blocks
++
++    if num_output_rows == 0 or num_blocks == 0:
++        return output[:num_output_rows, :num_blocks]
++
++    block_size = 256
++    grid = (num_source_rows, triton.cdiv(num_blocks, block_size))
++    _gather_block_table_kernel[grid](
++        req_to_token,
++        req_pool_indices,
++        output,
++        req_to_token.stride(0),
++        req_to_token.stride(1),
++        req_pool_indices.stride(0),
++        output.stride(0),
++        output.stride(1),
++        num_blocks,
++        REPEATS=repeats,
++        PAGE_SIZE=page_size,
++        BLOCK_SIZE=block_size,
++        num_warps=4,
++    )
++    return output[:num_output_rows, :num_blocks]
+diff --git a/python/sglang/srt/layers/attention/nsa/topk_stable.py b/python/sglang/srt/layers/attention/nsa/topk_stable.py
+new file mode 100644
+index 0000000000..8da6416a64
+--- /dev/null
++++ b/python/sglang/srt/layers/attention/nsa/topk_stable.py
+@@ -0,0 +1,68 @@
++"""NSA TopK helpers: env-based impl selection and stable index transforms."""
++
++from __future__ import annotations
++
++from typing import Optional
++
++import torch
++
++from sglang.kernels.jit.topk_stable import TOPK_STABLE_MAX_SEQ_LEN
++from sglang.srt.environ import envs
++
++
++def get_nsa_topk_impl() -> str:
++    """Return the active TopK implementation name ('cuda' or 'cuda_stable')."""
++    value = (envs.SGLANG_NSA_TOPK_IMPL.get() or "cuda").strip().lower()
++    if value not in {"cuda", "cuda_stable"}:
++        raise ValueError(
++            f"Invalid SGLANG_NSA_TOPK_IMPL={value!r}, expected one of {{'cuda', 'cuda_stable'}}"
++        )
++    return value
++
++
++def expand_req_ids(cu_seqlens_q: torch.Tensor, b_rows: int) -> torch.Tensor:
++    """Map each query row to its request index via cumulative sequence lengths."""
++    row_ids = torch.arange(b_rows, device=cu_seqlens_q.device, dtype=cu_seqlens_q.dtype)
++    return torch.searchsorted(cu_seqlens_q[1:], row_ids, right=True)
++
++
++def transform_index_page_table_decode_stable(
++    page_table: torch.Tensor,
++    topk_indices: torch.Tensor,
++    cu_seqlens_q: torch.Tensor,
++) -> torch.Tensor:
++    """Transform TopK token indices to page table indices for paged KV cache."""
++    req_ids = expand_req_ids(cu_seqlens_q.to(torch.int32), topk_indices.size(0)).to(
++        torch.int64
++    )
++    src_rows = page_table.index_select(0, req_ids)
++    max_col = src_rows.size(1) - 1
++    valid_mask = (topk_indices >= 0) & (topk_indices <= max_col)
++    safe_indices = topk_indices.clamp(min=0, max=max_col).to(torch.int64)
++    result = torch.gather(src_rows, dim=1, index=safe_indices)
++    return result.masked_fill(~valid_mask, -1).to(torch.int32)
++
++
++def transform_index_ragged_stable(
++    topk_indices: torch.Tensor,
++    topk_indices_offset: Optional[torch.Tensor],
++) -> torch.Tensor:
++    """Apply ragged offset to TopK indices, preserving -1 padding."""
++    if topk_indices_offset is None:
++        return topk_indices.to(torch.int32)
++
++    if (
++        envs.SGLANG_OPT_USE_FUSED_RAGGED_INDEX_TRANSFORM.get()
++        and topk_indices.is_cuda
++        and topk_indices.dtype == torch.int32
++    ):
++        from sglang.kernels.jit.ragged_index_transform import (
++            transform_index_ragged_stable as fused_transform,
++        )
++
++        return fused_transform(topk_indices, topk_indices_offset)
++
++    mask = topk_indices != -1
++    return torch.where(mask, topk_indices + topk_indices_offset.unsqueeze(1), topk_indices).to(
++        torch.int32
++    )
+diff --git a/python/sglang/srt/layers/attention/trtllm_mla_backend.py b/python/sglang/srt/layers/attention/trtllm_mla_backend.py
+index 2fbafa3e5a..30a7ef6268 100755
+--- a/python/sglang/srt/layers/attention/trtllm_mla_backend.py
++++ b/python/sglang/srt/layers/attention/trtllm_mla_backend.py
+@@ -1491,7 +1491,7 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
+ 
+             return result
+         else:
+-            out = torch.empty(
++            out = torch.zeros(
+                 q.shape[0],
+                 q.shape[1],
+                 v.shape[2],
+diff --git a/python/sglang/srt/model_executor/forward_batch_info.py b/python/sglang/srt/model_executor/forward_batch_info.py
+index a83c090b73..aa4d0f352b 100644
+--- a/python/sglang/srt/model_executor/forward_batch_info.py
++++ b/python/sglang/srt/model_executor/forward_batch_info.py
+@@ -702,6 +702,10 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
+         if skip_attn_backend_init:
+             self.mark_forward_metadata_ready()
+ 
++    # For NSA/DSA topk_indices reuse across forward calls (e.g., EAGLE draft)
++    topk_indices: Optional[torch.Tensor] = None
++    reuse_mtp_topk_indices: Optional[bool] = False
++
+     @classmethod
+     def init_new(
+         cls,
+diff --git a/python/sglang/srt/models/deepseek_common/attention_forward_methods/forward_mha.py b/python/sglang/srt/models/deepseek_common/attention_forward_methods/forward_mha.py
+index 19b4805c17..f4beea222c 100644
+--- a/python/sglang/srt/models/deepseek_common/attention_forward_methods/forward_mha.py
++++ b/python/sglang/srt/models/deepseek_common/attention_forward_methods/forward_mha.py
+@@ -415,10 +415,18 @@ class DeepseekMHAForwardMixin:
+         if has_extend_prefix:
+             attn_output, lse = attn_output
+             forward_batch.set_attn_attend_prefix_cache(True)
+-            attn_output = self._chunked_prefix_attn_mha(
+-                q=q,
+-                accum_output=attn_output,
+-                accum_lse=lse,
++
++            # Fix: DP/attn_tp padding tokens (from ceil_align in
++            # prepare_mlp_sync_batch) sit beyond the real extend tokens.
++            # The attention kernel only writes valid positions via
++            # cum_seq_lens_q, leaving padding positions with LSE = -inf.
++            # merge_state_v2(-inf, -inf) => NaN ((-inf) - (-inf) = NaN).
++            # Slice to valid tokens only so merge never sees padding LSE.
++            valid_tokens = sum(forward_batch.extend_seq_lens_cpu)
++            attn_output[:valid_tokens] = self._chunked_prefix_attn_mha(
++                q=q[:valid_tokens],
++                accum_output=attn_output[:valid_tokens],
++                accum_lse=lse[:valid_tokens],
+                 forward_batch=forward_batch,
+             )
+ 
+diff --git a/python/sglang/srt/models/deepseek_common/attention_forward_methods/forward_mla.py b/python/sglang/srt/models/deepseek_common/attention_forward_methods/forward_mla.py
+index 49b4958805..afbfcf3a17 100644
+--- a/python/sglang/srt/models/deepseek_common/attention_forward_methods/forward_mla.py
++++ b/python/sglang/srt/models/deepseek_common/attention_forward_methods/forward_mla.py
+@@ -454,6 +454,36 @@ class DeepseekMLAForwardMixin:
+                             self.kv_a_layernorm.weight,
+                             self.kv_a_layernorm.variance_epsilon,
+                         )
++                    elif (
++                        self.use_fused_qkv_norm_quant
++                        and q.is_cuda
++                        and q.dtype == torch.bfloat16
++                        and k_nope.dtype == torch.bfloat16
++                        and self.q_a_layernorm.weight.dtype == torch.bfloat16
++                        and self.kv_a_layernorm.weight.dtype == torch.bfloat16
++                        and q.stride(-1) == 1
++                        and k_nope.stride(-1) == 1
++                        and q.shape[-1] % 128 == 0
++                        and k_nope.shape[-1] % 16 == 0
++                    ):
++                        from sglang.kernels.jit.qkv_norm_quant import (
++                            fused_qkv_norm_quant,
++                        )
++
++                        q_norm, q_fp8, q_scale, k_nope = fused_qkv_norm_quant(
++                            q,
++                            self.q_a_layernorm.weight,
++                            self.q_a_layernorm.variance_epsilon,
++                            k_nope,
++                            self.kv_a_layernorm.weight,
++                            self.kv_a_layernorm.variance_epsilon,
++                            group_size=128,
++                            scale_ue8m0=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
++                            write_q_norm=self.use_dsa,
++                        )
++                        if self.use_dsa:
++                            q_lora = q_norm
++                        q = (q_fp8, q_scale)
+                     else:
+                         q = self.q_a_layernorm(q)
+                         k_nope = self.kv_a_layernorm(k_nope)

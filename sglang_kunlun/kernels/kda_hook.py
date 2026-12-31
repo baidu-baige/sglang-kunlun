@@ -1,3 +1,5 @@
+# Copyright 2026 Baidu, Inc.
+# Licensed under the Apache License, Version 2.0.
 """Kunlun replacements for the KDA / Mamba causal depthwise conv helpers.
 
 34 of GLM-5-Next's 45 layers are KDA linear attention, and every one of them
@@ -16,30 +18,24 @@ so the view is un-transposed here instead of being made contiguous.
 
 import math
 import os
-from typing import List, Optional, Tuple, Union
+from typing import Callable, Dict, List, Optional, Tuple, Union
 
+import importlib
+import inspect
+import logging
+
+import time
 import torch
 
 import kunlun_ops
 import xspeedgate_ops  # noqa: F401  -- registers torch.ops.xspeedgate_ops.*
 
-from sglang_kunlun.kernels.kernel_ops import register_jit_op
+from sglang_kunlun.kernels import kernel_ops as _kernel_ops
+from sglang_kunlun.kernels.kernel_ops import register_jit_op  # noqa: F401
 
 # Escape hatch for A/B-ing the xspeedgate op paths below against the torch
 # ports that preceded them. Set to 1 to force every hook back to torch.
 _FORCE_TORCH = os.environ.get("SGLANG_KUNLUN_KDA_TORCH", "0") == "1"
-# Narrower A/B: force ONLY the KDA recurrent decode step (the batched xspeedgate
-# fused_sigmoid_gating_delta_rule_update op) back to torch, keeping prefill fast.
-_FORCE_TORCH_DECODE = os.environ.get("SGLANG_KDA_DECODE_TORCH", "0") == "1"
-# Zero the op output rows of CUDA-graph padding decode tokens (slot == -1); on by
-# default. Set SGLANG_KDA_PAD_GUARD=0 to see the raw op output for localization.
-_PAD_GUARD = os.environ.get("SGLANG_KDA_PAD_GUARD", "1") == "1"
-# Route KDA decode to the KDA-dedicated op
-# xspeedgate_ops.fused_recurrent_kda_packed_decode (the one vLLM-Kunlun/kimi-k3
-# uses) instead of the generic fused_sigmoid_gating_delta_rule_update. ON by
-# default (accuracy on par with generic+guard, handles cuda-graph padding itself).
-# Set SGLANG_KDA_NATIVE_PACKED=0 to fall back to the generic op + padding guard.
-_NATIVE_PACKED = os.environ.get("SGLANG_KDA_NATIVE_PACKED", "1") == "1"
 
 # Upstream passes exactly this as ``scale`` into ``kda_gate_chunk_cumsum``
 # (kda.py:1114); the xspeedgate op folds the same 1/ln(2) in internally, so the
@@ -53,19 +49,307 @@ _RECURRENT_MODULE = "sglang.kernels.ops.attention.fla.fused_sigmoid_gating_recur
 _RECURRENT_MODULE_PACKED = "sglang.kernels.ops.attention.fla.fused_recurrent"
 _NORM_GATE_MODULE = "sglang.kernels.ops.attention.fla.fused_norm_gate"
 
-# kimi_delta_attention emits one intermediate-state row per this many tokens.
-# Fixed by the op, and it has to match sglang's mamba_cache_chunk_size for the
-# radix track path to index the right rows.
-_KDA_STATE_BLOCK = 64
 
 
-def _mamba_cache_chunk_size() -> int:
-    from sglang.srt.runtime_context import mamba_cache_chunk_size
+# ---------------------------------------------------------------------------
+# A/B plumbing: per-op gate + fallback chain + shadow equivalence check.
+#
+# Every replacement registers through _kda_op instead of register_jit_op: it
+# captures whatever was registered before it (the installed kernel_ops torch
+# ports) -- or the pristine upstream symbol for keys kernel_ops does not cover
+# -- so each op can be ablated or verified independently via env vars:
+#   SGLANG_KUNLUN_KDA_OFF=chunk_kda_fwd,l2norm_fwd   those ops fall back per call
+#   SGLANG_KUNLUN_KDA_DISABLE_ALL=1                  everything falls back
+#   SGLANG_KUNLUN_KDA_SHADOW=kda_gate_chunk_cumsum   run new+old, log, return old
+#   SGLANG_KUNLUN_KDA_DUMP_DIR=/abs/dir              save the first comparisons
+# Shadow runs the new impl first, restores any in-place state it touched, then
+# runs the fallback, logs cos/max-abs-diff per output, and returns the
+# fallback result so a shadow serve is numerically identical to baseline.
+# ---------------------------------------------------------------------------
+logger = logging.getLogger("sglang_kunlun.kda_hook")
 
-    return mamba_cache_chunk_size()
+_FALLBACKS: Dict[str, Optional[Callable]] = {}
+_ORIGINALS: Dict[str, Optional[Callable]] = {}
+
+def _env_csv(env_key: str) -> set:
+    """Parse a comma-separated environment variable into a set."""
+    return {s for s in os.environ.get(env_key, "").split(",") if s}
 
 
-@register_jit_op(_NORM_GATE_MODULE, "layer_norm_gated_fwd")
+_KDA_OFF = _env_csv("SGLANG_KUNLUN_KDA_OFF")
+if "all" in _KDA_OFF or os.environ.get("SGLANG_KUNLUN_KDA_DISABLE_ALL") == "1":
+    _KDA_OFF = None  # sentinel: every op falls back
+_KDA_SHADOW = _env_csv("SGLANG_KUNLUN_KDA_SHADOW")
+_KDA_EARLY_EXIT = _env_csv("SGLANG_KUNLUN_KDA_EARLY_EXIT")
+_KDA_DUMP_DIR = os.environ.get("SGLANG_KUNLUN_KDA_DUMP_DIR")
+
+# KDA 算子 dtype 覆盖："" = 跟随模型（默认）；"bf16" = 走 XFA 的 <bfloat16,float,...>
+# 实例化（q/k/v/g/beta 转 bf16，state 用 fp32）；"fp16" = 显式 fp16。
+# 背景：fp16 实例化在部分输入下会算出 NaN（见 KDA-fp16-crash-review），
+# 在 fp16 路径修好之前发版走 bf16 绕行。不设该变量时本文件行为与改动前逐字一致。
+_FORCE_DTYPE = os.environ.get("SGLANG_KUNLUN_KDA_FORCE_DTYPE", "").strip().lower()
+
+# shape tracing for perf debugging: log the first N calls per op
+_SHAPE_LOG_N = int(os.environ.get("SGLANG_KUNLUN_KDA_SHAPE_LOG") or 0)
+_SHAPE_SEEN: dict = {}
+
+# Whether the conv kernel applies the activation itself.  The binding only maps
+# the literal "SWISH" (anything else, including the lower-case "silu" this file
+# used to pass, silently lands on LINEAR), so the fused path needs that exact
+# spelling.  "swish" (default) drops the standalone silu kernel and the
+# out-of-place materialization it needs on the transposed buffer; "none" keeps
+# the old "conv + torch silu" pair for A/B and debugging.
+_CONV_ACT = os.environ.get("SGLANG_KUNLUN_KDA_CONV_ACT", "swish").strip().lower()
+_CONV_ACT_ARG = "SWISH" if _CONV_ACT in ("swish", "silu") else None
+
+# in-vivo wall-time accounting per op (includes any host sync inside calls);
+# one WARNING summary line per op every _TIMING_EVERY calls
+_TIMING: dict = {}
+_TIMING_EVERY = 20
+_TIMING_LOG = bool(os.environ.get("SGLANG_KUNLUN_KDA_TIMING"))
+
+
+def _log_shapes(name: str, args: tuple, kwargs: dict):
+    """Log native-op call signatures when shape tracing is enabled."""
+    n = _SHAPE_SEEN.get(name, 0)
+    if n >= _SHAPE_LOG_N:
+        return
+    _SHAPE_SEEN[name] = n + 1
+    try:
+        a = [f"{tuple(t.shape)}/{str(t.dtype).replace('torch.', '')}"
+             f"/s{t.stride()}" if torch.is_tensor(t) else repr(t) for t in args]
+        k = [f"{key}={tuple(v.shape)}/{str(v.dtype).replace('torch.', '')}"
+             if torch.is_tensor(v) else f"{key}={v!r}" for key, v in kwargs.items()]
+        logger.warning("kda_hook shapes[%s] #%d args=(%s) kwargs=(%s)",
+                       name, n, ", ".join(a), ", ".join(k))
+        dump_dir = os.environ.get("SGLANG_KUNLUN_KDA_DUMP_DIR", "")
+        if dump_dir:
+            os.makedirs(dump_dir, exist_ok=True)
+            cpu_args = tuple(t.cpu() if torch.is_tensor(t) else t for t in args)
+            cpu_kw = {k: (v.cpu() if torch.is_tensor(v) else v)
+                      for k, v in kwargs.items()}
+            dev = next((str(t.device) for t in args if torch.is_tensor(t)), "cpu")
+            torch.save({"name": name, "args": cpu_args, "kwargs": cpu_kw,
+                        "device": dev},
+                       os.path.join(dump_dir,
+                                    f"in_{name}_{os.getpid()}_{n}.pt"))
+    except Exception as exc:
+        logger.warning("kda_hook shapes[%s] log failed: %s", name, exc)
+
+
+# (state tensor kwarg, index kwarg) holding in-place updates that a shadow
+# comparison must snapshot / restore; None index = clone the whole tensor.
+_SHADOW_STATE: Dict[str, Tuple[Optional[str], Optional[str]]] = {
+    "chunk_kda_fwd": ("initial_state", "initial_state_indices"),
+    "fused_sigmoid_gating_delta_rule_update": ("initial_state_source", "initial_state_indices"),
+    "causal_conv1d_fn": ("conv_states", "cache_indices"),
+    "causal_conv1d_update": ("conv_state", "conv_state_indices"),
+    "fused_recurrent_kda_fwd": ("initial_state", None),
+    "fused_recurrent_kda_packed_decode": ("initial_state", "ssm_state_indices"),
+}
+
+_SHADOW_STATS: Dict[str, Dict[str, float]] = {}
+_SHADOW_LOGGED: Dict[str, int] = {}
+
+
+def _is_off(name: str) -> bool:
+    """Whether the op is gated off to its fallback implementation."""
+    return _KDA_OFF is None or name in _KDA_OFF
+
+
+def _fallback_fn(name: str) -> Callable:
+    """Resolve the fallback implementation registered for the op."""
+    fb = _FALLBACKS.get(name)
+    if fb is not None:
+        return fb
+    orig = _ORIGINALS.get(name)
+    if orig is not None:
+        return orig
+    raise RuntimeError(f"kda_hook: no fallback registered for {name}")
+
+
+def _kda_op(module_path: str, kernel_name: str):
+    """Register impl with fallback capture and a gate/shadow dispatch wrapper."""
+
+    def decorator(fn):
+        """Register the implementation with fallback capture and dispatch."""
+        prev = _kernel_ops.registered_jit_ops().get((module_path, kernel_name))
+        if prev is None:
+            # installed kernel_ops may register the same symbol under the
+            # historical srt.layers.* spelling -- fall back to it by name
+            for spec in _kernel_ops.registered_jit_ops().values():
+                if spec.kernel_name == kernel_name:
+                    prev = spec
+                    break
+        _FALLBACKS[kernel_name] = prev.impl if prev is not None else None
+        try:
+            orig = getattr(importlib.import_module(module_path), kernel_name)
+        except Exception:
+            orig = None
+        _ORIGINALS[kernel_name] = None if orig is fn else orig
+        if _FALLBACKS[kernel_name] is None and _ORIGINALS[kernel_name] is None:
+            logger.error("kda_hook: %s has NO fallback -- gate-off will crash", kernel_name)
+        _kernel_ops._JIT_OPS[(module_path, kernel_name)] = _kernel_ops.KernelSpec(
+            module_path, kernel_name, _kda_dispatch(kernel_name, fn)
+        )
+        logger.info(
+            "kda_hook: %-42s %s (fallback=%s)",
+            kernel_name,
+            "OFF->fallback" if _is_off(kernel_name) else "kunlun-op",
+            "installed" if _FALLBACKS.get(kernel_name) is not None
+            else ("upstream" if _ORIGINALS.get(kernel_name) is not None else "NONE"),
+        )
+        return fn
+
+    return decorator
+
+
+def _kda_dispatch(name: str, impl: Callable):
+    """Build the gate/shadow/timing dispatch wrapper for one op."""
+    def dispatch(*args, **kwargs):
+        """Route one call per the off/shadow/early-exit mode, then run native."""
+        t0 = time.perf_counter()
+        try:
+            return _dispatch_inner(name, impl, args, kwargs)
+        finally:
+            st = _TIMING.setdefault(name, [0, 0.0])
+            st[0] += 1
+            st[1] += time.perf_counter() - t0
+            if _TIMING_LOG and st[0] % _TIMING_EVERY == 0:
+                logger.warning(
+                    "kda_hook timing[%s] n=%d avg=%.3fms tot=%.2fs",
+                    name, st[0], st[1] / st[0] * 1e3, st[1])
+
+    def _dispatch_inner(name, impl, args, kwargs):
+        """Body of the dispatch: early-exit/off/shadow routing to native."""
+        if _SHAPE_LOG_N:
+            _log_shapes(name, args, kwargs)
+        if name in _KDA_EARLY_EXIT:
+            # perf probe: skip the computation entirely and return a finite
+            # placeholder so the surrounding forward stays mechanically alive
+            q = args[0] if len(args) > 0 else kwargs["q"]
+            v = args[2] if len(args) > 2 else kwargs["v"]
+            return torch.zeros(
+                (q.shape[0], q.shape[1], q.shape[2], v.shape[-1]),
+                dtype=v.dtype, device=q.device)
+        if _is_off(name):
+            return _fallback_fn(name)(*args, **kwargs)
+        if name in _KDA_SHADOW:
+            return _shadow_run(name, impl, args, kwargs)
+        return impl(*args, **kwargs)
+
+    dispatch.__name__ = impl.__name__
+    dispatch.__doc__ = impl.__doc__
+    return dispatch
+
+
+def _out_tensors(out):
+    """Flatten an op result into a list of tensors."""
+    if torch.is_tensor(out):
+        return [out]
+    if isinstance(out, (tuple, list)):
+        return [t for t in out if torch.is_tensor(t)]
+    return []
+
+
+def _cmp(new: torch.Tensor, old: torch.Tensor) -> Tuple[float, float]:
+    """Cosine similarity and max abs diff between two tensors."""
+    a = new.reshape(-1).float()
+    b = old.reshape(-1).float()
+    if a.numel() != b.numel() or a.numel() == 0:
+        return float("nan"), float("nan")
+    cos = torch.nn.functional.cosine_similarity(a, b, dim=0, eps=1e-8).item()
+    diff = (a - b).abs().max().item()
+    return cos, diff
+
+
+def _shadow_run(name: str, impl: Callable, args: tuple, kwargs: dict):
+    """Run native and fallback on the same inputs, log deltas, return fallback."""
+    bound = inspect.signature(impl).bind(*args, **kwargs)
+    bound.apply_defaults()
+
+    snap = None
+    state_spec = _SHADOW_STATE.get(name)
+    if state_spec is not None:
+        state_kw, idx_kw = state_spec
+        state = bound.arguments.get(state_kw)
+        idx = bound.arguments.get(idx_kw) if idx_kw else None
+        if torch.is_tensor(state):
+            if idx_kw and torch.is_tensor(idx):
+                rows = idx.reshape(-1).clamp_min(0).to(torch.long)
+                snap = (state, state[rows].clone(), rows)
+            elif state.numel() <= 64 * 1024 * 1024:
+                snap = (state, state.clone(), None)
+            else:
+                logger.warning("kda_hook shadow %s: state too large to snapshot", name)
+
+    new_out = impl(*bound.args, **bound.kwargs)
+    new_list = _out_tensors(new_out)
+    new_captures = [
+        t.detach().clone() if t.numel() <= 32 * 1024 * 1024 else None for t in new_list
+    ]
+    new_shapes = [tuple(t.shape) for t in new_list]
+
+    if snap is not None:
+        state, data, rows = snap
+        if rows is None:
+            state.copy_(data)
+        else:
+            state[rows] = data.to(state.dtype)
+
+    old_out = _fallback_fn(name)(*bound.args, **bound.kwargs)
+
+    olds = _out_tensors(old_out)
+    stats = _SHADOW_STATS.setdefault(name, {"n": 0, "min_cos": 1.0, "max_diff": 0.0})
+    stats["n"] += 1
+    parts = []
+    for i, new_t in enumerate(new_captures):
+        if new_t is None or i >= len(olds):
+            continue
+        cos, diff = _cmp(new_t, olds[i])
+        stats["min_cos"] = min(stats["min_cos"], cos)
+        stats["max_diff"] = max(stats["max_diff"], diff)
+        parts.append(f"out{i}{list(new_shapes[i])} cos={cos:.6f} maxdiff={diff:.4g}")
+
+    log_n = _SHADOW_LOGGED.get(name, 0)
+    bad = stats["min_cos"] < 0.99
+    if log_n < 5 or stats["n"] % 500 == 0 or (bad and log_n < 50):
+        logger.log(
+            logging.WARNING if bad else logging.INFO,
+            "kda_hook shadow[%s] n=%d | %s | min_cos=%.6f max_diff=%.4g",
+            name,
+            stats["n"],
+            " | ".join(parts),
+            stats["min_cos"],
+            stats["max_diff"],
+        )
+        _SHADOW_LOGGED[name] = log_n + 1
+
+    if _KDA_DUMP_DIR and log_n < 3:
+        try:
+            os.makedirs(_KDA_DUMP_DIR, exist_ok=True)
+            payload = {f"new_out{i}": t.cpu() for i, t in enumerate(new_captures) if t is not None}
+            payload.update({f"old_out{i}": t.detach().cpu() for i, t in enumerate(olds)})
+            if name == "chunk_kda_fwd":
+                # real-input snapshot for offline contract bisection
+                ba = bound.arguments
+                for k in ("q", "k", "v", "g", "beta", "cu_seqlens", "A_log", "dt_bias"):
+                    if torch.is_tensor(ba.get(k)):
+                        payload[k] = ba[k].detach().cpu()
+                payload["scale"] = float(ba.get("scale") or 0.0)
+                payload["lower_bound"] = ba.get("lower_bound")
+                st, ii = ba.get("initial_state"), ba.get("initial_state_indices")
+                if torch.is_tensor(st) and torch.is_tensor(ii):
+                    payload["pool_rows"] = st[ii.reshape(-1).clamp_min(0).to(torch.long)].detach().cpu()
+                    payload["initial_state_indices"] = ii.detach().cpu()
+            torch.save(payload, os.path.join(_KDA_DUMP_DIR, f"{name}_{stats['n']}.pt"))
+        except Exception as exc:
+            logger.warning("kda_hook shadow dump failed: %s", exc)
+
+    return old_out
+
+
+@_kda_op(_NORM_GATE_MODULE, "layer_norm_gated_fwd")
 def layer_norm_gated_fwd_kunlun(
     x: torch.Tensor,
     g: torch.Tensor,
@@ -149,6 +433,49 @@ def layer_norm_gated_fwd_kunlun(
     return y.to(out_dtype or x.dtype), mean, rstd_keep.squeeze(-1), residual_out
 
 
+_CU_CPU_CACHE: dict = {}
+_NATIVE_CALLS: dict = {}
+
+
+def _cu_cpu(
+    cu_seqlens: torch.Tensor, expect_total: Optional[int] = None
+) -> torch.Tensor:
+    """int32 CPU copy of cu_seqlens, cached within one forward step.
+
+    ``kimi_delta_attention`` reads sequence lengths on the host, so the
+    wrapper must produce a CPU copy.  ``.cpu()`` on a CUDA tensor is a full
+    stream sync; in serving the queue holds the whole step's queued kernels,
+    so syncing once per layer stalls the pipeline, hence the cache.
+
+    ``(data_ptr, shape)`` alone is not a safe key.  kda_backend rebuilds the
+    tensor per layer as ``query_start_loc.to(torch.int32)``, so the caching
+    allocator hands the next step's cu_seqlens the address the previous step
+    just freed; an extend with the same number of sequences then hits the stale
+    entry and the op ran with the previous batch's lod (observed: a 451-token
+    prefill picked up the preceding 1017-token prefill's cu_seqlens and tripped
+    the kunlun length guard).  ``expect_total`` is the token count of the q this
+    lod has to describe: constant across the layers of one step, different as
+    soon as the batch changes.  It joins the key and is re-checked after every
+    fresh copy, so a wrong lod fails here with a readable message instead of
+    inside the kernel.
+    """
+    if cu_seqlens.is_cpu:
+        return cu_seqlens.to(torch.int32)
+    key = (cu_seqlens.data_ptr(), tuple(cu_seqlens.shape), expect_total)
+    hit = _CU_CPU_CACHE.get(key)
+    if hit is not None:
+        return hit
+    cpu = cu_seqlens.to(torch.int32).cpu()
+    if expect_total is not None and int(cpu[-1]) != expect_total:
+        raise RuntimeError(
+            "kunlun chunk_kda_fwd: cu_seqlens total %d does not describe the %d "
+            "q tokens of this forward" % (int(cpu[-1]), expect_total)
+        )
+    _CU_CPU_CACHE.clear()  # one step's tensor at a time
+    _CU_CPU_CACHE[key] = cpu
+    return cpu
+
+
 def _kda_gate_activation(
     g: torch.Tensor,
     A_log: torch.Tensor,
@@ -181,7 +508,7 @@ def _chunk_local_cumsum_(out: torch.Tensor, chunk_size: int) -> None:
         out[start:stop] = out[start:stop].cumsum(0)
 
 
-@register_jit_op(_KDA_MODULE, "kda_gate_chunk_cumsum")
+@_kda_op(_KDA_MODULE, "kda_gate_chunk_cumsum")
 def kda_gate_chunk_cumsum_kunlun(
     g: torch.Tensor,
     A_log: torch.Tensor,
@@ -252,134 +579,7 @@ def kda_gate_chunk_cumsum_kunlun(
 PAD_SLOT_ID = -1
 
 
-def _kda_decode_xspeedgate(
-    *,
-    A_log: torch.Tensor,
-    a: torch.Tensor,
-    dt_bias: torch.Tensor,
-    softplus_beta: float,
-    softplus_threshold: float,
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    b: torch.Tensor,
-    initial_state_source: torch.Tensor,
-    initial_state_indices: torch.Tensor,
-    scale: float,
-    use_qk_l2norm_in_kernel: bool,
-    cu_seqlens: torch.Tensor,
-    lower_bound: Optional[float],
-    HV: int,
-    K: int,
-) -> torch.Tensor:
-    """KDA recurrent decode through the xspeedgate gating + delta-rule op.
-
-    ``is_kda=True`` selects the per-K-channel gate, which is what KDA needs and
-    what ``kunlun_ops.fused_sigmoid_gating_delta_rule_update`` cannot express.
-    The op wants ``a`` / ``b`` flattened to ``[num_tokens, *]``, takes the state
-    pool as ``[num_states, HV, V, K]`` (hence ``is_h0_transposed=True``), applies
-    ``sigmoid`` to raw ``b`` itself, and leaves rows named by a negative index
-    untouched (verified: only the addressed pool rows change).
-
-    ``lower_bound`` (the safe gate, ``gate_lower_bound`` in the model config) has
-    no argument on the op, which only knows the softplus gate
-    ``g = -exp(A_log) * softplus(a + dt_bias)``. softplus is invertible over the
-    safe gate's range ``(lower_bound, 0)``, so the target gate is fed back
-    through it: with ``A_log' = 0`` and ``dt_bias' = 0``,
-    ``a' = log(expm1(-g))`` makes the op reproduce
-    ``g = lower_bound * sigmoid(exp(A_log) * (a + dt_bias))`` exactly. Measured
-    against the torch recurrence below at (4, 8, 128, 128): o cos 0.999999,
-    final state cos 1.000000, max rel err 3.4e-3 (bf16 scale).
-    """
-
-    a_flat = a.reshape(-1, HV * K).float()
-    b_flat = b.reshape(-1, HV).float().contiguous()
-
-    if _NATIVE_PACKED:
-        # Route to the KDA-dedicated native op (same one vLLM-Kunlun/kimi-k3 uses):
-        # repack q/k/v into mixed_qkv and pass the RAW gate/beta + lower_bound
-        # directly (native op implements the lower_bound gate, no log(expm1) hack).
-        H = q.shape[-2]
-        n_tok = q.reshape(-1, H, K).shape[0]
-        mixed_qkv = torch.cat(
-            [
-                q.reshape(n_tok, H * K),
-                k.reshape(n_tok, H * K),
-                v.reshape(n_tok, -1),
-            ],
-            dim=-1,
-        ).contiguous()
-        raw_g = a.reshape(n_tok, HV, K).contiguous()
-        raw_beta = b.reshape(n_tok, HV).contiguous()
-        _slots_np = initial_state_indices.reshape(-1)[:n_tok].to(torch.int32)
-        o = torch.ops.xspeedgate_ops.fused_recurrent_kda_packed_decode(
-            mixed_qkv,
-            raw_g,
-            raw_beta,
-            A_log.reshape(-1).float().contiguous(),
-            dt_bias.reshape(HV, K).float().contiguous(),
-            lower_bound,
-            initial_state_source,
-            _slots_np,
-            scale,
-            softplus_threshold,
-        )
-        return o
-
-    if lower_bound is None:
-        A_log_in = A_log.reshape(HV).float().contiguous()
-        a_in = a_flat.contiguous()
-        dt_in = dt_bias.reshape(HV * K).float().contiguous()
-        beta_in, threshold_in = softplus_beta, softplus_threshold
-    else:
-        gate = lower_bound * torch.sigmoid(
-            A_log.reshape(HV, 1).float().exp().expand(HV, K).reshape(1, HV * K)
-            * (a_flat + dt_bias.reshape(1, HV * K).float())
-        )
-        # softplus_beta is pinned to 1 here because that is the inverse applied.
-        a_in = torch.log(torch.expm1(-gate)).contiguous()
-        A_log_in = torch.zeros(HV, dtype=torch.float32, device=a_in.device)
-        dt_in = torch.zeros(HV * K, dtype=torch.float32, device=a_in.device)
-        beta_in, threshold_in = 1.0, 20.0
-
-    n_seq = cu_seqlens.numel() - 1
-    _slots = initial_state_indices.reshape(-1)[:n_seq].to(torch.int32)
-    _res = torch.ops.xspeedgate_ops.fused_sigmoid_gating_delta_rule_update(
-        A_log_in,
-        a_in,
-        dt_in,
-        q.contiguous(),
-        k.contiguous(),
-        v.contiguous(),
-        b_flat,
-        beta_in,
-        threshold_in,
-        initial_state_source,
-        _slots,
-        scale,
-        use_qk_l2norm_in_kernel,
-        True,  # is_h0_transposed: the KDA pool is [num_states, HV, V, K]
-        True,  # is_kda: per-K-channel gate
-        cu_seqlens.to(torch.int32),
-    )
-    # CUDA-graph padding guard: padded decode rows carry slot == -1 and read
-    # stale q/k/v from the static replay buffers; the op can emit non-finite /
-    # huge output for them, which then contaminates the real rows through
-    # downstream tiled kernels ("!" 刷屏). Zero those rows. Graph-safe: pure
-    # tensor ops, no device->host sync (no .any()/.item()); torch.where avoids
-    # inf*0 -> NaN. Decode packs one token per sequence, so the leading dim of
-    # the op output lines up with the per-sequence slots.
-    # Set SGLANG_KDA_PAD_GUARD=0 to observe the raw (unguarded) op output while
-    # localizing the underlying kernel defect.
-    if _PAD_GUARD:
-        _keep = (_slots >= 0).reshape(n_seq, 1)
-        _res = torch.where(
-            _keep, _res.reshape(n_seq, -1), _res.new_zeros(())
-        ).reshape(_res.shape)
-    return _res
-
-
-@register_jit_op(_RECURRENT_MODULE, "fused_sigmoid_gating_delta_rule_update")
+@_kda_op(_RECURRENT_MODULE, "fused_sigmoid_gating_delta_rule_update")
 def fused_sigmoid_gating_delta_rule_update_kunlun(
     A_log: torch.Tensor,
     a: torch.Tensor,
@@ -425,6 +625,24 @@ def fused_sigmoid_gating_delta_rule_update_kunlun(
     ``initial_state_indices`` (negative index = padding, left untouched).
     """
 
+    if not _FORCE_TORCH and intermediate_states_buffer is None and not disable_state_update:
+        # Native fused decode (XSG fused_recurrent_kda_fwd): one kernel covers
+        # gate + l2norm + recurrence + state write-back. The torch chain below
+        # stays as the _FORCE_TORCH fallback; MTP verify and ReplaySSM paths
+        # (intermediate_states_buffer / cache_ring) keep the torch port.
+        from sglang_kunlun.kernels.k3_recurrent import (
+            fused_recurrent_kda_decode as _k3_native_decode,
+        )
+        if cu_seqlens is None:
+            nb, nt = q.shape[0], q.shape[1]
+            cu_seqlens = torch.arange(nb + 1, device=q.device, dtype=torch.int64) * nt
+        return _k3_native_decode(
+            A_log=A_log, dt_bias=dt_bias, q=q, k=k, v=v, a=a, b=b,
+            initial_state_source=initial_state_source,
+            initial_state_indices=initial_state_indices,
+            cu_seqlens=cu_seqlens, scale=scale, lower_bound=lower_bound,
+        )
+
     if cache_ring:
         raise NotImplementedError(
             "kunlun fused_sigmoid_gating_delta_rule_update: the fused ReplaySSM "
@@ -440,44 +658,6 @@ def fused_sigmoid_gating_delta_rule_update_kunlun(
     HV, V = v.shape[2], v.shape[3]
     if scale is None:
         scale = K**-0.5
-
-    if (
-        not _FORCE_TORCH
-        and not _FORCE_TORCH_DECODE
-        and cu_seqlens is not None
-        and H == HV
-        and intermediate_states_buffer is None
-        and intermediate_state_indices is None
-        and retrieve_parent_token is None
-        and not disable_state_update
-        and replayssm_rawv is None
-        and replayssm_rawk is None
-        and replayssm_g is None
-        and replayssm_beta is None
-    ):
-        # ``xspeedgate_ops.fused_sigmoid_gating_delta_rule_update`` covers this
-        # whole recurrence on the ``is_kda=True`` path (per-K-channel gate). It
-        # has no intermediate-state cache and always commits the final state, so
-        # the MTP verify shapes above stay on the torch recurrence below.
-        return _kda_decode_xspeedgate(
-            A_log=A_log,
-            a=a,
-            dt_bias=dt_bias,
-            softplus_beta=softplus_beta,
-            softplus_threshold=softplus_threshold,
-            q=q,
-            k=k,
-            v=v,
-            b=b,
-            initial_state_source=initial_state_source,
-            initial_state_indices=initial_state_indices,
-            scale=scale,
-            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
-            cu_seqlens=cu_seqlens,
-            lower_bound=lower_bound,
-            HV=HV,
-            K=K,
-        )
 
     n_seq = B if cu_seqlens is None else cu_seqlens.numel() - 1
     if cu_seqlens is None:
@@ -497,6 +677,7 @@ def fused_sigmoid_gating_delta_rule_update_kunlun(
 
     # [n_seq, steps, ...] views over the packed token axis.
     def per_seq(x, heads, dim):
+        """Yield (batch, start, end) triples for a ragged batch."""
         return x.reshape(n_seq, steps, heads, dim).float()
 
     q_s = per_seq(q, H, K)
@@ -615,7 +796,7 @@ def fused_sigmoid_gating_delta_rule_update_kunlun(
     return o
 
 
-@register_jit_op(_KDA_MODULE, "chunk_kda_fwd")
+@_kda_op(_KDA_MODULE, "chunk_kda_fwd")
 def chunk_kda_fwd_kunlun(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -630,7 +811,7 @@ def chunk_kda_fwd_kunlun(
     dt_bias: Optional[torch.Tensor] = None,
     lower_bound: Optional[float] = None,
     output_intermediate_states: bool = False,
-) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+) -> torch.Tensor:
     """Whole-pipeline replacement for the KDA extend chunk kernels.
 
     Upstream ``chunk_kda_fwd`` is a chain of five Triton kernels (intra, delta
@@ -643,103 +824,90 @@ def chunk_kda_fwd_kunlun(
     *natural*-log space (not the log2 / chunk-cumsum form the Triton chain
     wants), ``h0`` / ``ht`` are ``[num_seqs, H, V, K]`` fp32 with ``ht`` written
     to a separate buffer, and ``o`` is ``[1, T, H, V]`` in the activation dtype.
-
-    ``output_intermediate_states`` (the mamba radix track path) needs the state
-    at every 64-token block boundary, which the op exposes through its optional
-    ``h`` out-param since kunlun_ops 0.1.237.
     """
 
-    return _chunk_kda_fwd_kunlun_impl(
-        q=q,
-        k=k,
-        v=v,
-        g=g,
-        beta=beta,
-        scale=scale,
-        initial_state=initial_state,
-        initial_state_indices=initial_state_indices,
-        cu_seqlens=cu_seqlens,
-        A_log=A_log,
-        dt_bias=dt_bias,
-        lower_bound=lower_bound,
-        output_intermediate_states=output_intermediate_states,
-    )
-
-
-def _chunk_kda_fwd_kunlun_impl(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    g: torch.Tensor,
-    beta: torch.Tensor,
-    scale: float,
-    initial_state: torch.Tensor,
-    initial_state_indices: torch.Tensor,
-    cu_seqlens: Optional[torch.Tensor] = None,
-    A_log: Optional[torch.Tensor] = None,
-    dt_bias: Optional[torch.Tensor] = None,
-    lower_bound: Optional[float] = None,
-    output_intermediate_states: bool = False,
-) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+    if output_intermediate_states:
+        raise NotImplementedError(
+            "kunlun chunk_kda_fwd: kimi_delta_attention only returns the final "
+            "state, so the mamba radix track path (per-chunk states) is not "
+            "supported; run with --disable-radix-cache"
+        )
     if cu_seqlens is None:
         raise NotImplementedError("kunlun chunk_kda_fwd requires varlen cu_seqlens")
 
     assert q.dim() == 4 and q.shape[0] == 1, f"expected [1, T, H, K] q, got {tuple(q.shape)}"
 
-    # kimi_delta_attention dtype contract: for bf16 q the gate / state / beta
-    # tensors are fp32 (data bf16 + fp32 accumulators); for any other q dtype
-    # (e.g. --dtype float16) the op only has a "pure" template where gate /
-    # state / beta share q's dtype. Mixing fp32 accumulators with an fp16 q
-    # trips a dtype check, so pick the accumulator dtype off q.
-    _state_dtype = torch.float32 if q.dtype == torch.bfloat16 else q.dtype
-
+    # vendor binding dtype 规则（kimi_delta_attention wrapper）: bf16 qkv 时
+    # aux 由 wrapper 自动转 fp32；fp16 qkv 无自动 cast，g/beta/h0/ht 必须同 q
+    # dtype（fp16），否则 create_xops_tensor<T2> 报 left=float right T=float16。
+    aux_dtype = torch.float32 if q.dtype == torch.bfloat16 else q.dtype
     if A_log is not None:
-        g = _kda_gate_activation(g, A_log, dt_bias, lower_bound).to(_state_dtype)
+        g = _kda_gate_activation(g, A_log, dt_bias, lower_bound).to(aux_dtype)
     else:
         # Caller already applied the activation; it is in natural-log space
         # (upstream converts to log2 inside the cumsum), which is what the
         # kunlun op wants.
-        g = g.to(_state_dtype)
+        g = g.to(aux_dtype)
 
     cu_xpu = cu_seqlens.to(torch.int32)
-    cu_cpu = cu_xpu.cpu()
+    cu_cpu = _cu_cpu(cu_seqlens, expect_total=q.shape[1])
     num_seqs = cu_cpu.numel() - 1
 
     # kimi_delta_attention takes states as a dense per-sequence stack, so the
     # pool rows selected by initial_state_indices are gathered in and the final
     # states scattered back (upstream updates the pool in place).
     slots = initial_state_indices.to(torch.long)[:num_seqs]
-    h0 = initial_state.index_select(0, slots).to(_state_dtype).contiguous()
+    h0 = initial_state.index_select(0, slots).to(aux_dtype).contiguous()
     ht = torch.empty_like(h0)
-    h = None
-    if output_intermediate_states:
-        # The op packs one state row per 64-token block per sequence, in
-        # cu_seqlens order: row `offset_s + j` is the state after j * 64 tokens
-        # of sequence s (so row offset_s == h0[s]), and a partial trailing block
-        # still gets its own row. Upstream indexes h on the
-        # mamba_cache_chunk_size grid, so that has to be the same 64.
-        chunk = _mamba_cache_chunk_size()
-        assert chunk == _KDA_STATE_BLOCK, (
-            f"kunlun chunk_kda_fwd: kimi_delta_attention emits intermediate "
-            f"states on a {_KDA_STATE_BLOCK}-token grid, but "
-            f"mamba_cache_chunk_size()={chunk}; the radix track path would read "
-            f"the wrong rows"
-        )
-        seq_lens = cu_cpu[1:] - cu_cpu[:-1]
-        num_state_blocks = int(
-            ((seq_lens + _KDA_STATE_BLOCK - 1) // _KDA_STATE_BLOCK).sum().item()
-        )
-        h = h0.new_empty((num_state_blocks,) + tuple(h0.shape[1:]))
     o = torch.empty(
         q.shape[0], q.shape[1], q.shape[2], v.shape[-1], dtype=v.dtype, device=v.device
     )
 
-    kunlun_ops.kimi_delta_attention(
+    _n = _NATIVE_CALLS.get("chunk_kda_fwd", 0)
+    _NATIVE_CALLS["chunk_kda_fwd"] = _n + 1
+    if _n < 5:
+        logger.info("kda_hook NATIVE-PATH #%d: chunk_kda_fwd -> kunlun_ops"
+                       ".kimi_delta_attention T=%d n_seq=%d", _n + 1, q.shape[1],
+                       cu_cpu.numel() - 1)
+    if _FORCE_DTYPE:
+        # 只翻本算子的输入输出 dtype；initial_state 池与写回语义完全不动
+        if _FORCE_DTYPE == "bf16":
+            _qd, _ad = torch.bfloat16, torch.float32
+        elif _FORCE_DTYPE == "fp16":
+            _qd, _ad = torch.float16, torch.float16
+        else:
+            raise ValueError("SGLANG_KUNLUN_KDA_FORCE_DTYPE 只支持 bf16/fp16，收到 %r"
+                             % _FORCE_DTYPE)
+        logger.warning("KDA-FORCE-DTYPE %s: model=%s -> q/k/v=%s aux=%s (T=%d)",
+                       _FORCE_DTYPE, q.dtype, _qd, _ad, q.shape[1])
+        _ht = torch.empty_like(h0.to(_ad))
+        _o = torch.empty(q.shape[0], q.shape[1], q.shape[2], v.shape[-1],
+                         dtype=_qd, device=v.device)
+        _ret = kunlun_ops.kimi_delta_attention(
+            q.to(_qd).contiguous(),
+            k.to(_qd).contiguous(),
+            v.to(_qd).contiguous(),
+            g.to(_ad).contiguous(),
+            beta.to(_ad).contiguous(),
+            h0.to(_ad),
+            _ht,
+            _o,
+            scale,
+            cu_cpu,
+            cu_xpu,
+            False,
+        )
+        if _n < 5:
+            logger.info("kda_hook NATIVE-PATH #%d: returned %d", _n + 1, _ret)
+        initial_state.index_copy_(0, slots, _ht.to(initial_state.dtype))
+        return _o.to(q.dtype)
+
+    _ret = kunlun_ops.kimi_delta_attention(
         q.contiguous(),
         k.contiguous(),
         v.contiguous(),
         g.contiguous(),
-        beta.to(_state_dtype).contiguous(),
+        beta.to(aux_dtype).contiguous(),
         h0,
         ht,
         o,
@@ -747,13 +915,10 @@ def _chunk_kda_fwd_kunlun_impl(
         cu_cpu,
         cu_xpu,
         False,
-        h,
     )
-
+    if _n < 5:
+        logger.info("kda_hook NATIVE-PATH #%d: returned %d", _n + 1, _ret)
     initial_state.index_copy_(0, slots, ht.to(initial_state.dtype))
-    if output_intermediate_states:
-        # Upstream's track path expects the [1, NT, H, V, K] batched layout.
-        return o, h.unsqueeze(0)
     return o
 
 
@@ -813,7 +978,7 @@ def _apply_activation(y: torch.Tensor, act: Optional[str]) -> torch.Tensor:
     return torch.nn.functional.silu(y)
 
 
-@register_jit_op(_L2NORM_MODULE, "l2norm_fwd")
+@_kda_op(_L2NORM_MODULE, "l2norm_fwd")
 def l2norm_fwd_kunlun(
     x: torch.Tensor,
     eps: float = 1e-6,
@@ -829,28 +994,81 @@ def l2norm_fwd_kunlun(
     """
 
     if not _FORCE_TORCH and x.dim() == 4 and abs(eps - 1e-6) < 1e-12:
-        xf = x.float().contiguous()
-        if x.dtype == torch.float16:
-            # fp16 tops out at 65504; a KDA q/k projection outlier can overflow
-            # that to +/-Inf, and the fp32 `infer_l2norm_fwd<float>` kernel
-            # hardware-traps on non-finite input (KL_XID_KERNEL_EXCEPTION /
-            # error 719 -> whole card down). L2-norm only encodes direction, so
-            # clamp Inf back to the largest finite fp16 value (that element is
-            # already dominant, so the unit-norm result is essentially
-            # unchanged) and NaN->0. bf16/fp32 never enter this branch, so their
-            # behaviour is untouched. Repro: retest_bad/l2norm_fp16_trap_ut.py.
-            xf = torch.nan_to_num(xf, nan=0.0, posinf=65504.0, neginf=-65504.0)
-        res = torch.ops.xspeedgate_ops.l2norm_fwd(xf)
+        res = torch.ops.xspeedgate_ops.l2norm_fwd(x.float().contiguous())
         return res.to(output_dtype or x.dtype)
 
     flat = x.reshape(-1, x.shape[-1]).float()
-    if x.dtype == torch.float16:
-        flat = torch.nan_to_num(flat, nan=0.0, posinf=65504.0, neginf=-65504.0)
     normed = flat * torch.rsqrt(flat.pow(2).sum(-1, keepdim=True) + eps)
     return normed.to(output_dtype or x.dtype).view(x.shape)
 
 
-@register_jit_op(_CONV_MODULE, "causal_conv1d_fn")
+_WARNED_HOST_LOD: set = set()
+
+
+def _conv_lod_from_host(
+    host_lod: Optional[dict],
+    key: str,
+    seq_lens_cpu: List[int],
+    cu_seqlen: int,
+    xpu_tensor: Optional[torch.Tensor],
+) -> Optional[torch.Tensor]:
+    """int32 host copy of one conv lod tensor, without draining the device queue.
+
+    ``host_lod`` is the bundle the upstream call site passes down (see the
+    ``host_lod`` documentation on ``causal_conv1d_fn``): every value is produced
+    where it is already known -- ``seq_lens_cpu`` for the lod, the step's metadata
+    for the cache slots, ``extend_prefix_lens_cpu`` for the flag. A key that is
+    absent falls back to ``xpu_tensor.cpu()``, i.e. the previous behaviour, so this
+    is a pure win when the caller cooperates and a no-op when it does not.
+
+    A host value is only used once it has been checked against this forward: a lod
+    that does not describe the packed batch makes the vendor kernel address the
+    neighbouring rows of the fused projection instead of its own -- right
+    magnitude, uncorrelated output, and no error from the op. Anything that does
+    not check out is reported once and served from the device copy, so an
+    unanticipated layout degrades to the old path instead of corrupting a result
+    or killing a serving step.
+    """
+
+    if xpu_tensor is None:
+        return None
+    batch_size = len(seq_lens_cpu)
+    cpu = None if host_lod is None else host_lod.get(key)
+    if cpu is None and key == "query_start_loc_cpu":
+        # Pure function of the caller's host lengths, so rebuild it rather than
+        # paying for a device copy when the call site did not supply one.
+        offsets = [0]
+        for length in seq_lens_cpu:
+            offsets.append(offsets[-1] + length)
+        if offsets[-1] == cu_seqlen:
+            cpu = torch.tensor(offsets, dtype=torch.int32)
+    if cpu is None:
+        return xpu_tensor.cpu()
+    if key == "query_start_loc_cpu":
+        ok = cpu.numel() == batch_size + 1 and int(cpu[-1]) == cu_seqlen
+        expected = "numel=%d last=%d" % (batch_size + 1, cu_seqlen)
+    else:
+        # The device tensor is what the kernel will index, so a host mirror that
+        # matches its length is the same array the old `.cpu()` would have
+        # produced -- regardless of how many of those rows this conv handles.
+        ok = cpu.numel() == xpu_tensor.numel()
+        expected = "numel=%d" % xpu_tensor.numel()
+    if not ok:
+        if key not in _WARNED_HOST_LOD:
+            _WARNED_HOST_LOD.add(key)
+            logger.warning(
+                "kda causal_conv1d: host %s does not describe this forward "
+                "(numel=%d last=%s, expected %s) -- falling back to the device copy",
+                key,
+                cpu.numel(),
+                cpu[-1].item(),
+                expected,
+            )
+        return xpu_tensor.cpu()
+    return cpu
+
+
+@_kda_op(_CONV_MODULE, "causal_conv1d_fn")
 def causal_conv1d_fn_kunlun(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -863,9 +1081,17 @@ def causal_conv1d_fn_kunlun(
     activation: Optional[str] = "silu",
     pad_slot_id: int = PAD_SLOT_ID,
     validate_data: bool = False,
+    host_lod: Optional[dict] = None,
     **kwargs,
 ) -> torch.Tensor:
-    """Varlen depthwise causal conv on ``x[dim, cu_seqlen]`` via kunlun_ops."""
+    """Varlen depthwise causal conv on ``x[dim, cu_seqlen]`` via kunlun_ops.
+
+    ``host_lod`` carries the host-side lod the vendor binding asks for alongside
+    the device pointers (keys: ``query_start_loc_cpu``, ``cache_indices_cpu``,
+    ``has_initial_state_cpu``). The caller produces them where they are known, so
+    this wrapper does not have to fetch them from the device; anything missing
+    falls back to the device copy.
+    """
 
     assert x.dim() == 2, f"kunlun causal_conv1d_fn expects 2D x, got {tuple(x.shape)}"
     assert x.stride(0) == 1, "kunlun causal_conv1d_fn needs channel-last x"
@@ -888,16 +1114,30 @@ def causal_conv1d_fn_kunlun(
     state_nwc = _conv_state_as_nwc(conv_states)
     state_arg = _state_in_dtype(state_nwc, x.dtype)
     num_cache_lines, state_width, state_dim = state_arg.shape
+    # zzl-CONVFIX: snapshot the carried-in window; the native kernel does not
+    # write the output window (it stays zero), so it is rebuilt in torch below.
+    _zzl_prior = state_arg.detach().clone()
     assert state_dim == dim, f"conv state dim {state_dim} != x dim {dim}"
     assert state_width >= width - 1
 
     batch_size = len(seq_lens_cpu)
+    # The vendor binding needs each lod as both a host and a device pointer
+    # (api::VectorParam<int>), so the host side has to come from somewhere. Ask the
+    # caller first (causal_conv1d_fn's host_lod) and only drain the stream when it
+    # had nothing to give: one blocking sync per conv call used to add up to 54 per
+    # KDA layer group per step, each of them waiting for the whole queued step.
     qsl_xpu = query_start_loc.to(torch.int32)
-    qsl_cpu = qsl_xpu.cpu()
+    qsl_cpu = _conv_lod_from_host(
+        host_lod, "query_start_loc_cpu", seq_lens_cpu, cu_seqlen, qsl_xpu
+    )
     cache_idx_xpu = None if cache_indices is None else cache_indices.to(torch.int32)
-    cache_idx_cpu = None if cache_idx_xpu is None else cache_idx_xpu.cpu()
+    cache_idx_cpu = _conv_lod_from_host(
+        host_lod, "cache_indices_cpu", seq_lens_cpu, cu_seqlen, cache_idx_xpu
+    )
     init_xpu = None if has_initial_state is None else has_initial_state.to(torch.int32)
-    init_cpu = None if init_xpu is None else init_xpu.cpu()
+    init_cpu = _conv_lod_from_host(
+        host_lod, "has_initial_state_cpu", seq_lens_cpu, cu_seqlen, init_xpu
+    )
 
     kunlun_ops.causal_conv1d_fn(
         x,
@@ -918,13 +1158,44 @@ def causal_conv1d_fn_kunlun(
         cache_indices_xpu=cache_idx_xpu,
         has_initial_state_cpu=init_cpu,
         has_initial_state_xpu=init_xpu,
-        act=None,
+        act=_CONV_ACT_ARG,
         pad_slot_id=pad_slot_id,
         is_ncw=False,
     )
-    if state_arg.data_ptr() != conv_states.data_ptr():
+    # The native prefill conv does not populate the persistent window (it is
+    # left all zero), and decode then reads a zero window and diverges from the
+    # first generated token.  Rebuild each sequence's window from the last
+    # (width - 1) pre-conv inputs, oldest-first, prepending the carried-in
+    # window when this chunk is shorter than the window.  Layout matches the
+    # pool: [lines, dim, state_len].
+    if cache_indices is not None:
+        _sl = conv_states.shape[-1]
+        _xt = x.transpose(0, 1)                    # [cu_seqlen, dim] oldest-first
+        _ci = cache_indices.reshape(-1).to(torch.long)
+        _hasinit = None if has_initial_state is None else has_initial_state.reshape(-1)
+        for _s in range(batch_size):
+            _line = int(_ci[_s].item())
+            if _line < 0 or _line >= conv_states.shape[0]:
+                continue
+            _t0 = int(qsl_cpu[_s].item())
+            _t1 = int(qsl_cpu[_s + 1].item())
+            _newtok = _xt[_t0:_t1]                 # [T, dim]
+            if _hasinit is not None and bool(_hasinit[_s].item()):
+                _pri = _zzl_prior[_line].to(_newtok.dtype)   # [state_width, dim]
+                _full = torch.cat([_pri, _newtok], dim=0)
+            else:
+                _full = _newtok
+            _win = _full[-_sl:]                    # [<=_sl, dim]
+            _wcol = torch.zeros(_sl, dim, dtype=conv_states.dtype, device=x.device)
+            if _win.shape[0] > 0:
+                _wcol[_sl - _win.shape[0]:] = _win.to(conv_states.dtype)
+            conv_states[_line] = _wcol.transpose(0, 1)       # -> [dim, _sl]
+    elif state_arg.data_ptr() != conv_states.data_ptr():
+        # No cache indices (non-KDA / non-varlen): keep the previous behaviour.
         conv_states.copy_(state_arg.transpose(-1, -2))
-    return _apply_activation(out, _normalize_activation(activation))
+    if _CONV_ACT_ARG is None:
+        return _apply_activation(out, _normalize_activation(activation))
+    return out
 
 
 def _tree_verify_parent_map(
@@ -1112,7 +1383,7 @@ def _causal_conv1d_update_verify(
     return out
 
 
-@register_jit_op(_CONV_MODULE, "causal_conv1d_update")
+@_kda_op(_CONV_MODULE, "causal_conv1d_update")
 def causal_conv1d_update_kunlun(
     x: torch.Tensor,
     conv_state: torch.Tensor,
@@ -1245,6 +1516,7 @@ def _chunk_local_cumsum(
     output_dtype: Optional[torch.dtype],
     t_axis: int,
 ) -> torch.Tensor:
+    """Torch reference for the chunk-local gate cumsum (shadow path)."""
     x = g.float()
     if scale is not None:
         x = x * scale
@@ -1310,7 +1582,7 @@ def _chunk_local_cumsum_op(
     return out.to(output_dtype or g.dtype)
 
 
-@register_jit_op(_CUMSUM_MODULE, "chunk_local_cumsum_scalar")
+@_kda_op(_CUMSUM_MODULE, "chunk_local_cumsum_scalar")
 def chunk_local_cumsum_scalar_kunlun(
     g: torch.Tensor,
     chunk_size: int,
@@ -1341,7 +1613,7 @@ def chunk_local_cumsum_scalar_kunlun(
     )
 
 
-@register_jit_op(_CUMSUM_MODULE, "chunk_local_cumsum_vector")
+@_kda_op(_CUMSUM_MODULE, "chunk_local_cumsum_vector")
 def chunk_local_cumsum_vector_kunlun(
     g: torch.Tensor,
     chunk_size: int,
@@ -1373,6 +1645,7 @@ def chunk_local_cumsum_vector_kunlun(
 
 
 def _gate_activation(z: torch.Tensor, activation: str) -> torch.Tensor:
+    """KDA gate activation: fp32, natural-log space, per token."""
     if activation in ("swish", "silu"):
         return z * torch.sigmoid(z)
     if activation == "sigmoid":
@@ -1380,7 +1653,7 @@ def _gate_activation(z: torch.Tensor, activation: str) -> torch.Tensor:
     raise NotImplementedError(f"kunlun layernorm_gated: activation={activation!r}")
 
 
-@register_jit_op(_LN_GATED_MODULE, "_layer_norm_fwd")
+@_kda_op(_LN_GATED_MODULE, "_layer_norm_fwd")
 def layer_norm_fwd_kunlun(
     x,
     weight,
@@ -1461,7 +1734,7 @@ def layer_norm_fwd_kunlun(
     return out, mean, rstd
 
 
-@register_jit_op(_KDA_MODULE, "fused_recurrent_kda_fwd")
+@_kda_op(_KDA_MODULE, "fused_recurrent_kda_fwd")
 def fused_recurrent_kda_fwd_kunlun(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -1525,7 +1798,7 @@ def fused_recurrent_kda_fwd_kunlun(
     return o, final_state
 
 
-@register_jit_op(_RECURRENT_MODULE_PACKED, "fused_recurrent_kda_packed_decode")
+@_kda_op(_RECURRENT_MODULE_PACKED, "fused_recurrent_kda_packed_decode")
 def fused_recurrent_kda_packed_decode_kunlun(
     mixed_qkv: torch.Tensor,
     a: torch.Tensor,
@@ -1543,7 +1816,27 @@ def fused_recurrent_kda_packed_decode_kunlun(
 
     Splits ``mixed_qkv`` into q/k/v and reuses the gated delta-rule decode step,
     which already implements the identical recurrence and state write-back.
+
+    Runs the native XSG packed-decode kernel unless SGLANG_KUNLUN_KDA_TORCH=1
+    forces the torch chain. Padding slots (idx <= 0) emit zeros and leave the
+    state untouched, matching the installed kernel_ops wrapper contract.
     """
+
+    if not _FORCE_TORCH:
+        o = torch.ops.xspeedgate_ops.fused_recurrent_kda_packed_decode(
+            mixed_qkv.contiguous(),
+            a.reshape(a.shape[0], -1).contiguous(),
+            b.reshape(b.shape[0], -1).contiguous(),
+            A_log.reshape(-1).contiguous(),
+            dt_bias.reshape(-1).contiguous(),
+            lower_bound,
+            initial_state,
+            ssm_state_indices.to(torch.int32).contiguous(),
+            scale,
+            20.0,  # SOFTPLUS_THRESHOLD, fixed upstream
+        )
+        out.copy_(o.transpose(0, 1).reshape(out.shape).to(out.dtype))
+        return out, initial_state
 
     B = mixed_qkv.shape[0]
     HV, V, K = initial_state.shape[-3:]
