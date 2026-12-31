@@ -12,7 +12,7 @@ capture 期跑一次，那时 buffer 里全是 capture 用的假数据。所以�
 
 用法::
 
-    export SGLANG_MSA_DUMP_DIR=/home/zx/msa_dump   # 只有设了才开启，其余全是可选
+    export SGLANG_MSA_DUMP_DIR=/tmp/msa_dump   # 只有设了才开启，其余全是可选
     export SGLANG_MSA_DUMP_REPLAY_AT=8   # 从某个 bs 的第 N 次 replay 起检查快照
     export SGLANG_MSA_DUMP_MIN_KV_LEN=0  # 只保存 KV 长度达到阈值的 replay
     export SGLANG_MSA_DUMP_LAYER=0       # 取一次 forward 里第几个稀疏层的调用

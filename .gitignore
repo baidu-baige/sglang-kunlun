@@ -30,10 +30,6 @@ __pycache__/
 /AUTHORS
 /ChangeLog
 
-# BCloud / BuildSubmitter
-/build_submitter.*
-/logger_client_log
-
 # Installer logs
 pip-log.txt
 pip-delete-this-directory.txt

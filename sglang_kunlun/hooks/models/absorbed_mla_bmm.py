@@ -1,14 +1,14 @@
 """Route the absorbed-MLA bmm pair through the vendor ``kunlun_ops.bmm``.
 
 0.5.8 carried a fork-only helper for exactly these two calls
-(``aima_sglang/.../models/deepseek_v2.py:267-320`` ``_klx_absorb_bmm``, called at
+(``models/deepseek_v2.py:267-320`` ``_klx_absorb_bmm``, called at
 ``:1917`` for ``w_kc`` and ``:2127`` for ``w_vc``). 0.5.23 moved both call sites
 into upstream ``deepseek_common/attention_forward_methods/forward_mla.py``
 (``:586`` and ``:916-932``) and the fork helper was dropped in the port, so both
 absorbed bmms went back to ``aten::bmm``.
 
 What that costs, measured on the 2026-11-12 decode traces
-(``/home/zx/script/glm53/traces/{pd_deepep_D,dstack}``, per-step normalized on
+(``traces/{pd_deepep_D,dstack}``, per-step normalized on
 ``moe_pre_process``/156, 8 ranks). One v-side invocation on 0.5.23, 8 kernels::
 
     transpose_0213_cluster<float16>       4.0 us  attn_output.transpose(0, 1)
@@ -164,7 +164,7 @@ def _aten_bmm(x: torch.Tensor, w: torch.Tensor, out):
 def absorb_bmm(x: torch.Tensor, w: torch.Tensor, out=None):
     """``[b,m,k] @ [b,k,n] -> [b,m,n]`` on the vendor bf16/fp16 native kernel.
 
-    Port of ``aima_sglang/.../models/deepseek_v2.py:267-305``. Every gate below
+    Port of the 0.5.8 fork's ``models/deepseek_v2.py:267-305``. Every gate below
     is a fallback to ``aten::bmm``, so a shape or layout this kernel does not
     serve costs one python branch, never a wrong answer.
     """

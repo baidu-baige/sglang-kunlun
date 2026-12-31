@@ -262,7 +262,7 @@ def moe_gate_forward_kunlun(
 
     The 0.5.8 production router was plain
     ``F.linear(hidden_states, self.weight, None)``
-    (``aima_sglang/.../models/deepseek_v2.py:469``). Its only fp32 branch is
+    (``models/deepseek_v2.py:469``). Its only fp32 branch is
     ``dsv3_router_gemm`` at ``:456-462``, gated on
     ``hidden_states.shape[1] == 7168``; GLM-5.3 is hidden 6144, so the fork
     never reached it and shipped fp16 logits -- the accuracy the gate was

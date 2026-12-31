@@ -1,7 +1,7 @@
 """Data-parallel load balancing hooks: port of the ``shortest_queue`` policy.
 
-Ported from the intent of baidu/aima/sglang commit ``6c0cb35`` ("new decode
-balance method: shortest_queue") from the 0.5.8 fork. The upstream tree is
+Ported from the intent of a 0.5.8 fork commit ``6c0cb35`` ("new decode
+balance method: shortest_queue"). The upstream tree is
 **not** modified: everything here rides on the plugin hook registry.
 
 What the original patch did (on 0.5.8, editing ``data_parallel_controller.py``

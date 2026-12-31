@@ -3,12 +3,12 @@
 Two image definitions live here, kept side by side on purpose while we decide which one to keep. Everything below this section describes `Dockerfile.xpu`.
 
 - **`Dockerfile.xpu`** — Python 3.10 / cp310 wheels, built from `ubuntu:20.04` in 6 stages, no Kunlun base image. Component URLs also live in `kunlun-components.env`.
-- **`Dockerfile`** — Python 3.12 / cp312 wheels, built **from** the Kunlun base image `xpytorch:torch29-py312-ubuntu20.04-v0.45`, two stages, flattened to a single layer by a trailing `FROM scratch`. Migrated from `dev-kunlun-0.5.19-dsv4.1`; its wheels (`xspeedgate_ops 1.6.0+d3d0ba2`, `xdll_ops 1.0.0+80958d8`) are the ones the int8 low-ratio index-K cache needs. **Not yet built or run against 0.5.22.**
+- **`Dockerfile`** — Python 3.12 / cp312 wheels, built **from** the Kunlun base image `xpytorch:torch29-py312-ubuntu20.04-v0.45`, two stages, flattened to a single layer by a trailing `FROM scratch`. Migrated from an earlier dev branch; its wheels (`xspeedgate_ops 1.6.0+d3d0ba2`, `xdll_ops 1.0.0+80958d8`) are the ones the int8 low-ratio index-K cache needs. **Not yet built or run against 0.5.22.**
 
 ```bash
 # py3.12 image -- same two-sibling context as below, different -f
 DOCKER_BUILDKIT=1 docker build -f sglang-kunlun/dockerfile/Dockerfile \
-  -t iregistry.baidu-int.com/aicapx/sglang-kunlun:dev .
+  -t sglang-kunlun:dev .
 ```
 
 `DOCKER_BUILDKIT=1` is required for `Dockerfile` only: its pip layers use `--mount=type=cache` so a failed build resumes from the wheels it already fetched.
@@ -17,13 +17,13 @@ DOCKER_BUILDKIT=1 docker build -f sglang-kunlun/dockerfile/Dockerfile \
 
 `Dockerfile.xpu` builds the inference image from `ubuntu:20.04` in 6 stages (os → torch → XPU runtime → Kunlun plugins → sglang layer → cleanup). It does not depend on the Kunlun base image. Every tunable is an `ARG` at the top of the file.
 
-Verified on 2026-10-30 (192.168.32.2): `docker build -f Dockerfile.xpu -t klx-sglang:test .` with no `--build-arg` produces a 13.6 GB image; DeepSeek-V4-Flash-0731 started with the single-node qualification SOP was healthy in 250 s and answered a single request with `--speculative-algorithm DSPARK` and thinking enabled (`reasoning_tokens=97`). Concurrency, long context, function call and PD disaggregation are untested.
+Verified on 2026-10-30: `docker build -f Dockerfile.xpu -t klx-sglang:test .` with the qualified component URLs produces a 13.6 GB image; DeepSeek-V4-Flash-0731 started with the single-node qualification procedure was healthy in 250 s and answered a single request with `--speculative-algorithm DSPARK` and thinking enabled (`reasoning_tokens=97`). Concurrency, long context, function call and PD disaggregation are untested.
 
 ## The two repositories
 
 The stack is two **sibling** repositories, neither contains the other:
 
-- `sglang` (`baidu/aicapx/sglang`) — the engine. Only copied to `/workspace/sglang`, **never pip installed**, picked up at runtime through `PYTHONPATH`. Its own `python/pyproject.toml` targets CUDA (`torch==2.11.0`, `flashinfer[cu13]`, `sglang-kernel`) and would replace the Kunlun torch and xtriton, so the image ignores it.
+- `sglang` — the engine. Only copied to `/workspace/sglang`, **never pip installed**, picked up at runtime through `PYTHONPATH`. Its own `python/pyproject.toml` targets CUDA (`torch==2.11.0`, `flashinfer[cu13]`, `sglang-kernel`) and would replace the Kunlun torch and xtriton, so the image ignores it.
 - `sglang-kunlun` (this repo) — the Kunlun plugin, installed with `pip install -e . --no-deps`.
 
 The `PYTHONPATH` order is fixed, plugin before engine, because `sglang_kunlun/bootstrap/pre_shim.py` has to stub `sgl_kernel` and patch triton before sglang is imported:
@@ -47,15 +47,15 @@ The build context needs both repositories side by side:
 docker build -f Dockerfile.xpu -t klx-sglang:test .
 ```
 
-Seven Kunlun artifact URLs (`XPYTORCH_URL`, `KUNLUN_OPS_URL`, `XRE_URL`, `XCCL_URL`, `DEEPEP_URL`, `MOONCAKE_URL`, `XSPEEDGATE_URL`) have defaults; override them with `--build-arg`. An empty value fails the build at the start of stage 3 / stage 4 instead of at download time.
+Kunlun artifact URLs (`XPYTORCH_URL`, `KUNLUN_OPS_URL`, `XRE_URL`, `XCCL_URL`, `DEEPEP_URL`, `MOONCAKE_URL`, `XSPEEDGATE_URL`, ...) are `ARG`s at the top of the file. Some have public defaults; site-specific ones must be supplied with `--build-arg`. An empty value fails the build at the start of stage 3 / stage 4 instead of at download time.
 
-Behind a restricted network: `uv` bootstraps from `astral.sh` and GitHub, so point `UV_INSTALL_URL` and `UV_PYTHON_INSTALL_MIRROR` at internal mirrors; if Docker Hub is unreachable, set `BASE_IMAGE`.
+Behind a restricted network: `uv` bootstraps from `astral.sh` and GitHub, so point `UV_INSTALL_URL` and `UV_PYTHON_INSTALL_MIRROR` at local mirrors; if Docker Hub is unreachable, set `BASE_IMAGE`.
 
 ## Version constraints
 
-Artifact versions and URLs follow the Kunlun release notes ([`_mpWzFJuSciXhX`](https://ku.baidu-int.com/knowledge/HFVrC7hq1Q/BeQck0ZK7s/wsEROHhNNf/_mpWzFJuSciXhX)); xspeedgate_ops has its own release log with per-version operator lists ([`kQX1KNQa74ft9E`](https://ku.baidu-int.com/knowledge/HFVrC7hq1Q/vMri-fRViV/G4ag4GvOr4/kQX1KNQa74ft9E)).
+Artifact versions and URLs follow the Kunlun release notes; xspeedgate_ops has its own release log with per-version operator lists.
 
-> The `/versions` file inside a qualified image only logs the first install address and can disagree with what is actually shipped (the SOP image records xspeedgate 1.4.0 but ships 1.6.0). Verify with `pip list`.
+> The `/versions` file inside a qualified image only logs the first install address and can disagree with what is actually shipped (the reference image records xspeedgate 1.4.0 but ships 1.6.0). Verify with `pip list`.
 
 **`XPYTORCH_URL` + `KUNLUN_OPS_URL` + `XRE_URL` + `XCCL_URL` are one matched set.** Measured outcomes of mixing them:
 
@@ -88,8 +88,8 @@ Never add `tilelang` — it drags stock triton in and shadows xtriton, which mus
 - Python lives in `/opt/klx` (uv venv, not conda); `PATH` already points there.
 - `PYTHONPATH` / `SGLANG_PLATFORM` / `SGLANG_USE_XPU` are exported by the launch script, not baked into the image — in `ENV` they would make every python process in the container load the `sitecustomize.py` pre-shim.
 - `TVM_FFI_DISABLE_TORCH_C_DLPACK=1` is in the image `ENV`. `tvm_ffi` (pulled in by xgrammar / flashinfer) JIT compiles a CUDA dlpack addon on import; there is no nvcc here, so it fails and respawns forever, stalling start-up before any weight loads.
-- Launch args: see the repository root `README.md`, or the DeepSeek-V4-Flash SOPs `meg7RU45kTNHtt` (single node) and `0KLAmRAmTbeFQA` (2-node PD).
-- The SOP mounts weights as `-v /home/models:/home/models`; adjust the host side per machine (on .2 the weights are in `/ssd3/models`, so use `-v /ssd3/models:/home/models` — the container path and launch command stay unchanged).
+- Launch args: see the repository root `README.md`, or the DeepSeek-V4-Flash deployment examples (single node and 2-node PD).
+- The deployment mounts weights as `-v /home/models:/home/models`; adjust the host side per machine (for example `-v /ssd3/models:/home/models` if the weights live there — the container path and launch command stay unchanged).
 
 ## Troubleshooting by crash site
 

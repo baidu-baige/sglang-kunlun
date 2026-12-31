@@ -16,7 +16,7 @@ from test_dsv41_migration_cpu import BACKEND, ROOT, functions
 
 UPSTREAM = Path(os.environ.get(
     "SGLANG_TEST_SOURCE",
-    "/home/ljj/dsv4_1_v0522/code_sglang_0522/sglang/python/sglang",
+    "/path/to/sglang/python/sglang",
 ))
 ATTN = UPSTREAM / "srt/layers/attention"
 INDEXER = ATTN / "dsv4/v41_indexer"

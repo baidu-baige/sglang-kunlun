@@ -185,7 +185,7 @@ def restore_absorbed_mla_weight_dtype_kunlun(result, self, *args, **kwargs):
     Upstream dequantizes channel-wise-int8 ``kv_b_proj`` into **hardcoded bf16**
     (``deepseek_weight_loader.py:747-749``) and splits that into ``w_kc`` /
     ``w_vc`` (``:762-764``). The 0.5.8 fork dequantized at the *served* dtype on
-    the same line (``aima_sglang/.../deepseek_weight_loader.py:558-565``:
+    the same line (``deepseek_weight_loader.py:558-565``:
     ``_model_dtype = getattr(torch, get_global_server_args().dtype)``), so under
     ``--dtype float16`` its absorbed projections were fp16. Same formula, same
     tensors, same transposes -- only the dtype differs, and no scale was dropped

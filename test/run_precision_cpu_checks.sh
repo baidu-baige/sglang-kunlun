@@ -1,6 +1,6 @@
 #!/bin/bash
 set -euo pipefail
-ROOT=/home/zx/code/v0.5.17/sglang-kunlun
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export PYTHONPATH="$ROOT:$ROOT/../sglang/python${PYTHONPATH:+:$PYTHONPATH}"
 export SGLANG_PLATFORM=kunlun
 export SGLANG_USE_XPU=1

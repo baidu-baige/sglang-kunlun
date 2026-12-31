@@ -17,8 +17,6 @@ Changelog
 - 创建项目
 
 
-[Unreleased]: http://icode.baidu.com/repos/baidu/personal-code/sglang-kunlun-wh/merge/0.1.0...master
-
 [Keep a Changelog]: https://keepachangelog.com/zh-CN/1.0.0/
 [Semantic Versioning]: https://semver.org/lang/zh-CN/
 [PEP-440]: https://www.python.org/dev/peps/pep-0440/

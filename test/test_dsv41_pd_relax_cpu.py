@@ -19,7 +19,9 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 RELAX = ROOT / "sglang_kunlun/hooks/arg_groups/dsv41_relax.py"
-UPSTREAM = Path("/home/ljj/dsv4_1_v0522/code_sglang_0522/sglang")
+UPSTREAM = Path(os.environ.get(
+    "SGLANG_TEST_SOURCE", "/path/to/sglang"
+))
 SPECULATIVE_HOOK = UPSTREAM / "python/sglang/srt/arg_groups/speculative_hook.py"
 
 # The decode launcher's resolved layout: `--dp-size 8 --enable-dp-attention` is
