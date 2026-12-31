@@ -499,13 +499,49 @@ def _hybrid_seq_lens_i32(owner, seq_lens, n, capturing):
     return buffer
 
 
+_CUDA_GET_LAST_ERROR = None
+
+
+def _clear_cuda_last_error() -> int:
+    """Drain any sticky CUDA/XPU runtime error left by a failed ``xpu_malloc``.
+
+    When ``xpu_malloc(XPU_MEM_L3, ...)`` fails (e.g. ``ret=-705`` on 96 MiB L3
+    when co-resident kernels have already reserved part of L3), it leaves
+    ``cudaGetLastError()`` set to ``cudaErrorMemoryAllocation`` (2). Leaving it
+    unconsumed causes the next PyTorch ``torch.empty`` that checks runtime
+    status to raise a spurious ``CUDA error: out of memory`` despite abundant
+    free HBM.
+    """
+    global _CUDA_GET_LAST_ERROR
+    import ctypes
+
+    if _CUDA_GET_LAST_ERROR is None:
+        for name in ("libcudart.so.12", "libcudart.so", None):
+            try:
+                lib = ctypes.CDLL(name)
+                fn = lib.cudaGetLastError
+                fn.argtypes = []
+                fn.restype = ctypes.c_int
+                _CUDA_GET_LAST_ERROR = fn
+                break
+            except (OSError, AttributeError):
+                continue
+    if _CUDA_GET_LAST_ERROR is None:
+        return 0
+    return int(_CUDA_GET_LAST_ERROR())
+
+
 def _call_xpu_malloc(fn, nbytes: int) -> int:
     import ctypes
 
     ptr = ctypes.c_void_p()
     ret = fn(ctypes.byref(ptr), ctypes.c_uint64(nbytes), 1)
     if ret != 0 or not ptr.value:
-        raise RuntimeError(f"xpu_malloc(XPU_MEM_L3, {nbytes}) failed, ret={ret}")
+        cleared = _clear_cuda_last_error()
+        suffix = f" (cleared cudaGetLastError={cleared})" if cleared else ""
+        raise RuntimeError(
+            f"xpu_malloc(XPU_MEM_L3, {nbytes}) failed, ret={ret}{suffix}"
+        )
     return int(ptr.value)
 
 
@@ -573,7 +609,9 @@ def _mixed_cache_l3_bytes() -> int:
     return mb * 1024 * 1024
 
 
+_MIXED_CACHE_L3_EXPLICIT = bool(os.environ.get("DSV4_MIXED_L3_MB"))
 _MIXED_CACHE_L3_BYTES = _mixed_cache_l3_bytes()
+_MIXED_CACHE_L3_BACKOFF_MB = (80, 64)
 
 # Hand l3_buf=0 to the operator so it runs its own
 # ``xpu_malloc(..., XPU_MEM_L3)`` (hybrid_attention_with_mixed_cache_block.cc:92)
@@ -596,7 +634,15 @@ if _MIXED_CACHE_SELF_ALLOC:
 
 
 def _mixed_cache_l3_buffer(device, stream):
-    """Return persistent (ptr, nbytes) L3 scratch, shared per device."""
+    """Return persistent (ptr, nbytes) L3 scratch, shared per device.
+
+    When ``DSV4_MIXED_L3_MB`` is not explicitly pinned and the default 90 MB
+    does not fit alongside co-resident L3 users (e.g. MegaMoE reserving ~10 MB
+    on a 96 MB L3), steps down through ``_MIXED_CACHE_L3_BACKOFF_MB`` to stay
+    on real on-chip L3 before falling back to GM. Any failed ``xpu_malloc``
+    clears ``cudaGetLastError()`` so the fallback never poisons subsequent
+    PyTorch allocations with a sticky OOM.
+    """
     buffers = getattr(_mixed_cache_l3_buffer, "_buffers", None)
     if buffers is None:
         buffers = {}
@@ -611,15 +657,41 @@ def _mixed_cache_l3_buffer(device, stream):
     if entry is not None:
         return entry[0], entry[1]
 
-    nbytes = _MIXED_CACHE_L3_BYTES
+    req_nbytes = _MIXED_CACHE_L3_BYTES
+    l3_candidates = [req_nbytes]
+    if not _MIXED_CACHE_L3_EXPLICIT:
+        for mb in _MIXED_CACHE_L3_BACKOFF_MB:
+            cand = mb * 1024 * 1024
+            if cand < req_nbytes and cand not in l3_candidates:
+                l3_candidates.append(cand)
+
+    nbytes = req_nbytes
     keepalive = None
-    try:
-        with torch.cuda.device(device):
-            ptr = _xpu_malloc_l3(nbytes)
-    except Exception as exc:
+    ptr = None
+    last_exc = None
+    with torch.cuda.device(device):
+        for cand_bytes in l3_candidates:
+            try:
+                ptr = _xpu_malloc_l3(cand_bytes)
+                nbytes = cand_bytes
+                if cand_bytes != req_nbytes:
+                    logger.warning(
+                        "xpu_malloc(XPU_MEM_L3, %d) failed (%r); stepped down "
+                        "to %d MB on real on-chip L3",
+                        req_nbytes,
+                        last_exc,
+                        cand_bytes // (1 << 20),
+                    )
+                break
+            except Exception as exc:
+                last_exc = exc
+
+    if ptr is None:
         from torch_xmlir.xpu.memory import use_l3
 
-        logger.error("xpu_malloc(XPU_MEM_L3, %d) failed (%r); GM fallback", nbytes, exc)
+        logger.error(
+            "xpu_malloc(XPU_MEM_L3, %d) failed (%r); GM fallback", nbytes, last_exc
+        )
         with use_l3():
             keepalive = torch.empty(nbytes, dtype=torch.uint8, device=device)
         ptr = keepalive.data_ptr()
