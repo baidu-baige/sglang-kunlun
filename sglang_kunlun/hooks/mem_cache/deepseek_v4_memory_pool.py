@@ -47,13 +47,11 @@ import logging
 import os
 
 import torch
-
 from sglang.srt.plugins.hook_registry import HookType, plugin_hook
 
 from ._align import alloc_2m_aligned, empty_cache
 
 logger = logging.getLogger(__name__)
-
 
 
 def _is_bf16(self) -> bool:
@@ -81,11 +79,16 @@ def create_buffer_kunlun(original_fn, self, *, num_pages):
         # Build the layout here rather than calling the original: its fp8-584 buffer
         # would be discarded anyway, and it is pool-sized.
         self.kv_cache_total_dim = 512
-        self.bytes_per_page_padded = self.page_size * 512  # elements/page
+        # Bytes, not elements: the HiCache assembler sizes the host mirror of this
+        # pool with it (host item_bytes), so an element count halves the host page.
+        self.bytes_per_page_padded = self.page_size * 512 * self.store_dtype.itemsize
         logger.info(
             "sglang-kunlun: DSV4 bf16 KV pool create_buffer page_size=%d "
             "elems_per_page=%d store_dtype=%s num_pages=%d",
-            self.page_size, self.page_size * 512, self.store_dtype, num_pages,
+            self.page_size,
+            self.page_size * 512,
+            self.store_dtype,
+            num_pages,
         )
         return alloc_2m_aligned(
             (num_pages, self.page_size * 512), self.store_dtype, self.device
@@ -142,7 +145,8 @@ def _log_infos(tag, lens):
     from collections import Counter
 
     logger.warning(
-        "sglang-kunlun[bufinfo:%s]: n=%d sizes=%s", tag, len(lens), dict(Counter(lens)))
+        "sglang-kunlun[bufinfo:%s]: n=%d sizes=%s", tag, len(lens), dict(Counter(lens))
+    )
 
 
 @plugin_hook(
