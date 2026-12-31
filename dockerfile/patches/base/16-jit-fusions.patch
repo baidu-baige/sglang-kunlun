@@ -1,0 +1,2968 @@
+Subject: [PATCH 16/21] glm53: jit-fusions
+
+Keep paired wrappers and kernels for packing, normalization and indexing. Check optional dispatch and fallback.
+
+diff --git a/python/sglang/kernels/jit/csrc/elementwise/kv_latent_pack.cuh b/python/sglang/kernels/jit/csrc/elementwise/kv_latent_pack.cuh
+new file mode 100644
+index 0000000000..b03f5b3897
+--- /dev/null
++++ b/python/sglang/kernels/jit/csrc/elementwise/kv_latent_pack.cuh
+@@ -0,0 +1,331 @@
++// ===========================================================================
++// Fused KV-latent AllGather-input pack  (GLM 5.2 NSA prefill context-parallel)
++// ---------------------------------------------------------------------------
++// Baseline (nsys) on the CP pre-AllGather hot path
++// (python/sglang/srt/models/deepseek_v2.py::DeepseekV2AttentionMLA.rebuild_cp_kv_cache):
++//
++//     latent_cache[..., :kv_lora_rank] = k_nope.squeeze(1)   # elementwise_kernel
++//     latent_cache[..., kv_lora_rank:] = k_pe.squeeze(1)     # elementwise_kernel
++//     latent_cache = latent_cache.contiguous()               # copy kernel
++//     latent_cache_output = cp_all_gather_rerange_output(latent_cache, ...)
++//
++// `latent_cache` here is a `dim=-1` narrow of the wider fused qkv_latent
++// tensor (row-stride == qkv_latent width, not kv_lora_rank+qk_rope_head_dim),
++// so the two slice-assigns write into a *strided* view; the eager path then
++// pays a 3rd full-tensor copy (`.contiguous()`) just to materialize a packed
++// buffer for the AllGather. This kernel fuses all three into ONE launch: it
++// reads `k_nope` / `k_pe` (each may itself be a strided view) and writes
++// directly into a FRESH contiguous `[N, kv_lora_rank + qk_rope_head_dim]`
++// buffer that is immediately ready as the AllGather input.
++//
++// This op is pure memory movement (no arithmetic). Three kernel variants,
++// selected by shape-regime dispatch in the Python wrapper (see
++// project/op/glm52_kv_latent_pack/readme.md for the full ncu-driven
++// derivation of each):
++//   v1: one CTA/row, BLK threads cooperate on both segments. Fastest at
++//       small N (decode, N<=1024) where grid is already launch-floor bound.
++//   v2: one WARP/row, kRowsPerBlock warps/block. Gives each lane 2 back-
++//       to-back vectorized loads (vs <=1 in v1) -> Achieved Occupancy
++//       47.9%->77.2% at N=16384. Best for 1024<N<=4096.
++//   v3: persistent grid-stride wrapper around v2, grid capped to
++//       SMs*blocksPerSM (<=1 full wave). Eliminates the partial-wave tail
++//       ncu flagged on v2 (Waves Per SM 1.73->1.00). Best for N>4096.
++// Target arch B200 / sm_100.
++// ===========================================================================
++#include <sgl_kernel/tensor.h>   // For TensorMatcher, SymbolicSize, SymbolicDevice
++#include <sgl_kernel/utils.h>    // For RuntimeCheck, div_ceil
++
++#include <sgl_kernel/runtime.cuh>  // For runtime::get_sm_count, get_blocks_per_sm (v3 persistent dispatch)
++#include <sgl_kernel/type.cuh>     // For dtype_trait / bf16_t / fp16_t / fp32_t aliases
++#include <sgl_kernel/utils.cuh>    // For LaunchKernel, SGL_DEVICE
++
++#include <cstdint>
++#include <cuda_runtime.h>
++
++namespace {
++
++// Self-contained, alignment-tagged raw vector of VEC elements of T. Used
++// purely as a vectorized-copy vehicle (no arithmetic), so this is safe for
++// any dtype (bf16 / fp16 / fp32) without depending on a math-oriented packed
++// vector type.
++template <typename T, uint32_t VEC>
++struct alignas(sizeof(T) * VEC) PackVec {
++  T data[VEC];
++};
++
++template <typename T>
++struct PackKvLatentParams {
++  const T* __restrict__ k_nope;  // [num_rows, dim_nope], row-stride = nope_stride
++  const T* __restrict__ k_pe;    // [num_rows, dim_rope], row-stride = pe_stride
++  T* __restrict__ out;           // [num_rows, dim_nope + dim_rope], row-stride = out_stride
++  int64_t nope_stride;           // elements
++  int64_t pe_stride;             // elements
++  int64_t out_stride;            // elements (== dim_nope + dim_rope for a fresh contiguous out)
++  uint32_t dim_nope;
++  uint32_t dim_rope;
++  uint32_t num_rows;
++};
++
++// Copies `n` contiguous-per-row elements from src to dst using VEC-wide
++// vectorized ld/st, with a scalar tail for n % VEC != 0. `NTHREADS` is the
++// number of threads cooperating on this one segment (may be < blockDim.x
++// when multiple rows share a block, e.g. one warp per row); `tid` is the
++// caller-supplied cooperating-thread index (threadIdx.x, or lane id).
++template <typename T, uint32_t VEC, uint32_t NTHREADS>
++SGL_DEVICE void copy_segment(const T* __restrict__ src, T* __restrict__ dst, uint32_t n, uint32_t tid) {
++  using V = PackVec<T, VEC>;
++  const uint32_t nvec = n / VEC;
++  const auto* vsrc = reinterpret_cast<const V*>(src);
++  auto* vdst = reinterpret_cast<V*>(dst);
++  for (uint32_t v = tid; v < nvec; v += NTHREADS) {
++    vdst[v] = vsrc[v];
++  }
++  for (uint32_t c = nvec * VEC + tid; c < n; c += NTHREADS) {
++    dst[c] = src[c];
++  }
++}
++
++// v1: one block = one row, BLK threads cooperate on both segments.
++template <typename T, uint32_t VEC, uint32_t BLK>
++__launch_bounds__(BLK) __global__
++void pack_kv_latent_kernel(const PackKvLatentParams<T> __grid_constant__ p) {
++  const uint32_t row = blockIdx.x;
++  if (row >= p.num_rows) return;
++
++  const T* nope_row = p.k_nope + static_cast<int64_t>(row) * p.nope_stride;
++  const T* pe_row = p.k_pe + static_cast<int64_t>(row) * p.pe_stride;
++  T* out_row = p.out + static_cast<int64_t>(row) * p.out_stride;
++
++  copy_segment<T, VEC, BLK>(nope_row, out_row, p.dim_nope, threadIdx.x);
++  copy_segment<T, VEC, BLK>(pe_row, out_row + p.dim_nope, p.dim_rope, threadIdx.x);
++}
++
++// v2: one WARP = one row, kRowsPerBlock warps (= kRowsPerBlock*32 threads)
++// per block. No cross-row synchronization needed (independent rows).
++template <typename T, uint32_t VEC, uint32_t kRowsPerBlock>
++__launch_bounds__(kRowsPerBlock * 32) __global__
++void pack_kv_latent_kernel_v2(const PackKvLatentParams<T> __grid_constant__ p) {
++  constexpr uint32_t kThreadsPerRow = 32;
++  const uint32_t tid = threadIdx.x;
++  const uint32_t row_in_block = tid / kThreadsPerRow;
++  const uint32_t lane = tid % kThreadsPerRow;
++  const uint32_t row = blockIdx.x * kRowsPerBlock + row_in_block;
++  if (row >= p.num_rows) return;
++
++  const T* nope_row = p.k_nope + static_cast<int64_t>(row) * p.nope_stride;
++  const T* pe_row = p.k_pe + static_cast<int64_t>(row) * p.pe_stride;
++  T* out_row = p.out + static_cast<int64_t>(row) * p.out_stride;
++
++  copy_segment<T, VEC, kThreadsPerRow>(nope_row, out_row, p.dim_nope, lane);
++  copy_segment<T, VEC, kThreadsPerRow>(pe_row, out_row + p.dim_nope, p.dim_rope, lane);
++}
++
++// v3: persistent variant of v2 -- grid-stride over row-groups, grid capped to
++// SMs * blocksPerSM so the kernel launches at most one "full wave" (no
++// partial tail wave).
++template <typename T, uint32_t VEC, uint32_t kRowsPerBlock>
++__launch_bounds__(kRowsPerBlock * 32) __global__
++void pack_kv_latent_kernel_v3_persist(const PackKvLatentParams<T> __grid_constant__ p) {
++  constexpr uint32_t kThreadsPerRow = 32;
++  const uint32_t tid = threadIdx.x;
++  const uint32_t row_in_block = tid / kThreadsPerRow;
++  const uint32_t lane = tid % kThreadsPerRow;
++  const uint32_t rows_per_grid_step = gridDim.x * kRowsPerBlock;
++
++  for (uint32_t row = blockIdx.x * kRowsPerBlock + row_in_block; row < p.num_rows;
++       row += rows_per_grid_step) {
++    const T* nope_row = p.k_nope + static_cast<int64_t>(row) * p.nope_stride;
++    const T* pe_row = p.k_pe + static_cast<int64_t>(row) * p.pe_stride;
++    T* out_row = p.out + static_cast<int64_t>(row) * p.out_stride;
++
++    copy_segment<T, VEC, kThreadsPerRow>(nope_row, out_row, p.dim_nope, lane);
++    copy_segment<T, VEC, kThreadsPerRow>(pe_row, out_row + p.dim_nope, p.dim_rope, lane);
++  }
++}
++
++// ---------------------------------------------------------------------------
++// Host wrapper. Template args: <dtype, vec_size, block_threads>.
++// ---------------------------------------------------------------------------
++template <typename T, int64_t kVecSize, int64_t kBlockThreads>
++struct PackKvLatentKernel {
++  static constexpr uint32_t kVEC = static_cast<uint32_t>(kVecSize);
++  static constexpr uint32_t kBLK = static_cast<uint32_t>(kBlockThreads);
++  static constexpr auto kernel = pack_kv_latent_kernel<T, kVEC, kBLK>;
++
++  static_assert(kVEC == 8 || kVEC == 4 || kVEC == 2 || kVEC == 1, "unsupported VEC");
++  static_assert(kBLK % 32 == 0 && kBLK <= 1024, "block_threads must be a multiple of 32, <= 1024");
++
++  static void run(
++      const tvm::ffi::TensorView k_nope,
++      const tvm::ffi::TensorView k_pe,
++      const tvm::ffi::TensorView out) {
++    using namespace host;
++    auto device = SymbolicDevice{};
++    device.set_options<kDLCUDA>();
++
++    auto N = SymbolicSize{"num_rows"};
++    auto Dn = SymbolicSize{"dim_nope"};
++    auto Dr = SymbolicSize{"dim_rope"};
++    auto D = SymbolicSize{"out_dim"};
++    auto SN = SymbolicSize{"nope_stride"};
++    auto SR = SymbolicSize{"pe_stride"};
++    auto SO = SymbolicSize{"out_stride"};
++
++    TensorMatcher({N, Dn}).with_strides({SN, 1}).with_dtype<T>().with_device(device).verify(k_nope);
++    TensorMatcher({N, Dr}).with_strides({SR, 1}).with_dtype<T>().with_device(device).verify(k_pe);
++    TensorMatcher({N, D}).with_strides({SO, 1}).with_dtype<T>().with_device(device).verify(out);
++
++    const auto n = static_cast<uint32_t>(N.unwrap());
++    const auto dim_nope = static_cast<uint32_t>(Dn.unwrap());
++    const auto dim_rope = static_cast<uint32_t>(Dr.unwrap());
++    const auto out_dim = static_cast<uint32_t>(D.unwrap());
++
++    RuntimeCheck(out_dim == dim_nope + dim_rope, "out last dim must equal dim_nope + dim_rope");
++    RuntimeCheck(
++        kVEC == 1 || (dim_nope % kVEC == 0 && dim_rope % kVEC == 0),
++        "dim_nope and dim_rope must both be divisible by vec_size");
++    if (n == 0) return;
++
++    const auto params = PackKvLatentParams<T>{
++        .k_nope = static_cast<const T*>(k_nope.data_ptr()),
++        .k_pe = static_cast<const T*>(k_pe.data_ptr()),
++        .out = static_cast<T*>(out.data_ptr()),
++        .nope_stride = SN.unwrap(),
++        .pe_stride = SR.unwrap(),
++        .out_stride = SO.unwrap(),
++        .dim_nope = dim_nope,
++        .dim_rope = dim_rope,
++        .num_rows = n,
++    };
++    LaunchKernel(dim3(n), dim3(kBLK), device.unwrap())(kernel, params);
++  }
++};
++
++// ---------------------------------------------------------------------------
++// v2 host wrapper: warp-per-row, kRowsPerBlock rows/block (32*kRowsPerBlock
++// threads/block). Template args: <dtype, vec_size, rows_per_block>.
++// ---------------------------------------------------------------------------
++template <typename T, int64_t kVecSize, int64_t kRowsPerBlockArg>
++struct PackKvLatentKernelV2 {
++  static constexpr uint32_t kVEC = static_cast<uint32_t>(kVecSize);
++  static constexpr uint32_t kRPB = static_cast<uint32_t>(kRowsPerBlockArg);
++  static constexpr auto kernel = pack_kv_latent_kernel_v2<T, kVEC, kRPB>;
++
++  static_assert(kVEC == 8 || kVEC == 4 || kVEC == 2 || kVEC == 1, "unsupported VEC");
++  static_assert(kRPB >= 1 && kRPB <= 32, "rows_per_block must be in [1, 32]");
++
++  static void run(
++      const tvm::ffi::TensorView k_nope,
++      const tvm::ffi::TensorView k_pe,
++      const tvm::ffi::TensorView out) {
++    using namespace host;
++    auto device = SymbolicDevice{};
++    device.set_options<kDLCUDA>();
++
++    auto N = SymbolicSize{"num_rows"};
++    auto Dn = SymbolicSize{"dim_nope"};
++    auto Dr = SymbolicSize{"dim_rope"};
++    auto D = SymbolicSize{"out_dim"};
++    auto SN = SymbolicSize{"nope_stride"};
++    auto SR = SymbolicSize{"pe_stride"};
++    auto SO = SymbolicSize{"out_stride"};
++
++    TensorMatcher({N, Dn}).with_strides({SN, 1}).with_dtype<T>().with_device(device).verify(k_nope);
++    TensorMatcher({N, Dr}).with_strides({SR, 1}).with_dtype<T>().with_device(device).verify(k_pe);
++    TensorMatcher({N, D}).with_strides({SO, 1}).with_dtype<T>().with_device(device).verify(out);
++
++    const auto n = static_cast<uint32_t>(N.unwrap());
++    const auto dim_nope = static_cast<uint32_t>(Dn.unwrap());
++    const auto dim_rope = static_cast<uint32_t>(Dr.unwrap());
++    const auto out_dim = static_cast<uint32_t>(D.unwrap());
++
++    RuntimeCheck(out_dim == dim_nope + dim_rope, "out last dim must equal dim_nope + dim_rope");
++    RuntimeCheck(
++        kVEC == 1 || (dim_nope % kVEC == 0 && dim_rope % kVEC == 0),
++        "dim_nope and dim_rope must both be divisible by vec_size");
++    if (n == 0) return;
++
++    const auto params = PackKvLatentParams<T>{
++        .k_nope = static_cast<const T*>(k_nope.data_ptr()),
++        .k_pe = static_cast<const T*>(k_pe.data_ptr()),
++        .out = static_cast<T*>(out.data_ptr()),
++        .nope_stride = SN.unwrap(),
++        .pe_stride = SR.unwrap(),
++        .out_stride = SO.unwrap(),
++        .dim_nope = dim_nope,
++        .dim_rope = dim_rope,
++        .num_rows = n,
++    };
++    const auto grid = host::div_ceil(n, kRPB);
++    LaunchKernel(dim3(grid), dim3(kRPB * 32), device.unwrap())(kernel, params);
++  }
++};
++
++// ---------------------------------------------------------------------------
++// v3 host wrapper: persistent grid-stride variant of v2. Grid is capped to
++// SMs * blocksPerSM (at most one full wave, no partial tail wave).
++// Template args: <dtype, vec_size, rows_per_block>.
++// ---------------------------------------------------------------------------
++template <typename T, int64_t kVecSize, int64_t kRowsPerBlockArg>
++struct PackKvLatentKernelV3Persist {
++  static constexpr uint32_t kVEC = static_cast<uint32_t>(kVecSize);
++  static constexpr uint32_t kRPB = static_cast<uint32_t>(kRowsPerBlockArg);
++  static constexpr auto kernel = pack_kv_latent_kernel_v3_persist<T, kVEC, kRPB>;
++
++  static_assert(kVEC == 8 || kVEC == 4 || kVEC == 2 || kVEC == 1, "unsupported VEC");
++  static_assert(kRPB >= 1 && kRPB <= 32, "rows_per_block must be in [1, 32]");
++
++  static void run(
++      const tvm::ffi::TensorView k_nope,
++      const tvm::ffi::TensorView k_pe,
++      const tvm::ffi::TensorView out) {
++    using namespace host;
++    auto device = SymbolicDevice{};
++    device.set_options<kDLCUDA>();
++
++    auto N = SymbolicSize{"num_rows"};
++    auto Dn = SymbolicSize{"dim_nope"};
++    auto Dr = SymbolicSize{"dim_rope"};
++    auto D = SymbolicSize{"out_dim"};
++    auto SN = SymbolicSize{"nope_stride"};
++    auto SR = SymbolicSize{"pe_stride"};
++    auto SO = SymbolicSize{"out_stride"};
++
++    TensorMatcher({N, Dn}).with_strides({SN, 1}).with_dtype<T>().with_device(device).verify(k_nope);
++    TensorMatcher({N, Dr}).with_strides({SR, 1}).with_dtype<T>().with_device(device).verify(k_pe);
++    TensorMatcher({N, D}).with_strides({SO, 1}).with_dtype<T>().with_device(device).verify(out);
++
++    const auto n = static_cast<uint32_t>(N.unwrap());
++    const auto dim_nope = static_cast<uint32_t>(Dn.unwrap());
++    const auto dim_rope = static_cast<uint32_t>(Dr.unwrap());
++    const auto out_dim = static_cast<uint32_t>(D.unwrap());
++
++    RuntimeCheck(out_dim == dim_nope + dim_rope, "out last dim must equal dim_nope + dim_rope");
++    RuntimeCheck(
++        kVEC == 1 || (dim_nope % kVEC == 0 && dim_rope % kVEC == 0),
++        "dim_nope and dim_rope must both be divisible by vec_size");
++    if (n == 0) return;
++
++    const auto params = PackKvLatentParams<T>{
++        .k_nope = static_cast<const T*>(k_nope.data_ptr()),
++        .k_pe = static_cast<const T*>(k_pe.data_ptr()),
++        .out = static_cast<T*>(out.data_ptr()),
++        .nope_stride = SN.unwrap(),
++        .pe_stride = SR.unwrap(),
++        .out_stride = SO.unwrap(),
++        .dim_nope = dim_nope,
++        .dim_rope = dim_rope,
++        .num_rows = n,
++    };
++    const auto dev = device.unwrap();
++    const uint32_t sm = runtime::get_sm_count(dev.device_id);
++    const uint32_t bpsm = runtime::get_blocks_per_sm(kernel, static_cast<int32_t>(kRPB * 32));
++    const uint32_t row_groups = div_ceil(n, kRPB);
++    uint32_t grid = sm * (bpsm == 0u ? 1u : bpsm);
++    if (grid > row_groups) grid = row_groups;
++    if (grid == 0u) grid = 1u;
++    LaunchKernel(dim3(grid), dim3(kRPB * 32), dev)(kernel, params);
++  }
++};
++
++}  // namespace
+diff --git a/python/sglang/kernels/jit/csrc/elementwise/qkv_norm_quant.cuh b/python/sglang/kernels/jit/csrc/elementwise/qkv_norm_quant.cuh
+new file mode 100644
+index 0000000000..522198705b
+--- /dev/null
++++ b/python/sglang/kernels/jit/csrc/elementwise/qkv_norm_quant.cuh
+@@ -0,0 +1,500 @@
++// ===========================================================================
++// Fused Q-latent RMSNorm + per-token group FP8 quant  +  KV-latent RMSNorm
++// ---------------------------------------------------------------------------
++// GLM 5.2 / DeepSeek-style MLA `forward_absorb_prepare` hot path.
++//
++// Baseline (nsys): three back-to-back launches touching the same token row:
++//     RMSNormKernel                    (q  = q_a_layernorm(q))
++//     RMSNormKernel                    (k_nope = kv_a_layernorm(k_nope))
++//     per_token_group_quant_8bit_kernel(q -> fp8 for q_b_proj block-fp8 GEMM)
++//
++// This kernel collapses all three into ONE launch, one CTA per token:
++//   * q  : RMSNorm -> bf16 norm_output  AND  per-token group (128) FP8 quant
++//          with UE8M0 column-major TMA-aligned scale (deep_gemm drop-in).
++//   * k  : RMSNorm -> bf16 norm_output (unquantized).
++//
++// The q half is bit-identical to the upstream `RMSNormPerTokenQuantKernel`
++// (csrc/deepseek_v4/fused_rmsnorm_per_token_quant.cuh): same rsqrt.approx.ftz
++// reduction, same UE8M0 scale math, same scale layout. We only add a second
++// RMSNorm phase for k_nope inside the same CTA so the third launch (and its
++// extra HBM round-trip of the k row) disappears.
++//
++// iter3+: the kernel is specialised on compile-time q/k hidden dims so the
++// block size and occupancy (`__launch_bounds__`) are known at compile time and
++// the inner loops fully unroll.
++// ===========================================================================
++#include <sgl_kernel/tensor.h>
++#include <sgl_kernel/utils.h>
++
++#include <sgl_kernel/type.cuh>
++#include <sgl_kernel/utils.cuh>
++#include <sgl_kernel/warp.cuh>
++
++#include <algorithm>
++#include <cstdint>
++#include <cuda_fp8.h>
++
++namespace {
++
++struct QKVNormQuantParams {
++  // q side (norm + fp8 group quant)
++  const bf16_t* __restrict__ q_input;
++  const bf16_t* __restrict__ q_weight;
++  bf16_t* __restrict__ q_norm_output;
++  fp8_e4m3_t* __restrict__ q_output;
++  void* __restrict__ q_output_scale;
++  int64_t q_input_stride;
++  int64_t q_norm_output_stride;
++  int64_t q_output_stride;
++  uint32_t q_output_scale_stride;
++  float q_eps;
++  // k side (norm only)
++  const bf16_t* __restrict__ k_input;
++  const bf16_t* __restrict__ k_weight;
++  bf16_t* __restrict__ k_norm_output;
++  int64_t k_input_stride;
++  int64_t k_norm_output_stride;
++  float k_eps;
++  // shared fp8 clamp range
++  float min_8bit;
++  float max_8bit;
++};
++
++// ---------------------------------------------------------------------------
++// Device helpers (mirrors upstream fused_rmsnorm_per_token_quant.cuh so the q
++// half stays numerically bit-identical to the shipping kernel).
++// ---------------------------------------------------------------------------
++SGL_DEVICE float rsqrt_approx_ftz(float x) {
++  float y;
++  asm volatile("rsqrt.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
++  return y;
++}
++
++SGL_DEVICE float shfl_xor_sync_f32(float x, int lane_mask) {
++  float y;
++  asm volatile("shfl.sync.bfly.b32 %0, %1, %2, 0x1f, 0xffffffff;"
++               : "=f"(y)
++               : "f"(x), "r"(lane_mask));
++  return y;
++}
++
++SGL_DEVICE float fast_pow2(int x) {
++  return __uint_as_float(static_cast<uint32_t>(x + 127) << 23);
++}
++
++SGL_DEVICE int fast_log2_ceil(float x) {
++  const uint32_t bits = __float_as_uint(x);
++  const int exp = static_cast<int>((bits >> 23) & 0xffu);
++  const uint32_t mant = bits & 0x7fffffu;
++  return exp - 127 + (mant != 0u);
++}
++
++SGL_DEVICE float2 fmul2_rn(float2 a, float2 b) {
++#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
++  return __fmul2_rn(a, b);
++#else
++  return float2{a.x * b.x, a.y * b.y};
++#endif
++}
++
++template <uint32_t kGroupThreads>
++SGL_DEVICE float group_reduce_max_float(float val) {
++  static_assert(kGroupThreads > 0 && kGroupThreads <= 32);
++  static_assert((kGroupThreads & (kGroupThreads - 1)) == 0);
++#pragma unroll
++  for (uint32_t offset = kGroupThreads / 2; offset > 0; offset >>= 1) {
++    val = fmaxf(val, __shfl_xor_sync(0xffffffff, val, offset, kGroupThreads));
++  }
++  return val;
++}
++
++template <bool kScaleUE8M0>
++SGL_DEVICE void calculate_scales(float amax, float& quant_scale, float& dequant_scale, uint32_t& ue8m0_exp) {
++  constexpr float kMax8Bit = 448.0f;
++  constexpr float kMax8BitInv = 1.0f / kMax8Bit;
++  const float raw_dequant_scale = amax * kMax8BitInv;
++  if constexpr (kScaleUE8M0) {
++    const int exp_dequant_scale = fast_log2_ceil(raw_dequant_scale);
++    quant_scale = fast_pow2(-exp_dequant_scale);
++    dequant_scale = 0.0f;
++    ue8m0_exp = static_cast<uint32_t>(exp_dequant_scale + 127);
++  } else {
++    quant_scale = kMax8Bit / amax;
++    dequant_scale = raw_dequant_scale;
++    ue8m0_exp = 0;
++  }
++}
++
++SGL_DEVICE __nv_fp8x2_storage_t pack_fp8(float x, float y, float min_8bit, float max_8bit) {
++  float2 outputx2 = {fmaxf(min_8bit, fminf(x, max_8bit)), fmaxf(min_8bit, fminf(y, max_8bit))};
++  return __nv_cvt_float2_to_fp8x2(outputx2, __NV_SATFINITE, __NV_E4M3);
++}
++
++template <uint32_t VEC_SIZE, typename T>
++SGL_DEVICE void load_vec_scalar(const T* ptr, T (&vec)[VEC_SIZE]) {
++#pragma unroll
++  for (uint32_t i = 0; i < VEC_SIZE; ++i) vec[i] = ptr[i];
++}
++
++template <uint32_t VEC_SIZE, typename T>
++SGL_DEVICE void load_vec(const T* ptr, T (&vec)[VEC_SIZE]) {
++  constexpr uint32_t kBytes = VEC_SIZE * sizeof(T);
++  if constexpr (kBytes == sizeof(uint4) * 2) {
++    auto* dst = reinterpret_cast<uint4*>(vec);
++    const auto* src = reinterpret_cast<const uint4*>(ptr);
++    dst[0] = src[0];
++    dst[1] = src[1];
++  } else if constexpr (kBytes == sizeof(uint4)) {
++    *reinterpret_cast<uint4*>(vec) = *reinterpret_cast<const uint4*>(ptr);
++  } else {
++#pragma unroll
++    for (uint32_t i = 0; i < VEC_SIZE; ++i) vec[i] = ptr[i];
++  }
++}
++
++template <uint32_t VEC_SIZE, typename T>
++SGL_DEVICE void store_vec_scalar(T* ptr, const T (&vec)[VEC_SIZE]) {
++#pragma unroll
++  for (uint32_t i = 0; i < VEC_SIZE; ++i) ptr[i] = vec[i];
++}
++
++template <uint32_t VEC_SIZE, typename T>
++SGL_DEVICE void store_vec(T* ptr, const T (&vec)[VEC_SIZE]) {
++  constexpr uint32_t kBytes = VEC_SIZE * sizeof(T);
++  if constexpr (kBytes == sizeof(uint4) * 2) {
++    auto* dst = reinterpret_cast<uint4*>(ptr);
++    const auto* src = reinterpret_cast<const uint4*>(vec);
++    dst[0] = src[0];
++    dst[1] = src[1];
++  } else if constexpr (kBytes == sizeof(uint4)) {
++    *reinterpret_cast<uint4*>(ptr) = *reinterpret_cast<const uint4*>(vec);
++  } else {
++#pragma unroll
++    for (uint32_t i = 0; i < VEC_SIZE; ++i) ptr[i] = vec[i];
++  }
++}
++
++template <uint32_t VEC_SIZE>
++SGL_DEVICE void store_vec(fp8_e4m3_t* ptr, const fp8_e4m3_t (&vec)[VEC_SIZE]) {
++  constexpr uint32_t kBytes = VEC_SIZE * sizeof(fp8_e4m3_t);
++  if constexpr (kBytes == sizeof(uint4)) {
++    *reinterpret_cast<uint4*>(ptr) = *reinterpret_cast<const uint4*>(vec);
++  } else if constexpr (kBytes == sizeof(uint2)) {
++    *reinterpret_cast<uint2*>(ptr) = *reinterpret_cast<const uint2*>(vec);
++  } else {
++    static_assert(kBytes == sizeof(uint4) || kBytes == sizeof(uint2));
++  }
++}
++
++// Block-wide sum-of-squares -> reciprocal RMS (smem holds >= num_warps floats).
++SGL_DEVICE float block_rms_rcp(float sum_sq, float* smem, uint32_t ty, uint32_t tx, uint32_t num_warps,
++                               uint32_t hidden_dim, float eps) {
++  using namespace device;
++#pragma unroll
++  for (uint32_t offset = kWarpThreads / 2; offset > 0; offset /= 2) {
++    sum_sq += shfl_xor_sync_f32(sum_sq, offset);
++  }
++  smem[ty] = sum_sq;
++  __syncthreads();
++  if (ty == 0) {
++    float v = tx < num_warps ? smem[tx] : 0.0f;
++#pragma unroll
++    for (uint32_t offset = kWarpThreads / 2; offset > 0; offset /= 2) {
++      v += shfl_xor_sync_f32(v, offset);
++    }
++    smem[0] = v;
++  }
++  __syncthreads();
++  return rsqrt_approx_ftz(smem[0] / static_cast<float>(hidden_dim) + eps);
++}
++
++// ---------------------------------------------------------------------------
++// Compile-time block geometry helpers.
++// ---------------------------------------------------------------------------
++constexpr uint32_t kMaxU(uint32_t a, uint32_t b) { return a > b ? a : b; }
++constexpr uint32_t kMinU(uint32_t a, uint32_t b) { return a < b ? a : b; }
++constexpr uint32_t div_ceil_c(uint32_t a, uint32_t b) { return (a + b - 1) / b; }
++
++// Block threads = ceil-to-warp of max(q,k) row / VEC_SIZE, capped at 1024.
++template <uint32_t VEC_SIZE, uint32_t kQHidden, uint32_t kKHidden>
++constexpr uint32_t kBlockThreads() {
++  constexpr uint32_t raw = kMinU(1024u, kMaxU(kQHidden, kKHidden) / VEC_SIZE);
++  return div_ceil_c(raw, 32u) * 32u;
++}
++
++// Occupancy target (threads/SM) used for the __launch_bounds__ min-blocks hint.
++// iter3 introduced this (2048 = full occupancy on sm_100) and it removed the
++// large-N regression. iter5 tried pushing to 3072 but that spilled registers
++// and regressed the default path at mid/large N, so 2048 is the locked value.
++#ifndef QKV_OCC_TARGET
++#define QKV_OCC_TARGET 2048u
++#endif
++
++template <uint32_t kBlock>
++constexpr uint32_t kMinBlocksPerSM() {
++  constexpr uint32_t b = kMinU(32u, kMaxU(1u, QKV_OCC_TARGET / kBlock));
++  return b;
++}
++
++// ---------------------------------------------------------------------------
++// Fused kernel: one CTA per token. Phase Q (norm + fp8 group quant), then
++// Phase K (norm only). Specialised on compile-time hidden dims.
++// ---------------------------------------------------------------------------
++template <uint32_t VEC_SIZE, uint32_t kGroupSize, uint32_t kQHidden, uint32_t kKHidden, bool kScaleUE8M0,
++          bool kUsePDL, bool kWriteQNorm>
++__launch_bounds__(kBlockThreads<VEC_SIZE, kQHidden, kKHidden>(),
++                  kMinBlocksPerSM<kBlockThreads<VEC_SIZE, kQHidden, kKHidden>()>())
++__global__ void qkv_norm_quant_kernel(const QKVNormQuantParams __grid_constant__ params) {
++  using namespace device;
++  static_assert(kGroupSize % VEC_SIZE == 0);
++  static_assert(kQHidden % kGroupSize == 0 && kQHidden % VEC_SIZE == 0);
++  static_assert(kKHidden % VEC_SIZE == 0);
++  constexpr uint32_t kQuantGroupThreads = kGroupSize / VEC_SIZE;
++  constexpr bool kKSingleWarp = kKHidden <= kWarpThreads * VEC_SIZE;
++
++  const uint32_t bx = blockIdx.x;
++  const uint32_t tx = threadIdx.x;
++  const uint32_t ty = threadIdx.y;
++  const uint32_t num_warps = blockDim.y;
++  const uint32_t thread_id = tx + ty * kWarpThreads;
++  const uint32_t offset = thread_id * VEC_SIZE;
++  extern __shared__ float smem[];
++
++  PDLWaitPrimary<kUsePDL>();
++
++  // ---------------------------- Phase Q ------------------------------------
++  {
++    const bool valid = offset < kQHidden;
++    const auto input_row = params.q_input + static_cast<int64_t>(bx) * params.q_input_stride;
++    const auto norm_row = params.q_norm_output + static_cast<int64_t>(bx) * params.q_norm_output_stride;
++    const auto out_row = params.q_output + static_cast<int64_t>(bx) * params.q_output_stride;
++    const bool cont_in = params.q_input_stride == static_cast<int64_t>(kQHidden);
++    const bool cont_norm = params.q_norm_output_stride == static_cast<int64_t>(kQHidden);
++    const bool cont_out = params.q_output_stride == static_cast<int64_t>(kQHidden);
++
++    alignas(16) bf16_t input_vec[VEC_SIZE];
++    float sum_sq = 0.0f;
++    if (valid) {
++      if (cont_in) load_vec(input_row + offset, input_vec);
++      else load_vec_scalar(input_row + offset, input_vec);
++#pragma unroll
++      for (uint32_t j = 0; j < VEC_SIZE; ++j) {
++        const float v = static_cast<float>(input_vec[j]);
++        sum_sq += v * v;
++      }
++    }
++
++    const float rms_rcp = block_rms_rcp(sum_sq, smem, ty, tx, num_warps, kQHidden, params.q_eps);
++
++    alignas(16) bf16_t weight_vec[VEC_SIZE];
++    if (valid) load_vec(params.q_weight + offset, weight_vec);
++
++    float local_absmax = 1e-10f;
++    if (valid) {
++#pragma unroll
++      for (uint32_t j = 0; j < VEC_SIZE; ++j) {
++        const float norm_val = static_cast<float>(input_vec[j]) * rms_rcp * static_cast<float>(weight_vec[j]);
++        input_vec[j] = cast<bf16_t>(norm_val);
++        local_absmax = fmaxf(local_absmax, fabsf(static_cast<float>(input_vec[j])));
++      }
++      if constexpr (kWriteQNorm) {
++        if (cont_norm) store_vec(norm_row + offset, input_vec);
++        else store_vec_scalar(norm_row + offset, input_vec);
++      }
++    }
++
++    const uint32_t lane_id = thread_id % kQuantGroupThreads;
++    const float group_max = group_reduce_max_float<kQuantGroupThreads>(local_absmax);
++
++    float quant_scale = 0.0f, dequant_scale = 0.0f;
++    uint32_t ue8m0_exp = 0;
++    if (lane_id == 0) calculate_scales<kScaleUE8M0>(group_max, quant_scale, dequant_scale, ue8m0_exp);
++    quant_scale = __shfl_sync(kFullMask, quant_scale, 0, kQuantGroupThreads);
++    if constexpr (kScaleUE8M0) {
++      ue8m0_exp = __shfl_sync(kFullMask, ue8m0_exp, 0, kQuantGroupThreads);
++    } else {
++      dequant_scale = __shfl_sync(kFullMask, dequant_scale, 0, kQuantGroupThreads);
++    }
++
++    alignas(16) fp8_e4m3_t fp8[VEC_SIZE];
++    if (valid) {
++      const float2 qsx2 = {quant_scale, quant_scale};
++#pragma unroll
++      for (uint32_t k = 0; k < VEC_SIZE; k += 2) {
++        const float x = static_cast<float>(input_vec[k]);
++        const float y = static_cast<float>(input_vec[k + 1]);
++        const float2 o = fmul2_rn(float2{x, y}, qsx2);
++        reinterpret_cast<__nv_fp8x2_storage_t*>(fp8)[k / 2] = pack_fp8(o.x, o.y, params.min_8bit, params.max_8bit);
++      }
++    }
++
++    if (valid) {
++      if (lane_id == 0) {
++        const uint32_t group_id = offset / kGroupSize;
++        if constexpr (kScaleUE8M0) {
++          const uint32_t so = (group_id / 4u) * params.q_output_scale_stride * 4u + bx * 4u + group_id % 4u;
++          auto* osc = reinterpret_cast<uint8_t*>(params.q_output_scale);
++          osc[so] = static_cast<uint8_t>(ue8m0_exp);
++          constexpr uint32_t num_groups = kQHidden / kGroupSize;
++          constexpr uint32_t remainder = num_groups % 4u;
++          if constexpr (remainder != 0u) {
++            if (group_id == num_groups - 1u) {
++#pragma unroll
++              for (uint32_t shift = 1u; shift < 4u; ++shift)
++                if (shift <= 4u - remainder) osc[so + shift] = 0;
++            }
++          }
++        } else {
++          reinterpret_cast<float*>(params.q_output_scale)[group_id * params.q_output_scale_stride + bx] =
++              dequant_scale;
++        }
++      }
++      if (cont_out) store_vec(out_row + offset, fp8);
++      else store_vec_scalar(out_row + offset, fp8);
++    }
++  }
++
++  // Reuse smem for the k reduction only when k spans >1 warp.
++  if constexpr (!kKSingleWarp) __syncthreads();
++
++  // ---------------------------- Phase K ------------------------------------
++  {
++    const bool valid = offset < kKHidden;
++    const auto input_row = params.k_input + static_cast<int64_t>(bx) * params.k_input_stride;
++    const auto norm_row = params.k_norm_output + static_cast<int64_t>(bx) * params.k_norm_output_stride;
++    const bool cont_in = params.k_input_stride == static_cast<int64_t>(kKHidden);
++    const bool cont_norm = params.k_norm_output_stride == static_cast<int64_t>(kKHidden);
++
++    alignas(16) bf16_t input_vec[VEC_SIZE];
++    float sum_sq = 0.0f;
++    if (valid) {
++      if (cont_in) load_vec(input_row + offset, input_vec);
++      else load_vec_scalar(input_row + offset, input_vec);
++#pragma unroll
++      for (uint32_t j = 0; j < VEC_SIZE; ++j) {
++        const float v = static_cast<float>(input_vec[j]);
++        sum_sq += v * v;
++      }
++    }
++
++    float rms_rcp;
++    if constexpr (kKSingleWarp) {
++#pragma unroll
++      for (uint32_t o = kWarpThreads / 2; o > 0; o /= 2) sum_sq += shfl_xor_sync_f32(sum_sq, o);
++      rms_rcp = rsqrt_approx_ftz(sum_sq / static_cast<float>(kKHidden) + params.k_eps);
++    } else {
++      rms_rcp = block_rms_rcp(sum_sq, smem, ty, tx, num_warps, kKHidden, params.k_eps);
++    }
++
++    if (valid) {
++      alignas(16) bf16_t weight_vec[VEC_SIZE];
++      load_vec(params.k_weight + offset, weight_vec);
++#pragma unroll
++      for (uint32_t j = 0; j < VEC_SIZE; ++j) {
++        const float norm_val = static_cast<float>(input_vec[j]) * rms_rcp * static_cast<float>(weight_vec[j]);
++        input_vec[j] = cast<bf16_t>(norm_val);
++      }
++      if (cont_norm) store_vec(norm_row + offset, input_vec);
++      else store_vec_scalar(norm_row + offset, input_vec);
++    }
++  }
++
++  PDLTriggerSecondary<kUsePDL>();
++}
++
++// ---------------------------------------------------------------------------
++// Host launcher. Template args: <group_size, scale_ue8m0, pdl, q_hidden, k_hidden>.
++// ---------------------------------------------------------------------------
++template <int64_t kGroupSize, bool kScaleUE8M0, bool kUsePDL, bool kWriteQNorm, int64_t kQHidden, int64_t kKHidden>
++struct QKVNormQuantKernel {
++  static_assert(kGroupSize == 32 || kGroupSize == 128);
++  static constexpr uint32_t kVecSize = 16;
++  static constexpr uint32_t kQ = static_cast<uint32_t>(kQHidden);
++  static constexpr uint32_t kK = static_cast<uint32_t>(kKHidden);
++  static constexpr auto kernel =
++      qkv_norm_quant_kernel<kVecSize, static_cast<uint32_t>(kGroupSize), kQ, kK, kScaleUE8M0, kUsePDL, kWriteQNorm>;
++  static constexpr uint32_t kBlock = kBlockThreads<kVecSize, kQ, kK>();
++  static constexpr uint32_t kNumWarps = kBlock / 32u;
++
++  static void run(
++      const tvm::ffi::TensorView q_input,
++      const tvm::ffi::TensorView q_weight,
++      const tvm::ffi::TensorView q_norm_output,
++      const tvm::ffi::TensorView q_output,
++      const tvm::ffi::TensorView q_output_scale,
++      const tvm::ffi::TensorView k_input,
++      const tvm::ffi::TensorView k_weight,
++      const tvm::ffi::TensorView k_norm_output,
++      const double q_eps,
++      const double k_eps,
++      const double min_8bit,
++      const double max_8bit) {
++    using namespace host;
++
++    auto device = SymbolicDevice{};
++    auto M = SymbolicSize{"num_tokens"};
++    auto GQ = SymbolicSize{"q_num_groups"};
++    auto QIS = SymbolicSize{"q_input_stride"};
++    auto QNS = SymbolicSize{"q_norm_output_stride"};
++    auto QOS = SymbolicSize{"q_output_stride"};
++    auto QSS = SymbolicSize{"q_output_scale_stride"};
++    auto KIS = SymbolicSize{"k_input_stride"};
++    auto KNS = SymbolicSize{"k_norm_output_stride"};
++    device.set_options<kDLCUDA>();
++
++    TensorMatcher({M, kQHidden}).with_strides({QIS, 1}).with_dtype<bf16_t>().with_device(device).verify(q_input);
++    TensorMatcher({kQHidden}).with_dtype<bf16_t>().with_device(device).verify(q_weight);
++    TensorMatcher({M, kQHidden}).with_strides({QNS, 1}).with_dtype<bf16_t>().with_device(device).verify(q_norm_output);
++    TensorMatcher({M, kQHidden}).with_strides({QOS, 1}).with_dtype<fp8_e4m3_t>().with_device(device).verify(q_output);
++    if constexpr (kScaleUE8M0) {
++      TensorMatcher({M, GQ}).with_strides({1, QSS}).with_dtype<int32_t>().with_device(device).verify(q_output_scale);
++    } else {
++      TensorMatcher({M, GQ}).with_strides({1, QSS}).with_dtype<fp32_t>().with_device(device).verify(q_output_scale);
++    }
++    TensorMatcher({M, kKHidden}).with_strides({KIS, 1}).with_dtype<bf16_t>().with_device(device).verify(k_input);
++    TensorMatcher({kKHidden}).with_dtype<bf16_t>().with_device(device).verify(k_weight);
++    TensorMatcher({M, kKHidden}).with_strides({KNS, 1}).with_dtype<bf16_t>().with_device(device).verify(k_norm_output);
++
++    const auto num_tokens = static_cast<uint32_t>(M.unwrap());
++    const auto q_num_groups = static_cast<uint32_t>(GQ.unwrap());
++    const auto q_scale_stride = static_cast<uint32_t>(QSS.unwrap());
++
++    constexpr uint32_t q_hidden_num_groups = kQ / static_cast<uint32_t>(kGroupSize);
++    if constexpr (kScaleUE8M0) {
++      RuntimeCheck(q_num_groups == div_ceil(q_hidden_num_groups, 4u), "invalid packed scale groups");
++    } else {
++      RuntimeCheck(q_num_groups == q_hidden_num_groups, "invalid scale groups");
++    }
++    RuntimeCheck(
++        static_cast<float>(min_8bit) == -448.0f && static_cast<float>(max_8bit) == 448.0f,
++        "invalid fp8_e4m3 quant range");
++
++    const auto params = QKVNormQuantParams{
++        .q_input = static_cast<const bf16_t*>(q_input.data_ptr()),
++        .q_weight = static_cast<const bf16_t*>(q_weight.data_ptr()),
++        .q_norm_output = static_cast<bf16_t*>(q_norm_output.data_ptr()),
++        .q_output = static_cast<fp8_e4m3_t*>(q_output.data_ptr()),
++        .q_output_scale = q_output_scale.data_ptr(),
++        .q_input_stride = QIS.unwrap(),
++        .q_norm_output_stride = QNS.unwrap(),
++        .q_output_stride = QOS.unwrap(),
++        .q_output_scale_stride = q_scale_stride,
++        .q_eps = static_cast<float>(q_eps),
++        .k_input = static_cast<const bf16_t*>(k_input.data_ptr()),
++        .k_weight = static_cast<const bf16_t*>(k_weight.data_ptr()),
++        .k_norm_output = static_cast<bf16_t*>(k_norm_output.data_ptr()),
++        .k_input_stride = KIS.unwrap(),
++        .k_norm_output_stride = KNS.unwrap(),
++        .k_eps = static_cast<float>(k_eps),
++        .min_8bit = static_cast<float>(min_8bit),
++        .max_8bit = static_cast<float>(max_8bit),
++    };
++    if (num_tokens == 0) return;
++
++    const dim3 block(device::kWarpThreads, kNumWarps);
++    const uint32_t smem_size = kNumWarps * sizeof(float);
++    LaunchKernel(num_tokens, block, device.unwrap(), smem_size).enable_pdl(kUsePDL)(kernel, params);
++  }
++};
++
++}  // namespace
+diff --git a/python/sglang/kernels/jit/csrc/elementwise/ragged_index_transform.cuh b/python/sglang/kernels/jit/csrc/elementwise/ragged_index_transform.cuh
+new file mode 100644
+index 0000000000..0805ae3cf3
+--- /dev/null
++++ b/python/sglang/kernels/jit/csrc/elementwise/ragged_index_transform.cuh
+@@ -0,0 +1,238 @@
++// ===========================================================================
++// Fused ragged index transform  (GLM 5.2 / DeepSeek-V3.2 NSA stable-TopK path)
++// ---------------------------------------------------------------------------
++// Baseline (nsys) on the NSA TopK transform hot path
++// (python/sglang/srt/layers/attention/nsa/topk_stable.py::transform_index_ragged_stable):
++//
++//     mask = topk_indices != -1                              # elementwise_kernel
++//     out  = torch.where(mask,                               # elementwise_kernel
++//                        topk_indices + offset.unsqueeze(1), # elementwise_kernel (+ broadcast)
++//                        topk_indices).to(torch.int32)       # (cast)
++//
++// For a stable-TopK index block `topk_indices : [M, C] int32` (C == 2048,
++// -1 padded) and a per-row ragged offset `offset : [M]` (int32 or int64):
++//
++//     out[i, j] = (topk_indices[i, j] == -1)
++//                 ? -1
++//                 : (int32_t)(topk_indices[i, j] + offset[i])
++//
++// The eager path launches 3 `elementwise_kernel`s + a cast, each streaming the
++// whole [M, C] block through HBM. This kernel collapses them into ONE launch.
++//
++// This op is pure memory movement. ncu on the naive 1-block-per-row / VEC=4 /
++// BLK=256 kernel showed only ~48% DRAM (SM ~37%) at full occupancy: the blocks
++// were too short (2 int4 ld/st per thread) -> latency/launch-overhead bound, and
++// the default write path wasted L2 write-allocate traffic. The knobs below let
++// us tune toward the DRAM ceiling:
++//   * kRowsPerBlock : each block quantises R consecutive rows (longer blocks,
++//                     more in-flight loads, fewer block launches).
++//   * kPersist      : persistent grid-stride over rows (grid capped to
++//                     SMs * maxBlocksPerSM) instead of one block per row.
++//   * kCachePolicy  : 0 default, 1 __ldg read-only loads, 2 = 1 + __stcs
++//                     streaming stores (write-once output bypasses L2).
++//
++// Accumulation is int64 then truncated to int32 -> bit-identical to torch for
++// BOTH int32 (2's-complement wrap) and int64 (add-then-truncate) offsets.
++// The vectorized path requires C % VEC == 0 (Python entry falls back to VEC=1).
++// Target arch B200 / sm_100.
++// ===========================================================================
++#include <sgl_kernel/tensor.h>
++#include <sgl_kernel/utils.h>
++
++#include <sgl_kernel/runtime.cuh>
++#include <sgl_kernel/type.cuh>
++#include <sgl_kernel/utils.cuh>
++
++#include <cstdint>
++#include <cuda_runtime.h>
++
++namespace {
++
++template <typename OffT>
++struct RaggedIndexParams {
++  const int32_t* __restrict__ indices;  // [M, C] int32, -1 padded
++  int32_t* __restrict__ output;         // [M, C] int32
++  const OffT* __restrict__ offset;      // [M] int32 or int64
++  int64_t in_stride;                    // row stride (elements) of indices
++  int64_t out_stride;                   // row stride (elements) of output
++  uint32_t num_rows;                    // M
++  uint32_t num_cols;                    // C
++};
++
++// Vectorized int32 load with cache policy: CACHE>=1 -> __ldg read-only.
++template <uint32_t VEC, int CACHE>
++SGL_DEVICE void load_i32_vec(const int32_t* ptr, int32_t (&v)[VEC]) {
++  if constexpr (VEC == 4) {
++    auto* s = reinterpret_cast<const int4*>(ptr);
++    if constexpr (CACHE >= 1) *reinterpret_cast<int4*>(v) = __ldg(s);
++    else *reinterpret_cast<int4*>(v) = *s;
++  } else if constexpr (VEC == 2) {
++    auto* s = reinterpret_cast<const int2*>(ptr);
++    if constexpr (CACHE >= 1) *reinterpret_cast<int2*>(v) = __ldg(s);
++    else *reinterpret_cast<int2*>(v) = *s;
++  } else if constexpr (VEC == 1) {
++    if constexpr (CACHE >= 1) v[0] = __ldg(ptr);
++    else v[0] = *ptr;
++  } else {
++    static_assert(VEC == 4 || VEC == 2 || VEC == 1, "unsupported VEC");
++  }
++}
++
++// Vectorized int32 store with cache policy: CACHE>=2 -> __stcs streaming.
++template <uint32_t VEC, int CACHE>
++SGL_DEVICE void store_i32_vec(int32_t* ptr, const int32_t (&v)[VEC]) {
++  if constexpr (VEC == 4) {
++    int4 val = *reinterpret_cast<const int4*>(v);
++    if constexpr (CACHE >= 2) __stcs(reinterpret_cast<int4*>(ptr), val);
++    else *reinterpret_cast<int4*>(ptr) = val;
++  } else if constexpr (VEC == 2) {
++    int2 val = *reinterpret_cast<const int2*>(v);
++    if constexpr (CACHE >= 2) __stcs(reinterpret_cast<int2*>(ptr), val);
++    else *reinterpret_cast<int2*>(ptr) = val;
++  } else if constexpr (VEC == 1) {
++    if constexpr (CACHE >= 2) __stcs(ptr, v[0]);
++    else *ptr = v[0];
++  } else {
++    static_assert(VEC == 4 || VEC == 2 || VEC == 1, "unsupported VEC");
++  }
++}
++
++// out = (x == -1) ? -1 : (int32_t)((int64)x + off)  (bit-identical to torch)
++SGL_DEVICE int32_t apply_offset(int32_t x, int64_t off) {
++  return (x == -1) ? -1 : static_cast<int32_t>(static_cast<int64_t>(x) + off);
++}
++
++// One row = C int32; the whole block strides it by VEC. offset read once.
++// ILP: each thread issues ILP independent int4 loads before compute/store, to
++// raise memory-level parallelism (this op is L1TEX/latency bound, not DRAM
++// bound -- see ncu notes in history.md).
++template <typename OffT, uint32_t VEC, uint32_t BLK, int CACHE, uint32_t ILP>
++SGL_DEVICE void process_row(const RaggedIndexParams<OffT>& p, uint32_t row) {
++  const int64_t off = static_cast<int64_t>(p.offset[row]);
++  const int32_t* in_row = p.indices + static_cast<int64_t>(row) * p.in_stride;
++  int32_t* out_row = p.output + static_cast<int64_t>(row) * p.out_stride;
++  const uint32_t C = p.num_cols;
++  const uint32_t nvec = C / VEC;
++  const uint32_t step = BLK * ILP;
++
++  uint32_t base = threadIdx.x;
++  // full ILP tiles: all ILP lanes in-bounds -> issue all loads, then stores.
++  for (; base + (ILP - 1u) * BLK < nvec; base += step) {
++    int32_t xv[ILP][VEC];
++#pragma unroll
++    for (uint32_t k = 0; k < ILP; ++k)
++      load_i32_vec<VEC, CACHE>(in_row + (base + k * BLK) * VEC, xv[k]);
++#pragma unroll
++    for (uint32_t k = 0; k < ILP; ++k) {
++      int32_t yv[VEC];
++#pragma unroll
++      for (uint32_t j = 0; j < VEC; ++j) yv[j] = apply_offset(xv[k][j], off);
++      store_i32_vec<VEC, CACHE>(out_row + (base + k * BLK) * VEC, yv);
++    }
++  }
++  // remainder vecs (< ILP*BLK left), one BLK-stride at a time.
++  for (uint32_t v = base; v < nvec; v += BLK) {
++    const uint32_t c = v * VEC;
++    int32_t xv[VEC];
++    load_i32_vec<VEC, CACHE>(in_row + c, xv);
++    int32_t yv[VEC];
++#pragma unroll
++    for (uint32_t j = 0; j < VEC; ++j) yv[j] = apply_offset(xv[j], off);
++    store_i32_vec<VEC, CACHE>(out_row + c, yv);
++  }
++  // scalar tail (only when C % VEC != 0).
++  for (uint32_t c = nvec * VEC + threadIdx.x; c < C; c += BLK) {
++    out_row[c] = apply_offset(in_row[c], off);
++  }
++}
++
++// ---- non-persistent: block handles ROWS_PER_BLK consecutive rows -----------
++template <typename OffT, uint32_t VEC, uint32_t BLK, uint32_t ROWS_PER_BLK, int CACHE, uint32_t ILP>
++__launch_bounds__(BLK) __global__
++void ragged_index_transform_kernel(const RaggedIndexParams<OffT> __grid_constant__ p) {
++  const uint32_t base_row = blockIdx.x * ROWS_PER_BLK;
++#pragma unroll
++  for (uint32_t r = 0; r < ROWS_PER_BLK; ++r) {
++    const uint32_t row = base_row + r;
++    if (row < p.num_rows) process_row<OffT, VEC, BLK, CACHE, ILP>(p, row);
++  }
++}
++
++// ---- persistent: grid-stride over rows (grid capped to SMs*blocksPerSM) -----
++template <typename OffT, uint32_t VEC, uint32_t BLK, int CACHE, uint32_t ILP>
++__launch_bounds__(BLK) __global__
++void ragged_index_transform_persist_kernel(const RaggedIndexParams<OffT> __grid_constant__ p) {
++  for (uint32_t row = blockIdx.x; row < p.num_rows; row += gridDim.x) {
++    process_row<OffT, VEC, BLK, CACHE, ILP>(p, row);
++  }
++}
++
++// ---------------------------------------------------------------------------
++// Host launcher. Template args:
++//   <offset_is_i64, vec_size, block_threads, rows_per_block, cache_policy,
++//    persist, ilp>
++// ---------------------------------------------------------------------------
++template <bool kOffset64, int64_t kVecSize, int64_t kBlockThreads,
++          int64_t kRowsPerBlock = 1, int64_t kCachePolicy = 0, bool kPersist = false,
++          int64_t kIlp = 1>
++struct RaggedIndexTransformKernel {
++  using OffT = std::conditional_t<kOffset64, int64_t, int32_t>;
++  static constexpr uint32_t kVEC = static_cast<uint32_t>(kVecSize);
++  static constexpr uint32_t kBLK = static_cast<uint32_t>(kBlockThreads);
++  static constexpr uint32_t kRPB = static_cast<uint32_t>(kRowsPerBlock);
++  static constexpr int kPOL = static_cast<int>(kCachePolicy);
++  static constexpr uint32_t kILP = static_cast<uint32_t>(kIlp);
++  static constexpr auto kernel = ragged_index_transform_kernel<OffT, kVEC, kBLK, kRPB, kPOL, kILP>;
++  static constexpr auto kernel_persist = ragged_index_transform_persist_kernel<OffT, kVEC, kBLK, kPOL, kILP>;
++  static_assert(kVEC == 4 || kVEC == 2 || kVEC == 1);
++  static_assert(kBLK % 32 == 0 && kBLK <= 1024);
++  static_assert(kRPB >= 1 && kRPB <= 32);
++  static_assert(kILP >= 1 && kILP <= 8);
++
++  static void run(
++      const tvm::ffi::TensorView indices,
++      const tvm::ffi::TensorView output,
++      const tvm::ffi::TensorView offset) {
++    using namespace host;
++    auto device = SymbolicDevice{};
++    auto M = SymbolicSize{"m"};
++    auto C = SymbolicSize{"c"};
++    auto IS = SymbolicSize{"in_stride"};
++    auto OS = SymbolicSize{"out_stride"};
++    device.set_options<kDLCUDA>();
++
++    TensorMatcher({M, C}).with_strides({IS, 1}).with_dtype<int32_t>().with_device(device).verify(indices);
++    TensorMatcher({M, C}).with_strides({OS, 1}).with_dtype<int32_t>().with_device(device).verify(output);
++    TensorMatcher({M}).with_dtype<OffT>().with_device(device).verify(offset);
++
++    const auto m = static_cast<uint32_t>(M.unwrap());
++    const auto c = static_cast<uint32_t>(C.unwrap());
++    RuntimeCheck(kVEC == 1 || (c % kVEC) == 0, "num_cols must be divisible by vec_size");
++    if (m == 0) return;
++
++    const auto params = RaggedIndexParams<OffT>{
++        .indices = static_cast<const int32_t*>(indices.data_ptr()),
++        .output = static_cast<int32_t*>(output.data_ptr()),
++        .offset = static_cast<const OffT*>(offset.data_ptr()),
++        .in_stride = IS.unwrap(),
++        .out_stride = OS.unwrap(),
++        .num_rows = m,
++        .num_cols = c,
++    };
++    const auto dev = device.unwrap();
++
++    if constexpr (kPersist) {
++      const uint32_t sm = runtime::get_sm_count(dev.device_id);
++      const uint32_t bpsm = runtime::get_blocks_per_sm(kernel_persist, static_cast<int32_t>(kBLK));
++      uint32_t grid = sm * (bpsm == 0u ? 1u : bpsm);
++      if (grid > m) grid = m;
++      if (grid == 0u) grid = 1u;
++      LaunchKernel(dim3(grid), dim3(kBLK), dev)(kernel_persist, params);
++    } else {
++      const uint32_t grid = (m + kRPB - 1u) / kRPB;
++      LaunchKernel(dim3(grid), dim3(kBLK), dev)(kernel, params);
++    }
++  }
++};
++
++}  // namespace
+diff --git a/python/sglang/kernels/jit/csrc/elementwise/topk_stable.cuh b/python/sglang/kernels/jit/csrc/elementwise/topk_stable.cuh
+new file mode 100644
+index 0000000000..e9f48df812
+--- /dev/null
++++ b/python/sglang/kernels/jit/csrc/elementwise/topk_stable.cuh
+@@ -0,0 +1,772 @@
++/**
++ * Optimized Stable TopK CUDA Kernel -- v7 (Warp-Prefix + Warp-Aligned Padding)
++ * =============================================================================
++ *
++ * Architecture: Two-phase approach with warp-cooperative index writes
++ *
++ *   Phase 1: Radix-based selection with warp-prefix write optimization
++ *     - Uses 8-bit radix histogram + 4 refinement rounds to identify top-K
++ *     - warp_prefix_write() replaces per-thread atomicAdd(&s_counter, 1)
++ *       with one atomicAdd per WARP (32x fewer atomics). Uses
++ *       __ballot_sync + __popc for deterministic intra-warp positions.
++ *     - Deterministic round==3 tie-breaking: collects boundary elements,
++ *       sorts ascending by index, takes lowest indices.
++ *
++ *   Phase 2: Hybrid sort based on SEQ_LEN
++ *     - SEQ_LEN <= 16384: Bitmap sort with parallel warp-level prefix sum
++ *       (~6 syncs, O(SEQ_LEN/32) work). Builds a bitmap in shared memory,
++ *       computes prefix sums via __shfl_up_sync, stream-compacts set bits.
++ *     - SEQ_LEN > 16384: Optimized bitonic sort with __syncwarp for j<=16
++ *       (O(TopK * log^2(TopK)) = constant cost regardless of SEQ_LEN).
++ *       21 __syncthreads + 45 __syncwarp passes.
++ *
++ * Key improvements over v6:
++ *   1. Warp-aligned loop padding: pad_to_warp() rounds to 32 instead of
++ *      pad_to_block() rounding to 1024. This produces tighter iteration
++ *      bounds for warp_prefix_write loops, reducing redundant iterations.
++ *   2. All warp-prefix, bitmap, and bitonic sort optimizations preserved.
++ *
++ * Determinism guarantee:
++ *   Both bitmap and bitonic sort produce indices in ascending order.
++ *   Equal scores broken by preferring lower indices via round==3 logic.
++ *   Within each warp, warp_prefix_write produces lane-ordered positions,
++ *   and the sort phase fixes inter-warp ordering.
++ *
++ * Constants: TopK=2048, kThreadsPerBlock=1024, kSmem=128KB
++ */
++
++#include <sgl_kernel/tensor.h>
++#include <sgl_kernel/utils.h>
++
++#include <sgl_kernel/utils.cuh>
++
++#include <tvm/ffi/container/tensor.h>
++
++#include <cuda.h>
++#include <cuda_fp16.h>
++#include <cuda_runtime.h>
++
++#include <climits>
++#include <cstdint>
++
++namespace {
++
++// ============================================================================
++// Constants
++// ============================================================================
++constexpr int TopK = 2048;
++constexpr int kThreadsPerBlock = 1024;
++constexpr size_t kSmem = 32 * 1024 * sizeof(uint32_t);  // 128KB
++
++// Maximum supported sequence length.
++// Phase 1 (radix selection) scans global memory — O(SEQ_LEN), no shared-memory constraint.
++// Phase 2 sort: bitmap path (SEQ_LEN ≤ 16384) uses SEQ_LEN/32 words shared memory;
++//               bitonic path (SEQ_LEN > 16384) only sorts TopK=2048 elements, independent of SEQ_LEN.
++// 1M keeps comfortable headroom for larger context deployments.
++constexpr int kMaxSeqLen = 1048576;
++
++// Threshold for choosing bitmap vs bitonic sort.
++// Bitmap is O(SEQ_LEN/32), excels for short sequences.
++// Bitonic is O(TopK * log^2(TopK)), constant cost regardless of SEQ_LEN.
++constexpr int kBitmapThreshold = 16384;
++
++// ============================================================================
++// Helper functions
++// ============================================================================
++
++__device__ __forceinline__ auto convert_to_uint8(float x) -> uint8_t {
++  __half h = __float2half_rn(x);
++  uint16_t bits = __half_as_ushort(h);
++  uint16_t key = (bits & 0x8000) ? static_cast<uint16_t>(~bits)
++                                 : static_cast<uint16_t>(bits | 0x8000);
++  return static_cast<uint8_t>(key >> 8);
++}
++
++__device__ __forceinline__ auto convert_to_uint32(float x) -> uint32_t {
++  uint32_t bits = __float_as_uint(x);
++  return (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
++}
++
++// ============================================================================
++// Round up n to the next multiple of warp size (32).
++// ============================================================================
++// Loops calling warp_prefix_write need padded bounds so every thread in
++// every warp reaches __ballot_sync(0xFFFFFFFF, ...). Padding to warp size
++// is sufficient (32 divides 1024) and produces tighter loops than rounding
++// to block size.
++// ============================================================================
++__device__ __forceinline__ int pad_to_warp(int n) {
++  return (n + 31) & ~31;
++}
++
++// ============================================================================
++// Warp-cooperative prefix write helper
++// ============================================================================
++// Replaces per-thread atomicAdd(&s_counter, 1) with per-WARP atomicAdd.
++// Within a warp, threads write in lane order (deterministic).
++// Between warps, order depends on atomicAdd scheduling (non-deterministic),
++// but the final sort phase (bitmap or bitonic) fixes inter-warp ordering.
++//
++// Performance: 32x fewer atomicAdd calls, reducing shared memory contention.
++//
++// IMPORTANT: All 32 threads in a warp must reach this call. Use padded loop
++// bounds to ensure warp convergence at __ballot_sync.
++//
++// @param dest      Destination array in shared memory
++// @param value     The index value to write (only written if predicate is true)
++// @param predicate Whether this thread wants to write
++// @param s_counter Shared memory counter for global position tracking
++// ============================================================================
++
++__device__ __forceinline__ void warp_prefix_write(
++    int* __restrict__ dest,
++    int value,
++    bool predicate,
++    int* __restrict__ s_counter)
++{
++  const unsigned mask = __ballot_sync(0xFFFFFFFF, predicate);
++  if (mask == 0u) return;  // No thread in this warp qualifies
++
++  const int lane = threadIdx.x & 31;
++  const int warp_count = __popc(mask);
++  const int intra_offset = __popc(mask & ((1u << lane) - 1));
++
++  // One atomic per warp instead of one per qualifying thread
++  int warp_base;
++  if (lane == 0) {
++    warp_base = atomicAdd(s_counter, warp_count);
++  }
++  warp_base = __shfl_sync(0xFFFFFFFF, warp_base, 0);
++
++  if (predicate) {
++    dest[warp_base + intra_offset] = value;
++  }
++}
++
++// ============================================================================
++// Deterministic Radix-based TopK Selection (with warp-prefix writes)
++// ============================================================================
++// Based on original fast_topk_cuda_tl with two key modifications:
++//   1. atomicAdd(&s_counter, 1) replaced by warp_prefix_write at all sites
++//   2. round==3 deterministic tie-breaking (collects + sorts boundary elements)
++//
++// All loops calling warp_prefix_write use pad_to_warp() to ensure full
++// warp participation at __ballot_sync boundaries.
++//
++// atomicAdd(&s_num_input, 1) and atomicAdd(&s_histogram, 1) are kept as-is
++// because they perform fused operations (writing to different destinations)
++// and don't benefit from warp-prefix optimization.
++// ============================================================================
++
++__device__ void fast_topk_deterministic(
++    const float* __restrict__ input,
++    int* __restrict__ index,
++    int row_start,
++    int length) {
++  int topk = TopK;
++  constexpr auto BLOCK_SIZE = 1024;
++  constexpr auto RADIX = 256;
++  constexpr auto SMEM_INPUT_SIZE = kSmem / (2 * sizeof(int));
++
++  alignas(128) __shared__ int s_histogram_buf[2][RADIX + 128];
++  alignas(128) __shared__ int s_counter;
++  alignas(128) __shared__ int s_threshold_bin_id;
++  alignas(128) __shared__ int s_num_input[2];
++
++  auto& s_histogram = s_histogram_buf[0];
++  extern __shared__ int s_input_idx[][SMEM_INPUT_SIZE];
++
++  const int tx = threadIdx.x;
++
++  // Stage 1: 8-bit coarse histogram
++  if (tx < RADIX + 1) s_histogram[tx] = 0;
++  __syncthreads();
++
++  for (int idx = tx; idx < length; idx += BLOCK_SIZE) {
++    const auto bin = convert_to_uint8(input[idx + row_start]);
++    ::atomicAdd(&s_histogram[bin], 1);
++  }
++  __syncthreads();
++
++  // Cumulative suffix-sum for histogram
++  const auto run_cumsum = [&] {
++#pragma unroll 8
++    for (int i = 0; i < 8; ++i) {
++      static_assert(1 << 8 == RADIX);
++      if (tx < RADIX) {
++        const auto j = 1 << i;
++        const auto k = i & 1;
++        auto value = s_histogram_buf[k][tx];
++        if (tx < RADIX - j) {
++          value += s_histogram_buf[k][tx + j];
++        }
++        s_histogram_buf[k ^ 1][tx] = value;
++      }
++      __syncthreads();
++    }
++  };
++
++  run_cumsum();
++  if (tx < RADIX && s_histogram[tx] > topk && s_histogram[tx + 1] <= topk) {
++    s_threshold_bin_id = tx;
++    s_num_input[0] = 0;
++    s_counter = 0;
++  }
++  __syncthreads();
++
++  const auto threshold_bin = s_threshold_bin_id;
++  topk -= s_histogram[threshold_bin + 1];
++
++  if (topk == 0) {
++    // All top-K elements are strictly above the threshold bin.
++    // [WARP-PREFIX SITE 1]: padded loop with warp-cooperative write
++    const int padded_len = pad_to_warp(length);
++    for (int idx = tx; idx < padded_len; idx += BLOCK_SIZE) {
++      const bool in_range = (idx < length);
++      const auto bin = in_range
++          ? static_cast<int>(convert_to_uint8(input[idx + row_start]))
++          : -1;
++      warp_prefix_write(index, idx, in_range && (bin > threshold_bin), &s_counter);
++    }
++    __syncthreads();
++    return;
++  } else {
++    __syncthreads();
++    if (tx < RADIX + 1) {
++      s_histogram[tx] = 0;
++    }
++    __syncthreads();
++
++    // Scan full input: above-threshold uses warp-prefix, boundary uses atomicAdd
++    // [WARP-PREFIX SITE 2]: padded loop
++    const int padded_len = pad_to_warp(length);
++    for (int idx = tx; idx < padded_len; idx += BLOCK_SIZE) {
++      const bool in_range = (idx < length);
++      int bin = -1;
++      float raw_input = 0.0f;
++      if (in_range) {
++        raw_input = input[idx + row_start];
++        bin = static_cast<int>(convert_to_uint8(raw_input));
++      }
++      // Warp-cooperative write for above-threshold indices
++      warp_prefix_write(index, idx, in_range && (bin > threshold_bin), &s_counter);
++      // Boundary elements still use atomicAdd (fused histogram update)
++      if (in_range && bin == threshold_bin) {
++        const auto pos = ::atomicAdd(&s_num_input[0], 1);
++        if (pos < static_cast<int>(SMEM_INPUT_SIZE)) {
++          s_input_idx[0][pos] = idx;
++          const auto bin2 = convert_to_uint32(raw_input);
++          const auto sub_bin = (bin2 >> 24) & 0xFF;
++          ::atomicAdd(&s_histogram[sub_bin], 1);
++        }
++      }
++    }
++    __syncthreads();
++  }
++
++  // Stage 2: Refine with 8-bit radix passes (up to 4 rounds)
++#pragma unroll 4
++  for (int round = 0; round < 4; ++round) {
++    __shared__ int s_last_remain;
++    const auto r_idx = round % 2;
++    const auto _raw_num_input = s_num_input[r_idx];
++    const auto num_input =
++        (_raw_num_input < int(SMEM_INPUT_SIZE)) ? _raw_num_input : int(SMEM_INPUT_SIZE);
++
++    run_cumsum();
++    if (tx < RADIX && s_histogram[tx] > topk && s_histogram[tx + 1] <= topk) {
++      s_threshold_bin_id = tx;
++      s_num_input[r_idx ^ 1] = 0;
++      s_last_remain = topk - s_histogram[tx + 1];
++    }
++    __syncthreads();
++
++    const auto threshold_bin = s_threshold_bin_id;
++    topk -= s_histogram[threshold_bin + 1];
++
++    if (topk == 0) {
++      // All remaining needed elements are strictly above threshold
++      // [WARP-PREFIX SITE 3]: padded loop
++      const int padded_ni = pad_to_warp(num_input);
++      for (int i = tx; i < padded_ni; i += BLOCK_SIZE) {
++        const bool in_range = (i < num_input);
++        int bin = -1;
++        int idx = 0;
++        if (in_range) {
++          idx = s_input_idx[r_idx][i];
++          const auto offset = 24 - round * 8;
++          bin = (convert_to_uint32(input[idx + row_start]) >> offset) & 0xFF;
++        }
++        warp_prefix_write(index, idx, in_range && (bin > threshold_bin), &s_counter);
++      }
++      __syncthreads();
++      break;
++    } else {
++      __syncthreads();
++      if (tx < RADIX + 1) {
++        s_histogram[tx] = 0;
++      }
++      __syncthreads();
++
++      if (round == 3) {
++        // ================================================================
++        // DETERMINISTIC TIE-BREAKING (round==3 boundary handling)
++        // ================================================================
++        // After 4 rounds of 8-bit refinement (32 total bits), boundary
++        // elements have identical float32 bit patterns. The original uses
++        // atomicAdd(&s_last_remain, -1) which races non-deterministically.
++        //
++        // Our approach:
++        //   1. Write above-threshold elements with warp-prefix (fast)
++        //   2. Collect ALL boundary (== threshold) elements into buffer
++        //   3. If boundary count <= need: write them all
++        //   4. If boundary count > need: sort ascending by index, take first N
++        //
++        // For random inputs, exact 32-bit ties after full radix are rare.
++        // For adversarial cases (all-zero), topk==0 fires at stage 1.
++        // ================================================================
++        const int need = s_last_remain;
++
++        __shared__ int s_boundary_count;
++        if (tx == 0) s_boundary_count = 0;
++        __syncthreads();
++
++        // [WARP-PREFIX SITE 4]: padded loop for round==3
++        const int padded_ni = pad_to_warp(num_input);
++        for (int i = tx; i < padded_ni; i += BLOCK_SIZE) {
++          const bool in_range = (i < num_input);
++          int bin = -1;
++          int idx = 0;
++          if (in_range) {
++            idx = s_input_idx[r_idx][i];
++            const auto offset_val = 24 - round * 8;
++            bin = (convert_to_uint32(input[idx + row_start]) >> offset_val) & 0xFF;
++          }
++          // Warp-cooperative write for above-threshold
++          warp_prefix_write(index, idx, in_range && (bin > threshold_bin), &s_counter);
++          // Collect boundary elements with atomicAdd
++          if (in_range && bin == threshold_bin) {
++            const auto pos = ::atomicAdd(&s_boundary_count, 1);
++            if (pos < static_cast<int>(SMEM_INPUT_SIZE)) {
++              s_input_idx[r_idx ^ 1][pos] = idx;
++            }
++          }
++        }
++        __syncthreads();
++
++        const int bc = s_boundary_count;
++
++        if (bc <= need) {
++          // All boundary elements fit -- write them all
++          // [WARP-PREFIX SITE 5a]: padded loop for boundary write
++          const int padded_bc = pad_to_warp(bc);
++          for (int i = tx; i < padded_bc; i += BLOCK_SIZE) {
++            const bool in_range = (i < bc);
++            const int val = in_range ? s_input_idx[r_idx ^ 1][i] : 0;
++            warp_prefix_write(index, val, in_range, &s_counter);
++          }
++        } else {
++          // More boundary elements than needed -- sort and take lowest indices.
++          // This path is rare (requires exact float32 bit-level ties).
++          int n_pow2 = 1;
++          while (n_pow2 < bc) n_pow2 <<= 1;
++
++          // Pad with INT_MAX for bitonic sort
++          for (int i = bc + tx; i < n_pow2; i += BLOCK_SIZE) {
++            s_input_idx[r_idx ^ 1][i] = INT_MAX;
++          }
++          __syncthreads();
++
++          // Small bitonic sort of boundary elements (ascending by index)
++          int* s_buf = s_input_idx[r_idx ^ 1];
++          for (int kk = 2; kk <= n_pow2; kk <<= 1) {
++            for (int j = kk >> 1; j > 0; j >>= 1) {
++              __syncthreads();
++              for (int t = tx; t < n_pow2 / 2; t += BLOCK_SIZE) {
++                int ii = 2 * t - (t & (j - 1));
++                int ixj = ii + j;
++                if (ixj < n_pow2) {
++                  int a = s_buf[ii];
++                  int b = s_buf[ixj];
++                  bool asc = ((t & (kk >> 1)) == 0);
++                  if (asc ? (a > b) : (a < b)) {
++                    s_buf[ii] = b;
++                    s_buf[ixj] = a;
++                  }
++                }
++              }
++            }
++          }
++          __syncthreads();
++
++          // Write the first `need` (lowest indices)
++          // [WARP-PREFIX SITE 5b]: padded loop for sorted boundary write
++          const int padded_need = pad_to_warp(need);
++          for (int i = tx; i < padded_need; i += BLOCK_SIZE) {
++            const bool in_range = (i < need);
++            const int val = in_range ? s_buf[i] : 0;
++            warp_prefix_write(index, val, in_range, &s_counter);
++          }
++        }
++        __syncthreads();
++      } else {
++        // Rounds 0-2: above-threshold uses warp-prefix, boundary uses atomicAdd
++        // [WARP-PREFIX SITE 6]: padded loop for rounds 0-2
++        const int padded_ni = pad_to_warp(num_input);
++        for (int i = tx; i < padded_ni; i += BLOCK_SIZE) {
++          const bool in_range = (i < num_input);
++          int bin = -1;
++          int idx = 0;
++          float raw_input = 0.0f;
++          if (in_range) {
++            idx = s_input_idx[r_idx][i];
++            raw_input = input[idx + row_start];
++            const auto offset = 24 - round * 8;
++            bin = (convert_to_uint32(raw_input) >> offset) & 0xFF;
++          }
++          // Warp-cooperative write for above-threshold
++          warp_prefix_write(index, idx, in_range && (bin > threshold_bin), &s_counter);
++          // Boundary elements: atomicAdd for fused histogram update
++          if (in_range && bin == threshold_bin) {
++            const auto pos = ::atomicAdd(&s_num_input[r_idx ^ 1], 1);
++            if (pos < static_cast<int>(SMEM_INPUT_SIZE)) {
++              s_input_idx[r_idx ^ 1][pos] = idx;
++              const auto bin2 = convert_to_uint32(raw_input);
++              const auto offset = 24 - round * 8;
++              const auto sub_bin = (bin2 >> (offset - 8)) & 0xFF;
++              ::atomicAdd(&s_histogram[sub_bin], 1);
++            }
++          }
++        }
++        __syncthreads();
++      }
++    }
++  }
++}
++
++// ============================================================================
++// Bitmap-based Index Sort (for SEQ_LEN <= kBitmapThreshold = 16384)
++// ============================================================================
++// Uses a bitmap to produce sorted output in O(SEQ_LEN/32) work with ~6 syncs.
++//
++// Algorithm:
++//   1. Clear bitmap + zero-init warp sums (1 sync)
++//   2. Set bits for each selected index using atomicOr (1 sync)
++//   3. Parallel warp-level exclusive prefix sum of popcounts (~3 syncs)
++//   4. Stream compact: extract set bits in ascending order (1 sync)
++//
++// Memory layout (reuses extern shared memory after selection completes):
++//   s_workspace[0 .. num_words-1]              : bitmap (1 bit per index)
++//   s_workspace[num_words .. 2*num_words-1]    : prefix sum of popcounts
++//   s_workspace[2*num_words .. 2*num_words+31] : warp partial sums (32 ints)
++// ============================================================================
++
++__device__ void bitmap_sort_indices(
++    int* __restrict__ s_indices,     // in: unsorted TopK indices, out: sorted
++    int* __restrict__ s_workspace,   // shared memory workspace (reuse extern smem)
++    int length)                      // maximum possible index value (= seq_len)
++{
++  const int tid = threadIdx.x;
++  const int lane = tid & 31;
++  const int warp_id = tid >> 5;
++  constexpr int num_warps = kThreadsPerBlock >> 5;  // = 32
++  const int num_words = (length + 31) >> 5;         // bitmap words needed
++
++  int* s_bitmap = s_workspace;
++  int* s_prefix = s_workspace + num_words;
++  int* s_warp_sums = s_workspace + 2 * num_words;  // 32 ints for warp sums
++
++  // ---- Zero-initialize s_warp_sums to prevent UB ----
++  if (tid < 32) s_warp_sums[tid] = 0;
++
++  // ---- Step 1: Clear bitmap ----
++  for (int i = tid; i < num_words; i += kThreadsPerBlock) {
++    s_bitmap[i] = 0;
++  }
++  __syncthreads();
++
++  // ---- Step 2: Set bits for selected indices ----
++  static_assert(TopK / kThreadsPerBlock == 2,
++                "Assumption: each thread handles exactly 2 indices");
++  {
++    int idx0 = s_indices[tid];
++    int idx1 = s_indices[tid + kThreadsPerBlock];
++    if (idx0 >= 0 && idx0 < length) {
++      atomicOr(&s_bitmap[idx0 >> 5], 1u << (idx0 & 31));
++    }
++    if (idx1 >= 0 && idx1 < length) {
++      atomicOr(&s_bitmap[idx1 >> 5], 1u << (idx1 & 31));
++    }
++  }
++  __syncthreads();
++
++  // ---- Steps 3+4: Parallel exclusive prefix sum of popcounts ----
++  // Partition bitmap words across warps for balanced work distribution
++  const int words_per_warp = (num_words + num_warps - 1) / num_warps;
++  const int warp_start = warp_id * words_per_warp;
++  const int warp_end = min(warp_start + words_per_warp, num_words);
++
++  // Level 1: Compute warp totals using parallel popcount scan
++  {
++    int warp_total = 0;
++    const int items_per_lane = (words_per_warp + 31) / 32;
++
++    for (int k = 0; k < items_per_lane; k++) {
++      int word_idx = warp_start + k * 32 + lane;
++      int val = (word_idx < warp_end) ? __popc(s_bitmap[word_idx]) : 0;
++
++      int scan = val;
++      #pragma unroll
++      for (int d = 1; d < 32; d <<= 1) {
++        int n = __shfl_up_sync(0xFFFFFFFF, scan, d);
++        if (lane >= d) scan += n;
++      }
++
++      int round_total = __shfl_sync(0xFFFFFFFF, scan, 31);
++      warp_total += round_total;
++    }
++
++    if (lane == 0) {
++      s_warp_sums[warp_id] = warp_total;
++    }
++  }
++  __syncthreads();
++
++  // Level 2: Exclusive prefix sum of warp totals (done by warp 0)
++  if (warp_id == 0) {
++    int val = (lane < num_warps) ? s_warp_sums[lane] : 0;
++
++    #pragma unroll
++    for (int d = 1; d < 32; d <<= 1) {
++      int n = __shfl_up_sync(0xFFFFFFFF, val, d);
++      if (lane >= d) val += n;
++    }
++
++    int excl = __shfl_up_sync(0xFFFFFFFF, val, 1);
++    excl = (lane == 0) ? 0 : excl;
++
++    if (lane < num_warps) {
++      s_warp_sums[lane] = excl;
++    }
++  }
++  __syncthreads();
++
++  // Level 1+3 merged: produce final exclusive prefix sums
++  {
++    int warp_base = s_warp_sums[warp_id];
++    const int items_per_lane = (words_per_warp + 31) / 32;
++    int lane_running = 0;
++
++    for (int k = 0; k < items_per_lane; k++) {
++      int word_idx = warp_start + k * 32 + lane;
++      int val = (word_idx < warp_end) ? __popc(s_bitmap[word_idx]) : 0;
++
++      int scan = val;
++      #pragma unroll
++      for (int d = 1; d < 32; d <<= 1) {
++        int n = __shfl_up_sync(0xFFFFFFFF, scan, d);
++        if (lane >= d) scan += n;
++      }
++
++      int excl = __shfl_up_sync(0xFFFFFFFF, scan, 1);
++      excl = (lane == 0) ? 0 : excl;
++
++      if (word_idx < warp_end) {
++        s_prefix[word_idx] = warp_base + lane_running + excl;
++      }
++
++      int round_total = __shfl_sync(0xFFFFFFFF, scan, 31);
++      lane_running += round_total;
++    }
++  }
++  __syncthreads();
++
++  // ---- Step 5: Stream compact -- extract set bits in ascending order ----
++  for (int w = tid; w < num_words; w += kThreadsPerBlock) {
++    unsigned int bits = static_cast<unsigned int>(s_bitmap[w]);
++    int write_pos = s_prefix[w];
++    int base_idx = w * 32;
++
++    while (bits) {
++      int b = __ffs(bits) - 1;
++      s_indices[write_pos] = base_idx + b;
++      write_pos++;
++      bits &= bits - 1;
++    }
++  }
++  __syncthreads();
++}
++
++// ============================================================================
++// Optimized Bitonic Sort (for SEQ_LEN > kBitmapThreshold = 16384)
++// ============================================================================
++// Uses __syncwarp() for j <= 16 (all compare-swap partners within same warp).
++// For j > 16, uses __syncthreads() for cross-warp synchronization.
++// Total: 21 __syncthreads + 45 __syncwarp passes.
++// -1 values are treated as INT_MAX (sorted to end).
++// ============================================================================
++
++__device__ void bitonic_sort_2048(int* __restrict__ s_indices) {
++  const int tid = threadIdx.x;
++
++  for (int k = 2; k <= TopK; k <<= 1) {
++    for (int j = k >> 1; j > 0; j >>= 1) {
++      if (j <= 16) {
++        __syncwarp();
++      } else {
++        __syncthreads();
++      }
++
++      for (int t = tid; t < TopK / 2; t += kThreadsPerBlock) {
++        int i = 2 * t - (t & (j - 1));
++        int ixj = i + j;
++
++        if (ixj < TopK) {
++          int a = s_indices[i];
++          int b = s_indices[ixj];
++
++          int a_cmp = (a == -1) ? INT_MAX : a;
++          int b_cmp = (b == -1) ? INT_MAX : b;
++
++          bool ascending = ((t & (k >> 1)) == 0);
++          bool should_swap = ascending ? (a_cmp > b_cmp) : (a_cmp < b_cmp);
++
++          if (should_swap) {
++            s_indices[i] = b;
++            s_indices[ixj] = a;
++          }
++        }
++      }
++    }
++  }
++  __syncthreads();
++}
++
++// ============================================================================
++// Kernel helpers
++// ============================================================================
++
++__device__ void naive_topk_cuda(
++    const float* __restrict__ score,
++    int32_t* __restrict__ indice,
++    int32_t length) {
++  const auto tid = threadIdx.x;
++  for (int i = tid; i < TopK; i += kThreadsPerBlock) {
++    indice[i] = (i < length) ? i : -1;
++  }
++}
++
++// ============================================================================
++// Parameter struct for kernel launch
++// ============================================================================
++struct FastTopKParams {
++  const float* __restrict__ input;
++  const int32_t* __restrict__ row_starts;
++  int32_t* __restrict__ indices;
++  int32_t* __restrict__ lengths;
++  int64_t input_stride;
++};
++
++// ============================================================================
++// Main kernel entry point
++// ============================================================================
++
++__global__ __launch_bounds__(kThreadsPerBlock, 1)
++void topk_optimized_kernel(const FastTopKParams params) {
++  const auto& [input, row_starts, indices, lengths, input_stride] = params;
++  const auto bid = static_cast<uint64_t>(blockIdx.x);
++  const auto tid = threadIdx.x;
++  const auto row_start = row_starts == nullptr ? 0 : row_starts[bid];
++  const auto length = lengths[bid];
++  const auto indice = indices + bid * TopK;
++  const auto score = input + bid * input_stride;
++
++  if (length <= TopK) {
++    return naive_topk_cuda(score, indice, length);
++  }
++
++  // Phase 1: Deterministic radix-based selection into shared memory
++  // Uses warp-prefix writes for all index output (32x fewer atomics)
++  __shared__ int s_indices[TopK];
++  fast_topk_deterministic(score, s_indices, row_start, length);
++
++  // Phase 2: Sort indices to produce deterministic ascending output.
++  if (length <= kBitmapThreshold) {
++    constexpr auto SMEM_INPUT_SIZE = kSmem / (2 * sizeof(int));
++    extern __shared__ int s_input_idx_raw[][SMEM_INPUT_SIZE];
++    int* s_workspace = reinterpret_cast<int*>(s_input_idx_raw);
++    bitmap_sort_indices(s_indices, s_workspace, length);
++  } else {
++    bitonic_sort_2048(s_indices);
++  }
++
++  // Phase 3: Copy sorted indices to global memory
++  static_assert(TopK / kThreadsPerBlock == 2,
++                "Exactly 2 elements per thread for copy");
++  indice[tid] = s_indices[tid];
++  indice[tid + kThreadsPerBlock] = s_indices[tid + kThreadsPerBlock];
++}
++
++}  // anonymous namespace
++
++struct TopKStableKernel {
++  static void run(
++      tvm::ffi::TensorView score,
++      tvm::ffi::TensorView indices,
++      tvm::ffi::TensorView lengths,
++      tvm::ffi::Optional<tvm::ffi::TensorView> row_starts_opt) {
++    using namespace host;
++
++    const auto device = score.device();
++
++    RuntimeCheck(score.device().device_type == kDLCUDA, "score must be a CUDA tensor");
++    RuntimeCheck(indices.device() == device, "indices must be on the same CUDA device as score");
++    RuntimeCheck(lengths.device() == device, "lengths must be on the same CUDA device as score");
++    RuntimeCheck(score.dtype().code == kDLFloat && score.dtype().bits == 32, "score must be float32");
++    RuntimeCheck(indices.dtype().code == kDLInt && indices.dtype().bits == 32, "indices must be int32");
++    RuntimeCheck(lengths.dtype().code == kDLInt && lengths.dtype().bits == 32, "lengths must be int32");
++    RuntimeCheck(score.ndim() == 2, "score must be 2D");
++    RuntimeCheck(indices.ndim() == 2, "indices must be 2D");
++    RuntimeCheck(lengths.ndim() == 1, "lengths must be 1D");
++    RuntimeCheck(score.stride(1) == 1, "score must be contiguous in dim-1");
++    RuntimeCheck(indices.is_contiguous(), "indices must be contiguous");
++    RuntimeCheck(lengths.is_contiguous(), "lengths must be contiguous");
++    RuntimeCheck(indices.size(0) == score.size(0) && indices.size(1) == TopK, "indices shape must be [B, 2048]");
++    RuntimeCheck(lengths.size(0) == score.size(0), "lengths size must match batch size");
++
++    if (row_starts_opt.has_value()) {
++      RuntimeCheck(row_starts_opt.value().device() == device, "row_starts must be on the same CUDA device as score");
++      RuntimeCheck(row_starts_opt.value().dtype().code == kDLInt && row_starts_opt.value().dtype().bits == 32, "row_starts must be int32");
++      RuntimeCheck(row_starts_opt.value().ndim() == 1, "row_starts must be 1D");
++      RuntimeCheck(row_starts_opt.value().size(0) == score.size(0), "row_starts size must match batch size");
++      RuntimeCheck(row_starts_opt.value().is_contiguous(), "row_starts must be contiguous");
++    }
++
++    RuntimeCheck(
++        score.size(1) <= kMaxSeqLen,
++        "SEQ_LEN (",
++        score.size(1),
++        ") exceeds maximum supported length (",
++        kMaxSeqLen,
++        "). Sequence length must be <= ",
++        kMaxSeqLen);
++
++    FastTopKParams params{
++        .input = static_cast<const float*>(score.data_ptr()),
++        .row_starts = row_starts_opt.has_value()
++            ? static_cast<const int32_t*>(row_starts_opt.value().data_ptr())
++            : nullptr,
++        .indices = static_cast<int32_t*>(indices.data_ptr()),
++        .lengths = static_cast<int32_t*>(lengths.data_ptr()),
++        .input_stride = score.stride(0),
++    };
++
++    const auto grid = static_cast<uint32_t>(score.size(0));
++    const auto stream = LaunchKernel::resolve_device(device);
++    RuntimeDeviceCheck(cudaFuncSetAttribute(
++        topk_optimized_kernel,
++        cudaFuncAttributeMaxDynamicSharedMemorySize,
++        kSmem));
++    LaunchKernel(grid, kThreadsPerBlock, stream, kSmem)(topk_optimized_kernel, params);
++  }
++};
+diff --git a/python/sglang/kernels/jit/csrc/rmsnorm_quant/fused_rmsnorm_per_token_quant.cuh b/python/sglang/kernels/jit/csrc/rmsnorm_quant/fused_rmsnorm_per_token_quant.cuh
+new file mode 100644
+index 0000000000..a2b6725856
+--- /dev/null
++++ b/python/sglang/kernels/jit/csrc/rmsnorm_quant/fused_rmsnorm_per_token_quant.cuh
+@@ -0,0 +1,505 @@
++#include <sgl_kernel/tensor.h>
++#include <sgl_kernel/utils.h>
++
++#include <sgl_kernel/type.cuh>
++#include <sgl_kernel/utils.cuh>
++#include <sgl_kernel/warp.cuh>
++
++#include <algorithm>
++#include <cstdint>
++#include <cuda_fp8.h>
++
++namespace {
++
++struct RMSNormQuantParams {
++  const bf16_t* __restrict__ input;
++  bf16_t* __restrict__ residual;
++  const bf16_t* __restrict__ weight;
++  bf16_t* __restrict__ norm_output;
++  fp8_e4m3_t* __restrict__ output;
++  void* __restrict__ output_scale;
++  int64_t input_stride;
++  int64_t residual_stride;
++  int64_t norm_output_stride;
++  int64_t output_stride;
++  bool has_residual;
++  float eps;
++  float min_8bit;
++  float max_8bit;
++  float weight_bias;
++  uint32_t hidden_dim;
++  uint32_t output_scale_stride;
++};
++
++SGL_DEVICE float rsqrt_approx_ftz(float x) {
++  float y;
++  asm volatile("rsqrt.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
++  return y;
++}
++
++SGL_DEVICE float shfl_xor_sync_f32(float x, int lane_mask) {
++  float y;
++  asm volatile("shfl.sync.bfly.b32 %0, %1, %2, 0x1f, 0xffffffff;"
++               : "=f"(y)
++               : "f"(x), "r"(lane_mask));
++  return y;
++}
++
++SGL_DEVICE float fast_pow2(int x) {
++  return __uint_as_float(static_cast<uint32_t>(x + 127) << 23);
++}
++
++SGL_DEVICE int fast_log2_ceil(float x) {
++  const uint32_t bits = __float_as_uint(x);
++  const int exp = static_cast<int>((bits >> 23) & 0xffu);
++  const uint32_t mant = bits & 0x7fffffu;
++  return exp - 127 + (mant != 0u);
++}
++
++SGL_DEVICE float2 fmul2_rn(float2 a, float2 b) {
++#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
++  return __fmul2_rn(a, b);
++#else
++  return float2{a.x * b.x, a.y * b.y};
++#endif
++}
++
++template <uint32_t kGroupThreads>
++SGL_DEVICE float group_reduce_max_float(float val) {
++  static_assert(kGroupThreads > 0 && kGroupThreads <= 32);
++  static_assert((kGroupThreads & (kGroupThreads - 1)) == 0);
++#pragma unroll
++  for (uint32_t offset = kGroupThreads / 2; offset > 0; offset >>= 1) {
++    val = fmaxf(val, __shfl_xor_sync(0xffffffff, val, offset, kGroupThreads));
++  }
++  return val;
++}
++
++template <bool kScaleUE8M0>
++SGL_DEVICE void calculate_scales(
++    float amax, float& quant_scale, float& dequant_scale, uint32_t& ue8m0_exp) {
++  constexpr float kMax8Bit = 448.0f;
++  constexpr float kMax8BitInv = 1.0f / kMax8Bit;
++  const float raw_dequant_scale = amax * kMax8BitInv;
++  if constexpr (kScaleUE8M0) {
++    const int exp_dequant_scale = fast_log2_ceil(raw_dequant_scale);
++    quant_scale = fast_pow2(-exp_dequant_scale);
++    dequant_scale = 0.0f;
++    ue8m0_exp = static_cast<uint32_t>(exp_dequant_scale + 127);
++  } else {
++    quant_scale = kMax8Bit / amax;
++    dequant_scale = raw_dequant_scale;
++    ue8m0_exp = 0;
++  }
++}
++
++SGL_DEVICE __nv_fp8x2_storage_t pack_fp8(
++    float x, float y, float min_8bit, float max_8bit) {
++  float2 outputx2 = {
++      fmaxf(min_8bit, fminf(x, max_8bit)),
++      fmaxf(min_8bit, fminf(y, max_8bit))};
++  return __nv_cvt_float2_to_fp8x2(outputx2, __NV_SATFINITE, __NV_E4M3);
++}
++
++template <uint32_t VEC_SIZE, typename T>
++SGL_DEVICE void load_vec_scalar(const T* ptr, T (&vec)[VEC_SIZE]) {
++#pragma unroll
++  for (uint32_t i = 0; i < VEC_SIZE; ++i) {
++    vec[i] = ptr[i];
++  }
++}
++
++template <uint32_t VEC_SIZE, typename T>
++SGL_DEVICE void load_vec(const T* ptr, T (&vec)[VEC_SIZE]) {
++  constexpr uint32_t kBytes = VEC_SIZE * sizeof(T);
++  if constexpr (kBytes == sizeof(uint4) * 2) {
++    auto* dst = reinterpret_cast<uint4*>(vec);
++    const auto* src = reinterpret_cast<const uint4*>(ptr);
++    dst[0] = src[0];
++    dst[1] = src[1];
++  } else if constexpr (kBytes == sizeof(uint4)) {
++    *reinterpret_cast<uint4*>(vec) = *reinterpret_cast<const uint4*>(ptr);
++  } else {
++#pragma unroll
++    for (uint32_t i = 0; i < VEC_SIZE; ++i) {
++      vec[i] = ptr[i];
++    }
++  }
++}
++
++template <uint32_t VEC_SIZE, typename T>
++SGL_DEVICE void store_vec_scalar(T* ptr, const T (&vec)[VEC_SIZE]) {
++#pragma unroll
++  for (uint32_t i = 0; i < VEC_SIZE; ++i) {
++    ptr[i] = vec[i];
++  }
++}
++
++template <uint32_t VEC_SIZE, typename T>
++SGL_DEVICE void store_vec(T* ptr, const T (&vec)[VEC_SIZE]) {
++  constexpr uint32_t kBytes = VEC_SIZE * sizeof(T);
++  if constexpr (kBytes == sizeof(uint4) * 2) {
++    auto* dst = reinterpret_cast<uint4*>(ptr);
++    const auto* src = reinterpret_cast<const uint4*>(vec);
++    dst[0] = src[0];
++    dst[1] = src[1];
++  } else if constexpr (kBytes == sizeof(uint4)) {
++    *reinterpret_cast<uint4*>(ptr) = *reinterpret_cast<const uint4*>(vec);
++  } else {
++#pragma unroll
++    for (uint32_t i = 0; i < VEC_SIZE; ++i) {
++      ptr[i] = vec[i];
++    }
++  }
++}
++
++template <uint32_t VEC_SIZE>
++SGL_DEVICE void store_vec(fp8_e4m3_t* ptr, const fp8_e4m3_t (&vec)[VEC_SIZE]) {
++  constexpr uint32_t kBytes = VEC_SIZE * sizeof(fp8_e4m3_t);
++  if constexpr (kBytes == sizeof(uint4)) {
++    *reinterpret_cast<uint4*>(ptr) = *reinterpret_cast<const uint4*>(vec);
++  } else if constexpr (kBytes == sizeof(uint2)) {
++    *reinterpret_cast<uint2*>(ptr) = *reinterpret_cast<const uint2*>(vec);
++  } else {
++    static_assert(kBytes == sizeof(uint4) || kBytes == sizeof(uint2));
++  }
++}
++
++template <uint32_t VEC_SIZE, uint32_t kGroupSize, bool kScaleUE8M0, bool kUsePDL>
++__global__ void rmsnorm_per_token_quant_kernel(const RMSNormQuantParams __grid_constant__ params) {
++  using namespace device;
++  static_assert(kGroupSize % VEC_SIZE == 0);
++  constexpr uint32_t kQuantGroupThreads = kGroupSize / VEC_SIZE;
++
++  const uint32_t bx = blockIdx.x;
++  const uint32_t tx = threadIdx.x;
++  const uint32_t ty = threadIdx.y;
++  const uint32_t num_warps = blockDim.y;
++  const uint32_t thread_id = tx + ty * kWarpThreads;
++  const uint32_t offset = thread_id * VEC_SIZE;
++  const bool valid_offset = offset < params.hidden_dim;
++  extern __shared__ float smem[];
++
++  PDLWaitPrimary<kUsePDL>();
++
++  const auto input_row = params.input + static_cast<int64_t>(bx) * params.input_stride;
++  const auto residual_row =
++      params.has_residual ? params.residual + static_cast<int64_t>(bx) * params.residual_stride : nullptr;
++  const auto norm_output_row = params.norm_output + static_cast<int64_t>(bx) * params.norm_output_stride;
++  const auto output_row = params.output + static_cast<int64_t>(bx) * params.output_stride;
++  const bool contiguous_input = params.input_stride == static_cast<int64_t>(params.hidden_dim);
++  const bool contiguous_residual = params.residual_stride == static_cast<int64_t>(params.hidden_dim);
++  const bool contiguous_norm_output = params.norm_output_stride == static_cast<int64_t>(params.hidden_dim);
++  const bool contiguous_output = params.output_stride == static_cast<int64_t>(params.hidden_dim);
++
++  alignas(16) bf16_t input_vec[VEC_SIZE];
++  alignas(16) bf16_t residual_vec[VEC_SIZE];
++  float sum_sq = 0.0f;
++  if (valid_offset) {
++    if (contiguous_input) {
++      load_vec(input_row + offset, input_vec);
++    } else {
++      load_vec_scalar(input_row + offset, input_vec);
++    }
++    if (params.has_residual) {
++      if (contiguous_residual) {
++        load_vec(residual_row + offset, residual_vec);
++      } else {
++        load_vec_scalar(residual_row + offset, residual_vec);
++      }
++#pragma unroll
++      for (uint32_t j = 0; j < VEC_SIZE; ++j) {
++        input_vec[j] = cast<bf16_t>(static_cast<float>(input_vec[j]) + static_cast<float>(residual_vec[j]));
++      }
++      if (contiguous_residual) {
++        store_vec(residual_row + offset, input_vec);
++      } else {
++        store_vec_scalar(residual_row + offset, input_vec);
++      }
++    }
++#pragma unroll
++    for (uint32_t j = 0; j < VEC_SIZE; ++j) {
++      const float val = static_cast<float>(input_vec[j]);
++      sum_sq += val * val;
++    }
++  }
++
++#pragma unroll
++  for (uint32_t offset = kWarpThreads / 2; offset > 0; offset /= 2) {
++    sum_sq += shfl_xor_sync_f32(sum_sq, offset);
++  }
++
++  smem[ty] = sum_sq;
++  __syncthreads();
++
++  if (ty == 0) {
++    sum_sq = tx < num_warps ? smem[tx] : 0.0f;
++#pragma unroll
++    for (uint32_t offset = kWarpThreads / 2; offset > 0; offset /= 2) {
++      sum_sq += shfl_xor_sync_f32(sum_sq, offset);
++    }
++    smem[0] = sum_sq;
++  }
++  __syncthreads();
++
++  const float rms_rcp = rsqrt_approx_ftz(smem[0] / static_cast<float>(params.hidden_dim) + params.eps);
++  const uint32_t output_scale_stride = params.output_scale_stride;
++
++  alignas(16) bf16_t weight_vec[VEC_SIZE];
++  if (valid_offset) {
++    load_vec(params.weight + offset, weight_vec);
++  }
++
++  float local_absmax = 1e-10f;
++  if (valid_offset) {
++#pragma unroll
++    for (uint32_t j = 0; j < VEC_SIZE; ++j) {
++      const float norm_val =
++          static_cast<float>(input_vec[j]) * rms_rcp * (params.weight_bias + static_cast<float>(weight_vec[j]));
++      input_vec[j] = cast<bf16_t>(norm_val);
++      const float val = static_cast<float>(input_vec[j]);
++      local_absmax = fmaxf(local_absmax, fabsf(val));
++    }
++    if (contiguous_norm_output) {
++      store_vec(norm_output_row + offset, input_vec);
++    } else {
++      store_vec_scalar(norm_output_row + offset, input_vec);
++    }
++  }
++
++  const uint32_t lane_id = thread_id % kQuantGroupThreads;
++  const float group_max = group_reduce_max_float<kQuantGroupThreads>(local_absmax);
++
++  float quant_scale = 0.0f;
++  float dequant_scale = 0.0f;
++  uint32_t ue8m0_exp = 0;
++  if (lane_id == 0) {
++    calculate_scales<kScaleUE8M0>(group_max, quant_scale, dequant_scale, ue8m0_exp);
++  }
++  quant_scale = __shfl_sync(kFullMask, quant_scale, 0, kQuantGroupThreads);
++  if constexpr (kScaleUE8M0) {
++    ue8m0_exp = __shfl_sync(kFullMask, ue8m0_exp, 0, kQuantGroupThreads);
++  } else {
++    dequant_scale = __shfl_sync(kFullMask, dequant_scale, 0, kQuantGroupThreads);
++  }
++
++  alignas(16) fp8_e4m3_t fp8[VEC_SIZE];
++  if (valid_offset) {
++    const float2 quant_scale_x2 = {quant_scale, quant_scale};
++#pragma unroll
++    for (uint32_t k = 0; k < VEC_SIZE; k += 2) {
++      const float x = static_cast<float>(input_vec[k]);
++      const float y = static_cast<float>(input_vec[k + 1]);
++      const float2 outputx2 = fmul2_rn(float2{x, y}, quant_scale_x2);
++      reinterpret_cast<__nv_fp8x2_storage_t*>(fp8)[k / 2] =
++          pack_fp8(outputx2.x, outputx2.y, params.min_8bit, params.max_8bit);
++    }
++  }
++
++  if (valid_offset) {
++    if (lane_id == 0) {
++      const uint32_t group_id = offset / kGroupSize;
++      if constexpr (kScaleUE8M0) {
++        const uint32_t scale_offset = (group_id / 4u) * output_scale_stride * 4u + bx * 4u + group_id % 4u;
++        auto* output_scale = reinterpret_cast<uint8_t*>(params.output_scale);
++        output_scale[scale_offset] = static_cast<uint8_t>(ue8m0_exp);
++        const uint32_t num_groups = params.hidden_dim / kGroupSize;
++        const uint32_t remainder = num_groups % 4u;
++        if (remainder != 0u && group_id == num_groups - 1u) {
++#pragma unroll
++          for (uint32_t shift = 1u; shift < 4u; ++shift) {
++            if (shift <= 4u - remainder) {
++              output_scale[scale_offset + shift] = 0;
++            }
++          }
++        }
++      } else {
++        reinterpret_cast<float*>(params.output_scale)[group_id * output_scale_stride + bx] = dequant_scale;
++      }
++    }
++    if (contiguous_output) {
++      store_vec(output_row + offset, fp8);
++    } else {
++      store_vec_scalar(output_row + offset, fp8);
++    }
++  }
++
++  PDLTriggerSecondary<kUsePDL>();
++}
++
++template <int64_t kGroupSize, bool kScaleUE8M0, bool kUsePDL>
++struct RMSNormPerTokenQuantKernel {
++  static_assert(kGroupSize == 32 || kGroupSize == 128);
++  static constexpr uint32_t kVecSize = 16;
++  static constexpr auto kernel =
++      rmsnorm_per_token_quant_kernel<kVecSize, static_cast<uint32_t>(kGroupSize), kScaleUE8M0, kUsePDL>;
++
++  static void run(
++      const tvm::ffi::TensorView input,
++      const tvm::ffi::TensorView weight,
++      const tvm::ffi::TensorView norm_output,
++      const tvm::ffi::TensorView output,
++      const tvm::ffi::TensorView output_scale,
++      const double eps,
++      const double min_8bit,
++      const double max_8bit) {
++    using namespace host;
++
++    auto device = SymbolicDevice{};
++    auto M = SymbolicSize{"num_tokens"};
++    auto D = SymbolicSize{"hidden_dim"};
++    auto G = SymbolicSize{"num_groups"};
++    auto IS = SymbolicSize{"input_stride"};
++    auto NS = SymbolicSize{"norm_output_stride"};
++    auto OS = SymbolicSize{"output_stride"};
++    auto S = SymbolicSize{"output_scale_stride"};
++    device.set_options<kDLCUDA>();
++
++    TensorMatcher({M, D}).with_strides({IS, 1}).with_dtype<bf16_t>().with_device(device).verify(input);
++    TensorMatcher({D}).with_dtype<bf16_t>().with_device(device).verify(weight);
++    TensorMatcher({M, D}).with_strides({NS, 1}).with_dtype<bf16_t>().with_device(device).verify(norm_output);
++    TensorMatcher({M, D}).with_strides({OS, 1}).with_dtype<fp8_e4m3_t>().with_device(device).verify(output);
++    if constexpr (kScaleUE8M0) {
++      TensorMatcher({M, G}).with_strides({1, S}).with_dtype<int32_t>().with_device(device).verify(output_scale);
++    } else {
++      TensorMatcher({M, G}).with_strides({1, S}).with_dtype<fp32_t>().with_device(device).verify(output_scale);
++    }
++
++    const auto num_tokens = static_cast<uint32_t>(M.unwrap());
++    const auto hidden_dim = static_cast<uint32_t>(D.unwrap());
++    const auto num_groups = static_cast<uint32_t>(G.unwrap());
++    const auto output_scale_stride = static_cast<uint32_t>(S.unwrap());
++
++    RuntimeCheck(hidden_dim > 0, "hidden_dim must be positive");
++    RuntimeCheck(hidden_dim % kGroupSize == 0, "hidden_dim must be divisible by group_size");
++    RuntimeCheck(hidden_dim % kVecSize == 0, "hidden_dim must be divisible by vector size");
++    RuntimeCheck(hidden_dim <= kVecSize * 1024u, "hidden_dim is too large for register-resident fast path");
++    const auto hidden_dim_num_groups = hidden_dim / static_cast<uint32_t>(kGroupSize);
++    if constexpr (kScaleUE8M0) {
++      RuntimeCheck(num_groups == div_ceil(hidden_dim_num_groups, 4u), "invalid packed scale groups");
++    } else {
++      RuntimeCheck(num_groups == hidden_dim_num_groups, "invalid scale groups");
++    }
++    RuntimeCheck(
++        static_cast<float>(min_8bit) == -448.0f && static_cast<float>(max_8bit) == 448.0f,
++        "invalid fp8_e4m3 quant range");
++
++    const auto params = RMSNormQuantParams{
++        .input = static_cast<const bf16_t*>(input.data_ptr()),
++        .residual = nullptr,
++        .weight = static_cast<const bf16_t*>(weight.data_ptr()),
++        .norm_output = static_cast<bf16_t*>(norm_output.data_ptr()),
++        .output = static_cast<fp8_e4m3_t*>(output.data_ptr()),
++        .output_scale = output_scale.data_ptr(),
++        .input_stride = IS.unwrap(),
++        .residual_stride = 0,
++        .norm_output_stride = NS.unwrap(),
++        .output_stride = OS.unwrap(),
++        .has_residual = false,
++        .eps = static_cast<float>(eps),
++        .min_8bit = static_cast<float>(min_8bit),
++        .max_8bit = static_cast<float>(max_8bit),
++        .weight_bias = 0.0f,
++        .hidden_dim = hidden_dim,
++        .output_scale_stride = output_scale_stride,
++    };
++    if (num_tokens == 0) return;
++
++    const uint32_t block_size = std::min<uint32_t>(1024, hidden_dim / kVecSize);
++    const uint32_t num_warps = div_ceil(block_size, device::kWarpThreads);
++    const dim3 block(device::kWarpThreads, num_warps);
++    const uint32_t smem_size = num_warps * sizeof(float);
++    LaunchKernel(num_tokens, block, device.unwrap(), smem_size).enable_pdl(kUsePDL)(kernel, params);
++  }
++};
++
++template <int64_t kGroupSize, bool kScaleUE8M0, bool kUsePDL>
++struct FusedAddRMSNormPerTokenQuantKernel {
++  static_assert(kGroupSize == 32 || kGroupSize == 128);
++  static constexpr uint32_t kVecSize = 16;
++  static constexpr auto kernel =
++      rmsnorm_per_token_quant_kernel<kVecSize, static_cast<uint32_t>(kGroupSize), kScaleUE8M0, kUsePDL>;
++
++  static void run(
++      const tvm::ffi::TensorView input,
++      const tvm::ffi::TensorView residual,
++      const tvm::ffi::TensorView weight,
++      const tvm::ffi::TensorView norm_output,
++      const tvm::ffi::TensorView output,
++      const tvm::ffi::TensorView output_scale,
++      const double eps,
++      const double min_8bit,
++      const double max_8bit) {
++    using namespace host;
++
++    auto device = SymbolicDevice{};
++    auto M = SymbolicSize{"num_tokens"};
++    auto D = SymbolicSize{"hidden_dim"};
++    auto G = SymbolicSize{"num_groups"};
++    auto IS = SymbolicSize{"input_stride"};
++    auto RS = SymbolicSize{"residual_stride"};
++    auto NS = SymbolicSize{"norm_output_stride"};
++    auto OS = SymbolicSize{"output_stride"};
++    auto S = SymbolicSize{"output_scale_stride"};
++    device.set_options<kDLCUDA>();
++
++    TensorMatcher({M, D}).with_strides({IS, 1}).with_dtype<bf16_t>().with_device(device).verify(input);
++    TensorMatcher({M, D}).with_strides({RS, 1}).with_dtype<bf16_t>().with_device(device).verify(residual);
++    TensorMatcher({D}).with_dtype<bf16_t>().with_device(device).verify(weight);
++    TensorMatcher({M, D}).with_strides({NS, 1}).with_dtype<bf16_t>().with_device(device).verify(norm_output);
++    TensorMatcher({M, D}).with_strides({OS, 1}).with_dtype<fp8_e4m3_t>().with_device(device).verify(output);
++    if constexpr (kScaleUE8M0) {
++      TensorMatcher({M, G}).with_strides({1, S}).with_dtype<int32_t>().with_device(device).verify(output_scale);
++    } else {
++      TensorMatcher({M, G}).with_strides({1, S}).with_dtype<fp32_t>().with_device(device).verify(output_scale);
++    }
++
++    const auto num_tokens = static_cast<uint32_t>(M.unwrap());
++    const auto hidden_dim = static_cast<uint32_t>(D.unwrap());
++    const auto num_groups = static_cast<uint32_t>(G.unwrap());
++    const auto output_scale_stride = static_cast<uint32_t>(S.unwrap());
++
++    RuntimeCheck(hidden_dim > 0, "hidden_dim must be positive");
++    RuntimeCheck(hidden_dim % kGroupSize == 0, "hidden_dim must be divisible by group_size");
++    RuntimeCheck(hidden_dim % kVecSize == 0, "hidden_dim must be divisible by vector size");
++    RuntimeCheck(hidden_dim <= kVecSize * 1024u, "hidden_dim is too large for register-resident fast path");
++    const auto hidden_dim_num_groups = hidden_dim / static_cast<uint32_t>(kGroupSize);
++    if constexpr (kScaleUE8M0) {
++      RuntimeCheck(num_groups == div_ceil(hidden_dim_num_groups, 4u), "invalid packed scale groups");
++    } else {
++      RuntimeCheck(num_groups == hidden_dim_num_groups, "invalid scale groups");
++    }
++    RuntimeCheck(
++        static_cast<float>(min_8bit) == -448.0f && static_cast<float>(max_8bit) == 448.0f,
++        "invalid fp8_e4m3 quant range");
++
++    const auto params = RMSNormQuantParams{
++        .input = static_cast<const bf16_t*>(input.data_ptr()),
++        .residual = static_cast<bf16_t*>(residual.data_ptr()),
++        .weight = static_cast<const bf16_t*>(weight.data_ptr()),
++        .norm_output = static_cast<bf16_t*>(norm_output.data_ptr()),
++        .output = static_cast<fp8_e4m3_t*>(output.data_ptr()),
++        .output_scale = output_scale.data_ptr(),
++        .input_stride = IS.unwrap(),
++        .residual_stride = RS.unwrap(),
++        .norm_output_stride = NS.unwrap(),
++        .output_stride = OS.unwrap(),
++        .has_residual = true,
++        .eps = static_cast<float>(eps),
++        .min_8bit = static_cast<float>(min_8bit),
++        .max_8bit = static_cast<float>(max_8bit),
++        .weight_bias = 0.0f,
++        .hidden_dim = hidden_dim,
++        .output_scale_stride = output_scale_stride,
++    };
++    if (num_tokens == 0) return;
++
++    const uint32_t block_size = std::min<uint32_t>(1024, hidden_dim / kVecSize);
++    const uint32_t num_warps = div_ceil(block_size, device::kWarpThreads);
++    const dim3 block(device::kWarpThreads, num_warps);
++    const uint32_t smem_size = num_warps * sizeof(float);
++    LaunchKernel(num_tokens, block, device.unwrap(), smem_size).enable_pdl(kUsePDL)(kernel, params);
++  }
++};
++
++}  // namespace
+diff --git a/python/sglang/kernels/jit/kv_latent_pack.py b/python/sglang/kernels/jit/kv_latent_pack.py
+new file mode 100644
+index 0000000000..ff6b30b89a
+--- /dev/null
++++ b/python/sglang/kernels/jit/kv_latent_pack.py
+@@ -0,0 +1,146 @@
++"""Fused KV-latent AllGather-input pack (GLM 5.2 NSA prefill context-parallel).
++
++Registers the ``kv_latent_pack`` CUDA kernel as an in-tree JIT module and
++exposes :func:`pack_kv_latent_for_allgather`, a drop-in for the pack step of
++``sglang.srt.models.deepseek_v2.DeepseekV2AttentionMLA.rebuild_cp_kv_cache``:
++it collapses 2 ``elementwise_kernel`` slice-assigns (into a strided view) +
++1 ``.contiguous()`` copy into one fused CUDA launch that writes directly into
++a fresh contiguous AllGather-input buffer.
++
++    out[i, :dim_nope] = k_nope[i]
++    out[i, dim_nope:] = k_pe[i]
++
++Three kernel variants are dispatched by shape (see
++project/op/glm52_kv_latent_pack/readme.md for the ncu-driven derivation):
++  v1 (N<=1024), v2 (1024<N<=4096), v3 persistent (N>4096).
++"""
++from __future__ import annotations
++
++from typing import Optional
++
++import torch
++
++from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
++
++_DEFAULT_BLK = 128
++_DEFAULT_ROWS_PER_BLOCK = 4
++_V1_MAX_N = 1024
++_V2_MAX_N = 4096
++
++
++@cache_once
++def _jit_module_v1(dtype: torch.dtype, vec_size: int, block_threads: int):
++    args = make_cpp_args(dtype, vec_size, block_threads)
++    return load_jit(
++        f"kv_latent_pack_v1_{vec_size}_{block_threads}",
++        *args,
++        cuda_files=["elementwise/kv_latent_pack.cuh"],
++        cuda_wrappers=[("run", f"PackKvLatentKernel<{args}>::run")],
++    )
++
++
++@cache_once
++def _jit_module_v2(dtype: torch.dtype, vec_size: int, rows_per_block: int):
++    args = make_cpp_args(dtype, vec_size, rows_per_block)
++    return load_jit(
++        f"kv_latent_pack_v2_{vec_size}_{rows_per_block}",
++        *args,
++        cuda_files=["elementwise/kv_latent_pack.cuh"],
++        cuda_wrappers=[("run", f"PackKvLatentKernelV2<{args}>::run")],
++    )
++
++
++@cache_once
++def _jit_module_v3(dtype: torch.dtype, vec_size: int, rows_per_block: int):
++    args = make_cpp_args(dtype, vec_size, rows_per_block)
++    return load_jit(
++        f"kv_latent_pack_v3_{vec_size}_{rows_per_block}",
++        *args,
++        cuda_files=["elementwise/kv_latent_pack.cuh"],
++        cuda_wrappers=[("run", f"PackKvLatentKernelV3Persist<{args}>::run")],
++    )
++
++
++def _best_vec_size(dim_nope: int, dim_rope: int) -> int:
++    for v in (8, 4, 2, 1):
++        if dim_nope % v == 0 and dim_rope % v == 0:
++            return v
++    return 1  # unreachable, v=1 always divides
++
++
++def pack_kv_latent_for_allgather(
++    k_nope: torch.Tensor,
++    k_pe: torch.Tensor,
++    *,
++    out: Optional[torch.Tensor] = None,
++    version: str = "auto",
++    block_threads: int = _DEFAULT_BLK,
++    rows_per_block: int = _DEFAULT_ROWS_PER_BLOCK,
++) -> torch.Tensor:
++    """Drop-in fused replacement for the pack step of
++    ``DeepseekV2AttentionMLA.rebuild_cp_kv_cache``:
++
++        latent_cache[..., :kv_lora_rank] = k_nope.squeeze(1)
++        latent_cache[..., kv_lora_rank:] = k_pe.squeeze(1)
++        latent_cache = latent_cache.contiguous()
++
++    Writes k_nope / k_pe directly into a fresh contiguous
++    ``[N, dim_nope + dim_rope]`` tensor in a single kernel launch, ready to
++    feed straight into ``cp_all_gather_rerange_output``. k_nope / k_pe may
++    carry an optional singleton middle dim (as produced by ``.unsqueeze(1)``
++    upstream) and may themselves be strided views; only the innermost dim is
++    required to be contiguous (stride 1).
++
++    Args:
++        k_nope: ``[N, dim_nope]`` or ``[N, 1, dim_nope]``.
++        k_pe: ``[N, dim_rope]`` or ``[N, 1, dim_rope]``, same dtype/device as
++            k_nope.
++        out: optional preallocated contiguous ``[N, dim_nope + dim_rope]``
++            output.
++
++    Returns:
++        ``[N, dim_nope + dim_rope]`` contiguous tensor, dtype/device of
++        k_nope.
++    """
++    if k_nope.dim() == 3:
++        assert k_nope.shape[1] == 1, "expected a squeezable singleton dim"
++        k_nope = k_nope.squeeze(1)
++    if k_pe.dim() == 3:
++        assert k_pe.shape[1] == 1, "expected a squeezable singleton dim"
++        k_pe = k_pe.squeeze(1)
++
++    assert k_nope.dim() == 2 and k_pe.dim() == 2, "k_nope/k_pe must be 2D after squeeze"
++    assert k_nope.dtype == k_pe.dtype, "k_nope/k_pe must share dtype"
++    assert k_nope.device == k_pe.device, "k_nope/k_pe must share device"
++    assert k_nope.shape[0] == k_pe.shape[0], "k_nope/k_pe must share row count"
++    assert k_nope.stride(-1) == 1 and k_pe.stride(-1) == 1, (
++        "k_nope/k_pe must be contiguous along the last dim"
++    )
++
++    n, dim_nope = k_nope.shape
++    dim_rope = k_pe.shape[1]
++
++    if out is None:
++        out = torch.empty(
++            n, dim_nope + dim_rope, dtype=k_nope.dtype, device=k_nope.device
++        )
++    else:
++        assert out.shape == (n, dim_nope + dim_rope)
++        assert out.is_contiguous()
++
++    if n == 0:
++        return out
++
++    vec = _best_vec_size(dim_nope, dim_rope)
++    if version == "auto":
++        version = "v1" if n <= _V1_MAX_N else ("v2" if n <= _V2_MAX_N else "v3")
++    if version == "v1":
++        module = _jit_module_v1(k_nope.dtype, vec, block_threads)
++    elif version == "v2":
++        module = _jit_module_v2(k_nope.dtype, vec, rows_per_block)
++    elif version == "v3":
++        module = _jit_module_v3(k_nope.dtype, vec, rows_per_block)
++    else:
++        raise ValueError(f"unknown version {version!r}, expected 'auto', 'v1', 'v2', or 'v3'")
++    module.run(k_nope, k_pe, out)
++    return out
+diff --git a/python/sglang/kernels/jit/qkv_norm_quant.py b/python/sglang/kernels/jit/qkv_norm_quant.py
+new file mode 100644
+index 0000000000..b112b2d5ed
+--- /dev/null
++++ b/python/sglang/kernels/jit/qkv_norm_quant.py
+@@ -0,0 +1,148 @@
++"""Fused q RMSNorm + per-token group FP8 quant + k_nope RMSNorm (GLM 5.2 MLA).
++
++Registers the ``qkv_norm_quant`` CUDA kernel as an in-tree JIT module and exposes
++:func:`fused_qkv_norm_quant`, which collapses the three back-to-back launches in
++``DeepseekV2AttentionMLA.forward_absorb_prepare`` (q_a_layernorm, kv_a_layernorm,
++q_b_proj activation FP8 group-quant) into a single kernel launch.
++"""
++
++from __future__ import annotations
++
++from typing import TYPE_CHECKING, Optional, Tuple
++
++import torch
++
++from sglang.kernels.jit.utils import (
++    cache_once,
++    is_arch_support_pdl,
++    load_jit,
++    make_cpp_args,
++)
++
++if TYPE_CHECKING:
++    from tvm_ffi.module import Module
++
++# FP8 e4m3 range for NVIDIA Hopper/Blackwell (this operator targets B200/sm_100).
++FP8_DTYPE = torch.float8_e4m3fn
++FP8_MAX = 448.0
++FP8_MIN = -448.0
++
++
++@cache_once
++def _jit_qkv_norm_quant_module(
++    quant_group_size: int,
++    scale_ue8m0: bool,
++    write_q_norm: bool,
++    q_hidden: int,
++    k_hidden: int,
++) -> "Module":
++    """Build and cache the JIT module specialised for the given template args."""
++    # Template args order must match QKVNormQuantKernel<
++    #   kGroupSize, kScaleUE8M0, kUsePDL, kWriteQNorm, kQHidden, kKHidden>.
++    # Specialised per (group_size, ue8m0, pdl, write_q_norm, q_hidden, k_hidden).
++    args = make_cpp_args(
++        quant_group_size,
++        scale_ue8m0,
++        is_arch_support_pdl(),
++        write_q_norm,
++        q_hidden,
++        k_hidden,
++    )
++    return load_jit(
++        "qkv_norm_quant",
++        *args,
++        cuda_files=["elementwise/qkv_norm_quant.cuh"],
++        cuda_wrappers=[("run", f"QKVNormQuantKernel<{args}>::run")],
++    )
++
++
++def fused_qkv_norm_quant(
++    q: torch.Tensor,
++    q_weight: torch.Tensor,
++    q_eps: float,
++    k: torch.Tensor,
++    k_weight: torch.Tensor,
++    k_eps: float,
++    *,
++    group_size: int = 128,
++    scale_ue8m0: bool = True,
++    write_q_norm: bool = True,
++    q_norm_output: Optional[torch.Tensor] = None,
++    q_output: Optional[torch.Tensor] = None,
++    q_output_scale: Optional[torch.Tensor] = None,
++    k_norm_output: Optional[torch.Tensor] = None,
++) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
++    """Fused q RMSNorm + per-token group FP8 quant, and k_nope RMSNorm.
++
++    Collapses the GLM 5.2 / DeepSeek MLA ``forward_absorb_prepare`` hot path
++    (three back-to-back launches touching the same token row) into one launch::
++
++        q      = q_a_layernorm(q)          # RMSNormKernel
++        k_nope = kv_a_layernorm(k_nope)    # RMSNormKernel
++        q_fp8, q_scale = <q_b_proj activation quant>  # per_token_group_quant_8bit
++
++    Returns ``(q_norm, q_fp8, q_scale, k_norm)`` where:
++      * ``q_norm``  : bf16 RMSNorm(q)                      (feeds the indexer / q_lora)
++      * ``q_fp8``   : float8_e4m3fn per-token group quant  (feeds q_b_proj block-fp8 GEMM)
++      * ``q_scale`` : UE8M0 (int32-packed, column-major TMA-aligned) or fp32 scales
++      * ``k_norm``  : bf16 RMSNorm(k_nope)                 (unquantized)
++
++    ``q_scale`` is allocated by the same
++    ``create_per_token_group_quant_fp8_output_scale`` helper the deep_gemm
++    activation quant uses, so ``(q_fp8, q_scale)`` is a drop-in for the q_b_proj
++    block-fp8 path (``Fp8LinearMethod.apply`` consumes a ``(input, input_scale)``
++    tuple directly). Set ``write_q_norm=False`` to skip the bf16 q_norm store when
++    q_lora is not consumed (non-NSA), saving bandwidth at large N.
++    """
++    assert q.dtype == torch.bfloat16 and k.dtype == torch.bfloat16, "q/k must be bf16"
++    assert q.dim() == 2 and k.dim() == 2, "q/k must be 2D [num_tokens, hidden]"
++    assert q.shape[0] == k.shape[0], "q and k must share num_tokens"
++    assert q.shape[-1] % group_size == 0, "q hidden must be divisible by group_size"
++    assert q.stride(-1) == 1 and k.stride(-1) == 1, "q/k last dim must be contiguous"
++    if scale_ue8m0:
++        assert group_size == 128, "UE8M0 scale requires group_size == 128"
++
++    num_tokens = q.shape[0]
++
++    if q_norm_output is None:
++        q_norm_output = torch.empty_like(q)
++    if q_output is None:
++        q_output = torch.empty(q.shape, device=q.device, dtype=FP8_DTYPE)
++    if q_output_scale is None:
++        # Imported lazily: keeps this low-level jit_kernel module free of a
++        # top-level dependency on the srt.layers.quantization package.
++        from sglang.kernels.ops.quantization.fp8_kernel import (
++            create_per_token_group_quant_fp8_output_scale,
++        )
++
++        q_output_scale = create_per_token_group_quant_fp8_output_scale(
++            x_shape=q_output.shape,
++            device=q.device,
++            group_size=group_size,
++            column_major_scales=True,
++            scale_tma_aligned=True,
++            scale_ue8m0=scale_ue8m0,
++        )
++    if k_norm_output is None:
++        k_norm_output = torch.empty_like(k)
++
++    if num_tokens > 0:
++        module = _jit_qkv_norm_quant_module(
++            group_size, scale_ue8m0, write_q_norm, q.shape[-1], k.shape[-1]
++        )
++        module.run(
++            q,
++            q_weight,
++            q_norm_output,
++            q_output,
++            q_output_scale,
++            k,
++            k_weight,
++            k_norm_output,
++            float(q_eps),
++            float(k_eps),
++            float(FP8_MIN),
++            float(FP8_MAX),
++        )
++
++    return q_norm_output, q_output, q_output_scale, k_norm_output
+diff --git a/python/sglang/kernels/jit/ragged_index_transform.py b/python/sglang/kernels/jit/ragged_index_transform.py
+new file mode 100644
+index 0000000000..50d3b166f0
+--- /dev/null
++++ b/python/sglang/kernels/jit/ragged_index_transform.py
+@@ -0,0 +1,109 @@
++"""Fused ragged index transform (GLM 5.2 / DeepSeek-V3.2 NSA stable-TopK path).
++
++Registers the ``ragged_index_transform`` CUDA kernel as an in-tree JIT module
++and exposes :func:`transform_index_ragged_stable`, a drop-in for the eager
++``nsa/topk_stable.py::transform_index_ragged_stable``: it collapses the 3
++``elementwise_kernel`` launches (`!= -1`, `+ offset` broadcast, `torch.where`)
++plus cast into one fused CUDA launch (one read + one write pass).
++
++    out[i, j] = -1 if topk_indices[i, j] == -1
++                else int32(topk_indices[i, j] + topk_indices_offset[i])
++"""
++from __future__ import annotations
++
++from typing import Optional
++
++import torch
++
++from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
++
++# Tuned config (see project/op/glm52_ragged_index_transform history.md): int4
++# (16B) vectorized ld/st, BLK=128 + ILP=4 (4 int4 loads in flight -> high MLP on
++# this L1TEX/latency-bound op), __ldg+__stcs cache policy, one block per row.
++# C == 2048 (TOPK) is divisible by 4 so the vectorized path is taken; VEC=1 is
++# the fallback for non-aligned C.
++_DEFAULT_VEC = 4
++_DEFAULT_BLK = 128
++_DEFAULT_RPB = 1
++_DEFAULT_POL = 2
++_DEFAULT_PERSIST = False
++_DEFAULT_ILP = 4
++
++
++@cache_once
++def _jit_module(
++    offset_i64: bool,
++    vec_size: int,
++    block_threads: int,
++    rows_per_block: int,
++    cache_policy: int,
++    persist: bool,
++    ilp: int,
++):
++    args = make_cpp_args(
++        offset_i64, vec_size, block_threads, rows_per_block, cache_policy, persist, ilp
++    )
++    return load_jit(
++        "ragged_index_transform",
++        *args,
++        cuda_files=["elementwise/ragged_index_transform.cuh"],
++        cuda_wrappers=[
++            ("run", f"RaggedIndexTransformKernel<{args}>::run"),
++        ],
++    )
++
++
++def transform_index_ragged_stable(
++    topk_indices: torch.Tensor,
++    topk_indices_offset: torch.Tensor,
++    *,
++    out: Optional[torch.Tensor] = None,
++    vec_size: int = _DEFAULT_VEC,
++    block_threads: int = _DEFAULT_BLK,
++    rows_per_block: int = _DEFAULT_RPB,
++    cache_policy: int = _DEFAULT_POL,
++    persist: bool = _DEFAULT_PERSIST,
++    ilp: int = _DEFAULT_ILP,
++) -> torch.Tensor:
++    """Drop-in for topk_stable.transform_index_ragged_stable (one fused launch).
++
++    Args:
++        topk_indices: ``[M, C]`` int32, contiguous, -1 padded.
++        topk_indices_offset: ``[M]`` int32 or int64.
++        out: optional preallocated ``[M, C]`` int32 output.
++
++    Returns:
++        ``[M, C]`` int32.
++    """
++    assert topk_indices.dtype == torch.int32, (
++        f"topk_indices must be int32, got {topk_indices.dtype}"
++    )
++    assert topk_indices.dim() == 2 and topk_indices.is_contiguous(), (
++        "topk_indices must be a contiguous 2D tensor"
++    )
++    assert topk_indices_offset.dim() == 1, "topk_indices_offset must be 1D [M]"
++    assert topk_indices_offset.size(0) == topk_indices.size(0), (
++        "topk_indices_offset length must equal topk_indices rows"
++    )
++    assert topk_indices_offset.dtype in (torch.int32, torch.int64), (
++        f"offset must be int32/int64, got {topk_indices_offset.dtype}"
++    )
++    assert topk_indices_offset.is_contiguous(), "offset must be contiguous"
++
++    if out is None:
++        out = torch.empty_like(topk_indices)
++    else:
++        assert out.shape == topk_indices.shape and out.dtype == torch.int32
++        assert out.is_contiguous()
++
++    m, c = topk_indices.shape
++    if m == 0:
++        return out
++
++    vec = vec_size if (c % vec_size == 0) else 1
++    offset_i64 = topk_indices_offset.dtype == torch.int64
++    module = _jit_module(
++        offset_i64, vec, block_threads, rows_per_block, cache_policy, persist, ilp
++    )
++    module.run(topk_indices, out, topk_indices_offset)
++    return out
+diff --git a/python/sglang/kernels/jit/rmsnorm_quant.py b/python/sglang/kernels/jit/rmsnorm_quant.py
+new file mode 100644
+index 0000000000..ed89176b3b
+--- /dev/null
++++ b/python/sglang/kernels/jit/rmsnorm_quant.py
+@@ -0,0 +1,102 @@
++"""Python wrapper for the rmsnorm quant kernel."""
++from __future__ import annotations
++
++from typing import TYPE_CHECKING
++
++import torch
++
++from sglang.kernels.jit.utils import (
++    cache_once,
++    is_arch_support_pdl,
++    load_jit,
++    make_cpp_args,
++)
++
++if TYPE_CHECKING:
++    from tvm_ffi.module import Module
++
++
++@cache_once
++def _jit_rmsnorm_per_token_quant_module(
++    quant_group_size: int,
++    scale_ue8m0: bool,
++) -> Module:
++    args = make_cpp_args(quant_group_size, scale_ue8m0, is_arch_support_pdl())
++    return load_jit(
++        "rmsnorm_per_token_quant",
++        *args,
++        cuda_files=["rmsnorm_quant/fused_rmsnorm_per_token_quant.cuh"],
++        cuda_wrappers=[("run", f"RMSNormPerTokenQuantKernel<{args}>::run")],
++    )
++
++
++@cache_once
++def _jit_fused_add_rmsnorm_per_token_quant_module(
++    quant_group_size: int,
++    scale_ue8m0: bool,
++) -> Module:
++    args = make_cpp_args(quant_group_size, scale_ue8m0, is_arch_support_pdl())
++    return load_jit(
++        "fused_add_rmsnorm_per_token_quant",
++        *args,
++        cuda_files=["rmsnorm_quant/fused_rmsnorm_per_token_quant.cuh"],
++        cuda_wrappers=[
++            ("run", f"FusedAddRMSNormPerTokenQuantKernel<{args}>::run")
++        ],
++    )
++
++
++def rmsnorm_per_token_quant(
++    input: torch.Tensor,
++    weight: torch.Tensor,
++    norm_output: torch.Tensor,
++    output: torch.Tensor,
++    output_scale: torch.Tensor,
++    quant_group_size: int = 128,
++    scale_ue8m0: bool = False,
++    eps: float = 1e-5,
++    min_8bit: float = -448.0,
++    max_8bit: float = 448.0,
++) -> None:
++    """Per token quantization for RMSNorm."""
++    module = _jit_rmsnorm_per_token_quant_module(quant_group_size, scale_ue8m0)
++    module.run(
++        input,
++        weight,
++        norm_output,
++        output,
++        output_scale,
++        float(eps),
++        float(min_8bit),
++        float(max_8bit),
++    )
++
++
++def fused_add_rmsnorm_per_token_quant(
++    input: torch.Tensor,
++    residual: torch.Tensor,
++    weight: torch.Tensor,
++    norm_output: torch.Tensor,
++    output: torch.Tensor,
++    output_scale: torch.Tensor,
++    quant_group_size: int = 128,
++    scale_ue8m0: bool = False,
++    eps: float = 1e-5,
++    min_8bit: float = -448.0,
++    max_8bit: float = 448.0,
++) -> None:
++    """Per token quantization for fused add RMSNorm."""
++    module = _jit_fused_add_rmsnorm_per_token_quant_module(
++        quant_group_size, scale_ue8m0
++    )
++    module.run(
++        input,
++        residual,
++        weight,
++        norm_output,
++        output,
++        output_scale,
++        float(eps),
++        float(min_8bit),
++        float(max_8bit),
++    )
+diff --git a/python/sglang/kernels/jit/topk_stable.py b/python/sglang/kernels/jit/topk_stable.py
+new file mode 100644
+index 0000000000..b92ab5399e
+--- /dev/null
++++ b/python/sglang/kernels/jit/topk_stable.py
+@@ -0,0 +1,53 @@
++"""Python wrapper for the stable TopK JIT kernel."""
++
++from __future__ import annotations
++
++from typing import TYPE_CHECKING
++
++import torch
++
++from sglang.kernels.jit.utils import cache_once, load_jit
++
++if TYPE_CHECKING:
++    from tvm_ffi.module import Module
++
++
++TOPK = 2048
++TOPK_STABLE_MAX_SEQ_LEN = 1048576
++
++
++@cache_once
++def _jit_topk_stable_module() -> Module:
++    """Load and cache the stable TopK JIT module."""
++    return load_jit(
++        "topk_stable",
++        cuda_files=["elementwise/topk_stable.cuh"],
++        cuda_wrappers=[("fast_topk_stable", "TopKStableKernel::run")],
++        extra_cuda_cflags=["--use_fast_math"],
++    )
++
++
++def fast_topk_stable(
++    score: torch.Tensor,
++    lengths: torch.Tensor,
++    topk: int,
++    row_starts: torch.Tensor | None = None,
++) -> torch.Tensor:
++    """Run deterministic TopK selection with stable tie-breaking.
++
++    Args:
++        score: [B, SEQ_LEN] float32 logits.
++        lengths: [B] int32 valid lengths per row.
++        topk: Must be 2048.
++        row_starts: [B] int32 optional row offsets.
++
++    Returns:
++        [B, 2048] int32 sorted indices.
++    """
++    assert topk == TOPK, "fast_topk_stable only supports topk=2048"
++    assert score.dim() == 2
++
++    indices = score.new_empty((score.size(0), topk), dtype=torch.int32)
++    module = _jit_topk_stable_module()
++    module.fast_topk_stable(score, indices, lengths, row_starts)
++    return indices

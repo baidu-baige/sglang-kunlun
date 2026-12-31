@@ -1,3 +1,5 @@
+# Copyright 2026 Baidu, Inc.
+# Licensed under the Apache License, Version 2.0.
 """Kunlun device operations shared by SGLang platform interfaces."""
 
 from __future__ import annotations
@@ -12,19 +14,19 @@ class KunlunDeviceMixin(DeviceMixin):
     device_name = "kunlun"
     device_type = "cuda"
 
+    def get_torch_profiler_activity_str(self) -> str:
+        """Return the torch profiler activity string for Kunlun XPU."""
+        return "XPU"
+
+    def get_torch_profiler_activity(self):
+        """Return the torch profiler activity enum for Kunlun XPU."""
+        import torch
+
+        return torch.profiler.ProfilerActivity.XPU
+
     def get_dispatch_key_name(self) -> str:
         """Return the MultiPlatformOp forward_cuda"""
         return "cuda"
-
-    def get_torch_profiler_activity_str(self) -> str:
-        """xpytorch exposes the XPU as a CUDA device, so profile it as CUDA."""
-        return "CUDA"
-
-    def get_torch_profiler_activity(self):
-        """Activity matching :meth:`get_torch_profiler_activity_str`."""
-        import torch
-
-        return torch.profiler.ProfilerActivity.CUDA
 
     def get_device_total_memory(self, device_id: int = 0) -> int:
         """Get device total memory."""

@@ -1,3 +1,5 @@
+# Copyright 2026 Baidu, Inc.
+# Licensed under the Apache License, Version 2.0.
 """Shared DSV4 mixed INT8 KV-cache layout.
 
 Per-token byte layout (DeepSeek-V4-Flash: ``qk_nope_head_dim=448``,

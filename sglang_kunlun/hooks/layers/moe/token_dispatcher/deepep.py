@@ -1,7 +1,10 @@
+# Copyright 2026 Baidu, Inc.
+# Licensed under the Apache License, Version 2.0.
 """Kunlun plugin hooks for ``sglang.srt.layers.moe.token_dispatcher.deepep``."""
 from __future__ import annotations
 
 import logging
+import os
 from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, List, NamedTuple, Optional, Tuple, Union
@@ -36,8 +39,16 @@ from sglang.srt.utils import (
 if TYPE_CHECKING:
     from sglang.srt.batch_overlap.single_batch_overlap import CombineOverlapArgs
 
-from deep_ep import Config
-from deep_ep.buffer_v2 import BufferV2 as Buffer
+try:
+    from deep_ep import Config
+    from deep_ep.buffer_v2 import BufferV2 as Buffer
+    from sglang.kernels.ops.quantization.fp8_kernel import (
+        sglang_per_token_group_quant_fp8,
+    )
+
+    use_deepep = True
+except ImportError:
+    use_deepep = False
 
 from enum import Enum, IntEnum, auto
 
@@ -47,6 +58,34 @@ import torch.distributed as dist
 from sglang.srt.plugins.hook_registry import HookType, plugin_hook
 
 logger = logging.getLogger(__name__)
+
+# Knobs of the per-rank NORMAL-mode DeepEP defaults for this pose. On the
+# single-node EP8 layout ``Buffer.get_dispatch_config(8)`` and
+# ``Buffer.get_combine_config(8)`` are both ``Config(num_sms, 6, 256, 6, 128)``
+# (see ``deep_ep/buffer_v2.py``), so passing them explicitly keeps every knob
+# except ``num_sms`` at its current value.
+_DEEPEP_NORMAL_CONFIG_DEFAULT_KNOBS = (6, 256, 6, 128)
+
+
+def _deepep_normal_sms_from_env() -> int:
+    """Read ``SGLANG_KUNLUN_DEEPEP_NORMAL_SMS``; unset/0/invalid means "keep current"."""
+    raw = os.environ.get("SGLANG_KUNLUN_DEEPEP_NORMAL_SMS", "")
+    if not raw:
+        return 0
+    try:
+        return int(raw)
+    except ValueError:
+        logger.warning(
+            "Ignoring invalid SGLANG_KUNLUN_DEEPEP_NORMAL_SMS=%r (expected an int); "
+            "keeping the current DeepEP NORMAL SM count.",
+            raw,
+        )
+        return 0
+
+
+def _build_normal_config(num_sms: int):
+    """Build a DeepEP NORMAL-mode ``Config`` that differs from the default only in ``num_sms``."""
+    return Config(num_sms, *_DEEPEP_NORMAL_CONFIG_DEFAULT_KNOBS)
 
 
 class DeepEPPDispatchHooks(DispatcherBaseHooks):
@@ -289,6 +328,24 @@ class DeepEPConfig(BaseDispatcherConfig):
             self.normal_combine_config = None
             self.num_sms = Buffer.num_sms
 
+        # KUNLUN_DEEPEP_NORMAL_SMS: emulate a ``--deepep-config`` JSON that only
+        # changes the NORMAL-mode SM count. Without a JSON, ``Buffer.num_sms``
+        # (20 on this build) is used by the intranode dispatch/combine kernels,
+        # which sit on the prefill critical path on P800
+        # (``kl3_intranode_dispatch_kernel`` / ``kl3_intranode_combine_kernel``).
+        # Default 0 leaves both configs None and ``num_sms`` untouched, i.e. the
+        # behaviour is bit-for-bit the same as before this change. An explicit
+        # value overrides a ``--deepep-config`` JSON when both are supplied.
+        normal_sms = _deepep_normal_sms_from_env()
+        if normal_sms > 0:
+            self.normal_dispatch_config = _build_normal_config(normal_sms)
+            self.normal_combine_config = _build_normal_config(normal_sms)
+            self.num_sms = normal_sms
+            logger.info(
+                "DeepEP NORMAL mode uses %d SMs (SGLANG_KUNLUN_DEEPEP_NORMAL_SMS)",
+                normal_sms,
+            )
+
     @classmethod
     def get_instance(cls):
         """get_instance"""
@@ -310,7 +367,12 @@ class _DeepEPDispatcherImplBase:
         params_dtype: torch.dtype,
         deepep_mode: DeepEPMode,
     ):
-        """__init__"""
+        if not use_deepep:
+            raise ImportError(
+                "DeepEP is not installed. Please install DeepEP package from "
+                "https://github.com/deepseek-ai/deepep."
+            )
+
         self.group = group
         self.router_topk = router_topk
         self.permute_fusion = permute_fusion
@@ -424,8 +486,6 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
 
     def dispatch_b(self, hidden_states, topk_ids, topk_weights, previous_event):
         """dispatch_b"""
-        if topk_weights.dtype != torch.float32:
-            topk_weights = topk_weights.to(torch.float32)
         (
             hidden_states,
             topk_ids,
@@ -731,8 +791,6 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
                 if hidden_states.dtype != torch.bfloat16:
                     hidden_states = hidden_states.to(torch.bfloat16)
                 hidden_states = hidden_states.contiguous()
-            if topk_weights.dtype != torch.float32:
-                topk_weights = topk_weights.to(torch.float32)
             combined_hidden_states, _, hook = buffer.low_latency_combine(
                 x=hidden_states,
                 topk_idx=topk_ids,
@@ -898,19 +956,18 @@ class DeepEPDispatcher(BaseDispatcher):
 
     def _get_impl(self) -> _DeepEPDispatcherImplBase:
         """_get_impl"""
-        # An explicit --deepep-mode low_latency decode MUST use the capturable LL path:
-        # NORMAL dispatch calls bkcl_notify_dispatch_standard (dynamic, blocking) which
-        # deadlocks inside the decode CUDA-graph capture -> notify_dispatch timeout.
-        # For AUTO we must resolve by batch content (NOT short-circuit to NORMAL, since
-        # AUTO.enable_normal() is True): extend/prefill -> NORMAL (LL can't prefill),
-        # decode -> LOW_LATENCY (graph-capturable; idle DP ranks handled by the 1-token
-        # padding in _DeepEPDispatcherImplLowLatency.dispatch_a/combine_b).
-        if self.deepep_mode == DeepEPMode.NORMAL:
+        # KUNLUN_LL_IDLE_PAD: use the NORMAL dispatcher only for AUTO/NORMAL modes. An explicit
+        # --deepep-mode low_latency decode MUST use the capturable LL path: NORMAL dispatch calls
+        # bkcl_notify_dispatch_standard (dynamic, blocking) which deadlocks inside the decode
+        # CUDA-graph capture -> notify_dispatch timeout. Idle DP ranks (the reason the old code
+        # force-fell-back to NORMAL under dp-attention) are handled by the 1-token padding in
+        # _DeepEPDispatcherImplLowLatency.dispatch_a/combine_b above, so LL is now idle-tolerant.
+        if self.deepep_mode.enable_normal():
             return self._ensure_normal_dispatcher()
         is_extend_in_batch = get_is_extend_in_batch()
         resolved_deepep_mode = self.deepep_mode.resolve(is_extend_in_batch)
         if resolved_deepep_mode == DeepEPMode.NORMAL:
-            return self._ensure_normal_dispatcher()
+            return self._normal_dispatcher
         elif resolved_deepep_mode == DeepEPMode.LOW_LATENCY:
             return self._low_latency_dispatcher
         else:

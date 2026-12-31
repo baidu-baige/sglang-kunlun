@@ -1,3 +1,5 @@
+# Copyright 2026 Baidu, Inc.
+# Licensed under the Apache License, Version 2.0.
 """DSpark draft-path fixes for Kunlun XPU.
 
 Everything here concerns `exp_noise`, the random input to draft sampling, so

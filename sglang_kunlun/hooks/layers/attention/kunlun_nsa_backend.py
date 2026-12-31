@@ -1,3 +1,5 @@
+# Copyright 2026 Baidu, Inc.
+# Licensed under the Apache License, Version 2.0.
 """kunlun_nsa attention backend for sglang 0.5.14 (DeepSeek sparse attention).
 
 Ported from the 0.5.8 subclass

@@ -1,0 +1,857 @@
+Subject: [PATCH 09/21] glm53: grammar-tools
+
+Align constrained decoding and GLM47 tool parsing. Test EOS, partial JSON and continuation.
+
+diff --git a/python/sglang/srt/constrained/base_grammar_backend.py b/python/sglang/srt/constrained/base_grammar_backend.py
+index 70a544724e..59f57ba7f8 100644
+--- a/python/sglang/srt/constrained/base_grammar_backend.py
++++ b/python/sglang/srt/constrained/base_grammar_backend.py
+@@ -400,6 +400,7 @@ def create_grammar_backend(
+             reasoning_parser,
+             tokenizer,
+             enable_strict_thinking=server_args.enable_strict_thinking,
++            eos_token_ids=eos_token_ids,
+         )
+ 
+     return grammar_backend
+diff --git a/python/sglang/srt/constrained/grammar_manager.py b/python/sglang/srt/constrained/grammar_manager.py
+index c218956a4d..df413db26a 100644
+--- a/python/sglang/srt/constrained/grammar_manager.py
++++ b/python/sglang/srt/constrained/grammar_manager.py
+@@ -3,6 +3,7 @@ from __future__ import annotations
+ import logging
+ import time
+ from concurrent import futures
++from threading import Event
+ from typing import TYPE_CHECKING, List
+ 
+ import torch
+@@ -58,6 +59,94 @@ class GrammarManager:
+         self.SGLANG_GRAMMAR_MAX_POLL_ITERATIONS = (
+             envs.SGLANG_GRAMMAR_MAX_POLL_ITERATIONS.get()
+         )
++        self.max_grammar_replay_tokens = envs.SGLANG_MAX_GRAMMAR_REPLAY_TOKENS.get()
++        self._replay_executor = futures.ThreadPoolExecutor(
++            max_workers=2, thread_name_prefix="grammar-replay"
++        )
++        self._replay_cancel_events: dict[int, Event] = {}
++
++    def _replay_continuation_tokens(
++        self,
++        rid: str,
++        grammar,
++        continuation_token_ids: tuple[int, ...],
++        cancel_event: Event,
++    ):
++        """Advance a grammar copy to the continuation position."""
++        if not continuation_token_ids or grammar is None:
++            return grammar
++
++        logger.debug(
++            "Grammar replay start (rid=%s): grammar type=%s, tokens=%d",
++            rid,
++            type(grammar).__name__,
++            len(continuation_token_ids),
++        )
++        phase = "initial replay"
++        try:
++            for index, token_id in enumerate(continuation_token_ids):
++                if index % 256 == 0 and cancel_event.is_set():
++                    logger.debug(
++                        "Grammar replay cancelled (rid=%s, tokens=%d)", rid, index
++                    )
++                    return None
++                grammar.accept_token(token_id)
++
++            # process_prebuilt must accept P's first newly generated token.
++            phase = "current_token reset"
++            if hasattr(grammar, "current_token"):
++                grammar.current_token = None
++            if isinstance(grammar, ReasonerGrammarObject) and hasattr(
++                grammar.grammar, "current_token"
++            ):
++                grammar.grammar.current_token = None
++            logger.debug(
++                "Grammar replay completed (rid=%s, tokens=%d)",
++                rid,
++                len(continuation_token_ids),
++            )
++            return grammar
++        except Exception as e:
++            logger.warning(
++                "Grammar replay failed (rid=%s, phase=%s, tokens=%d): %s. "
++                "Disabling grammar constraint for this continuation request.",
++                rid,
++                phase,
++                len(continuation_token_ids),
++                e,
++            )
++            return None
++
++    def _submit_continuation_replay(self, req: Req, grammar):
++        continuation_token_ids = tuple(req.continuation_token_ids or ())
++        cancel_event = Event()
++        self._replay_cancel_events[id(req)] = cancel_event
++        return self._replay_executor.submit(
++            self._replay_continuation_tokens,
++            req.rid,
++            grammar,
++            continuation_token_ids,
++            cancel_event,
++        )
++
++    def _check_replay_limit(self, req: Req) -> bool:
++        continuation_len = len(req.continuation_token_ids or ())
++        if (
++            continuation_len == 0
++            or self.max_grammar_replay_tokens < 0
++            or continuation_len <= self.max_grammar_replay_tokens
++        ):
++            return True
++
++        error_msg = (
++            "Grammar continuation replay exceeds the configured limit: "
++            f"{continuation_len} > {self.max_grammar_replay_tokens} tokens. "
++            "Set SGLANG_MAX_GRAMMAR_REPLAY_TOKENS to a larger value or a "
++            "negative value to disable the limit."
++        )
++        logger.warning("Grammar replay rejected (rid=%s): %s", req.rid, error_msg)
++        req.set_finish_with_abort(error_msg)
++        return False
+ 
+     def __len__(self):
+         return len(self.grammar_queue)
+@@ -110,6 +199,9 @@ class GrammarManager:
+         for req in self.grammar_queue:
+             if recv_req.abort_all or req.rid.startswith(recv_req.rid):
+                 logger.debug(f"Abort grammar queue request. {req.rid=}")
++                cancel_event = self._replay_cancel_events.get(id(req))
++                if cancel_event is not None:
++                    cancel_event.set()
+                 if isinstance(req.grammar, futures.Future) and req.grammar:
+                     req.grammar.cancel()
+                 req.set_finish_with_abort("Aborted by AbortReq.")
+@@ -140,6 +232,8 @@ class GrammarManager:
+             if self.grammar_backend is None:
+                 error_msg = "Grammar-based generation (json_schema, regex, ebnf, structural_tag) is not supported when the server is launched with --grammar-backend none"
+                 req.set_finish_with_abort(error_msg)
++            elif not self._check_replay_limit(req):
++                pass
+             else:
+                 if req.sampling_params.json_schema is not None:
+                     key = ("json", req.sampling_params.json_schema)
+@@ -149,14 +243,13 @@ class GrammarManager:
+                     key = ("ebnf", req.sampling_params.ebnf)
+                 elif req.sampling_params.structural_tag is not None:
+                     key = ("structural_tag", req.sampling_params.structural_tag)
+-
+                 value, cache_hit = self.grammar_backend.get_cached_or_future_value(
+                     key, req.require_reasoning
+                 )
+                 req.grammar = value
++                req.grammar_key = key
+ 
+                 if not cache_hit:
+-                    req.grammar_key = key
+                     add_to_grammar_queue = True
+                 else:
+                     if isinstance(
+@@ -168,6 +261,9 @@ class GrammarManager:
+                         req.set_finish_with_abort(error_msg)
+                     else:
+                         self._apply_request_reasoning_budget(req)
++                        if req.continuation_token_ids:
++                            req.grammar = self._submit_continuation_replay(req, value)
++                            add_to_grammar_queue = True
+         elif self._enable_strict_thinking:
+             grammar_obj = self.grammar_backend.init_strict_reasoning_grammar(
+                 req.require_reasoning
+@@ -175,6 +271,11 @@ class GrammarManager:
+             if grammar_obj is not None:
+                 req.grammar = grammar_obj
+                 self._apply_request_reasoning_budget(req)
++                if req.require_reasoning and req.continuation_token_ids:
++                    if self._check_replay_limit(req):
++                        req.grammar_key = ("reasoning_only", "")
++                        req.grammar = self._submit_continuation_replay(req, grammar_obj)
++                        add_to_grammar_queue = True
+ 
+         if add_to_grammar_queue:
+             self.grammar_queue.append(req)
+@@ -268,44 +369,88 @@ class GrammarManager:
+ 
+         # Return ready requests
+         return_reqs: List[Req] = []
++        finalized_req_idxs: set[int] = set()
+         for i in synced_ready_req_idxs:
+             req = self.grammar_queue[i]
+-            return_reqs.append(req)
+             if req.finished() or req.grammar is None:  # It is aborted by AbortReq
++                return_reqs.append(req)
++                finalized_req_idxs.add(i)
++                self._replay_cancel_events.pop(id(req), None)
+                 continue
+ 
+             assert isinstance(req.grammar, futures.Future) and req.grammar_key
++            is_replay = id(req) in self._replay_cancel_events
+             try:
+-                req.grammar = req.grammar.result()
++                grammar = req.grammar.result()
+             except Exception as e:
+                 logger.error(
+-                    f"Grammar compilation raised an exception: {e}, "
+-                    f"grammar_key={req.grammar_key}"
++                    "Grammar %s raised an exception: %s, grammar_key=%s",
++                    "replay" if is_replay else "compilation",
++                    e,
++                    req.grammar_key,
++                )
++                grammar = (
++                    None
++                    if is_replay
++                    else InvalidGrammarObject(f"Grammar compilation failed: {e}")
+                 )
+-                req.grammar = InvalidGrammarObject(f"Grammar compilation failed: {e}")
+-            self.grammar_backend.set_cache(req.grammar_key, req.grammar.copy())
++
++            if is_replay:
++                req.grammar = grammar
++                self._replay_cancel_events.pop(id(req), None)
++                return_reqs.append(req)
++                finalized_req_idxs.add(i)
++                continue
++
++            self.grammar_backend.set_cache(req.grammar_key, grammar.copy())
++            req.grammar = grammar
+             self._apply_request_reasoning_budget(req)
+-            if isinstance(req.grammar, InvalidGrammarObject):
+-                error_msg = f"Failed to compile {req.grammar_key[0]} grammar: {req.grammar.error_message}"
++            if isinstance(grammar, InvalidGrammarObject):
++                error_msg = (
++                    f"Failed to compile {req.grammar_key[0]} grammar: "
++                    f"{grammar.error_message}"
++                )
+                 req.set_finish_with_abort(error_msg)
++                return_reqs.append(req)
++                finalized_req_idxs.add(i)
++            elif req.continuation_token_ids:
++                # Compilation and replay are separate queue phases. Cache the
++                # pristine compiled grammar before replay mutates this copy.
++                req.grammar = self._submit_continuation_replay(req, grammar)
++                req.grammar_wait_ct = 0
++            else:
++                return_reqs.append(req)
++                finalized_req_idxs.add(i)
+ 
+         # Return failed requests
+         for i in synced_failed_req_idxs:
+             req = self.grammar_queue[i]
+             return_reqs.append(req)
++            finalized_req_idxs.add(i)
+ 
+             assert isinstance(req.grammar, futures.Future) and req.grammar_key
++            cancel_event = self._replay_cancel_events.pop(id(req), None)
++            is_replay_timeout = cancel_event is not None
++            if is_replay_timeout:
++                cancel_event.set()
+             req.grammar.cancel()
+-            self.grammar_backend.set_cache(
+-                req.grammar_key, InvalidGrammarObject("Grammar preprocessing timed out")
+-            )
+-            error_msg = f"Grammar preprocessing timed out: {req.grammar_key=}"
++            if is_replay_timeout:
++                error_msg = (
++                    "Grammar continuation replay timed out: "
++                    f"{req.grammar_key=}, tokens={len(req.continuation_token_ids or ())}"
++                )
++            else:
++                self.grammar_backend.set_cache(
++                    req.grammar_key,
++                    InvalidGrammarObject("Grammar preprocessing timed out"),
++                )
++                error_msg = f"Grammar preprocessing timed out: {req.grammar_key=}"
+             req.set_finish_with_abort(error_msg)
+ 
+         # Remove finished requests from grammar_queue
+         self.grammar_queue = [
+             req
+             for i, req in enumerate(self.grammar_queue)
+-            if i not in synced_ready_req_idxs and i not in synced_failed_req_idxs
++            if i not in finalized_req_idxs and i not in synced_failed_req_idxs
+         ]
+         return return_reqs
+diff --git a/python/sglang/srt/constrained/reasoner_grammar_backend.py b/python/sglang/srt/constrained/reasoner_grammar_backend.py
+index f9b21f56a7..f8fa37eec5 100644
+--- a/python/sglang/srt/constrained/reasoner_grammar_backend.py
++++ b/python/sglang/srt/constrained/reasoner_grammar_backend.py
+@@ -247,6 +247,7 @@ class ReasonerGrammarBackend(BaseGrammarBackend):
+         reasoning_parser: ReasoningParser,
+         tokenizer: Union[PreTrainedTokenizer, PreTrainedTokenizerFast],
+         enable_strict_thinking: bool = False,
++        eos_token_ids: Optional[set] = None,
+     ):
+         super().__init__()
+         self.grammar_backend = grammar_backend
+@@ -260,6 +261,7 @@ class ReasonerGrammarBackend(BaseGrammarBackend):
+             )
+         self.think_end_ids = think_end_ids
+         self._enable_strict_thinking = enable_strict_thinking
++        self.eos_token_ids = set(eos_token_ids or [])
+         self.think_excluded_token_ids = self._get_think_excluded_token_ids(
+             reasoning_parser, tokenizer
+         )
+@@ -285,12 +287,13 @@ class ReasonerGrammarBackend(BaseGrammarBackend):
+         reasoning_parser: ReasoningParser,
+         tokenizer: Union[PreTrainedTokenizer, PreTrainedTokenizerFast],
+     ) -> Optional[List[int]]:
+-        excluded_ids = []
+-        if (not self.enable_strict_thinking) or (
+-            not reasoning_parser.detector.think_excluded_tokens
+-        ):
++        if not self.enable_strict_thinking:
+             return None
+-        for token in reasoning_parser.detector.think_excluded_tokens:
++        if hasattr(tokenizer, "special_tokens"):
++            excluded_ids = set(tokenizer.special_tokens.values())
++        else:
++            excluded_ids = set(getattr(tokenizer, "all_special_ids", []) or [])
++        for token in reasoning_parser.detector.think_excluded_tokens or []:
+             new_ids = tokenizer.encode(token, add_special_tokens=False)
+             if not new_ids:
+                 raise ValueError(
+@@ -298,8 +301,10 @@ class ReasonerGrammarBackend(BaseGrammarBackend):
+                     f"tokenizer. All excluded tokens must be encodable for strict "
+                     f"reasoning mode to function correctly."
+                 )
+-            excluded_ids += new_ids
+-        return excluded_ids
++            excluded_ids.update(new_ids)
++        excluded_ids -= set(self.think_end_ids)
++        excluded_ids -= self.eos_token_ids
++        return sorted(excluded_ids) or None
+ 
+     def _make_grammar_object(
+         self, grammar: Optional[BaseGrammarObject], reasoning: bool
+diff --git a/python/sglang/srt/constrained/utils.py b/python/sglang/srt/constrained/utils.py
+index 40cdcc4341..8d00bf09fb 100644
+--- a/python/sglang/srt/constrained/utils.py
++++ b/python/sglang/srt/constrained/utils.py
+@@ -1,12 +1,85 @@
+-from typing import Dict
++"""
++Utilities for constrained decoding.
++"""
++
++from typing import (
++    Dict,
++    Set,
++)
++import torch
++import xgrammar
++
++from sglang.srt.utils import is_hip
++
++
++_is_hip = is_hip()
++if _is_hip:
++    from sgl_kernel import apply_token_bitmask_inplace_cuda
++else:
++    from sglang.kernels.ops.grammar.bitmask_ops import (
++        apply_token_bitmask_inplace_triton,
++    )
+ 
+ 
+ def is_legacy_structural_tag(obj: Dict) -> bool:
+-    # test whether an object is a legacy structural tag
+-    # see `StructuralTagResponseFormat` at `sglang.srt.entrypoints.openai.protocol`
++    """
++    Test whether an object is a legacy structural tag.
++
++    See `StructuralTagResponseFormat` at `sglang.srt.entrypoints.openai.protocol`.
++    """
+     if obj.get("structures", None) is not None:
+         assert obj.get("triggers", None) is not None
+         return True
+     else:
+         assert obj.get("format", None) is not None
+         return False
++
++
++def allocate_vocab_bitmask(
++    batch_size: int, vocab_size: int, device
++) -> torch.Tensor:
++    """
++    Allocate vocabulary bitmask tensor.
++    """
++    # TODO(liyaolang): make this function independent from xgrammar
++    return xgrammar.allocate_token_bitmask(batch_size, vocab_size)
++
++
++def fill_vocab_bitmask_with_valid_tokens(vocab_mask: torch.Tensor, idx: int, valid_tokens: Set[int]) -> None:
++    """
++    Fill vocabulary bitmask with valid tokens.
++    """
++    for token in valid_tokens:
++        vocab_mask[idx, token // 32] |= (1 << (token % 32))
++
++
++def fill_vocab_bitmask_with_invalid_tokens(vocab_mask: torch.Tensor, idx: int, invalid_tokens: Set[int]) -> None:
++    """
++    Fill vocabulary bitmask with invalid tokens.
++    """
++    for token in invalid_tokens:
++        vocab_mask[idx, token // 32] &= ~(1 << (token % 32))
++
++
++def apply_vocab_bitmask(logits: torch.Tensor, vocab_mask: torch.Tensor) -> None:
++    """
++    Apply vocabulary bitmask to logits.
++    """
++    if (
++        logits.device.type == "cuda"
++        or logits.device.type == "npu"
++        or logits.device.type == "xpu"
++    ):
++        if _is_hip:
++            apply_token_bitmask_inplace_cuda(logits, vocab_mask)
++        else:
++            apply_token_bitmask_inplace_triton(logits, vocab_mask)
++    else:
++        raise RuntimeError(f"Unsupported device: {logits.device.type}")
++
++
++def move_vocab_bitmask(vocab_mask: torch.Tensor, device) -> torch.Tensor:
++    """
++    Move vocabulary bitmask to device.
++    """
++    return vocab_mask.to(device, non_blocking=True)
+diff --git a/python/sglang/srt/constrained/xgrammar_backend.py b/python/sglang/srt/constrained/xgrammar_backend.py
+index a0b44930c2..8af6b97f35 100644
+--- a/python/sglang/srt/constrained/xgrammar_backend.py
++++ b/python/sglang/srt/constrained/xgrammar_backend.py
+@@ -334,7 +334,7 @@ class XGrammarGrammarBackend(BaseGrammarBackend):
+                 ctx = self.grammar_compiler.compile_builtin_json_grammar()
+             else:
+                 ctx = self.grammar_compiler.compile_json_schema(
+-                    schema=key_string, any_whitespace=self.any_whitespace
++                    schema=key_string, max_whitespace_cnt=1
+                 )
+ 
+         except (RuntimeError, json.decoder.JSONDecodeError, UnicodeDecodeError) as e:
+diff --git a/python/sglang/srt/function_call/base_format_detector.py b/python/sglang/srt/function_call/base_format_detector.py
+index 4056230067..e4a63f4891 100644
+--- a/python/sglang/srt/function_call/base_format_detector.py
++++ b/python/sglang/srt/function_call/base_format_detector.py
+@@ -32,7 +32,12 @@ logger = logging.getLogger(__name__)
+ class BaseFormatDetector(ABC):
+     """Base class providing two sets of interfaces: one-time and streaming incremental."""
+ 
+-    def __init__(self):
++    def __init__(
++        self,
++        tools: Optional[List[Tool]] = None,
++        tool_choice: Union[Literal["required", "auto", "none"], ToolChoice] = "auto",
++        parallel_tool_calls: bool = True,
++    ):
+         # Streaming state management
+         # Buffer for accumulating incomplete patterns that arrive across multiple streaming chunks
+         self._buffer = ""
+@@ -55,6 +60,10 @@ class BaseFormatDetector(ABC):
+         self.bot_token = ""
+         self.eot_token = ""
+         self.tool_call_separator = ", "
++        self.tools = list(tools or [])
++        self.tool_choice = tool_choice
++        self.parallel_tool_calls = parallel_tool_calls
++        self.tool_strict_level = envs.SGLANG_TOOL_STRICT_LEVEL
+ 
+     def _get_tool_indices(self, tools: List[Tool]) -> Dict[str, int]:
+         """
+@@ -359,6 +368,19 @@ class BaseFormatDetector(ABC):
+         constraints and parse the model's native output format instead."""
+         return False
+ 
++    def uses_native_structural_tag_for_required(self) -> bool:
++        """Return True if ``tool_choice="required"`` should be constrained with
++        the model-native structural tag.
++
++        Detectors whose native tag does not always embed the parameter schema
++        (for example GLM-47, where the schema is only included when the tool
++        declares ``strict=true``) route required/named requests to the plain
++        JSON Schema constraint instead. Such detectors must override this and
++        return False so the streaming response parser expects the JSON array
++        that the JSON Schema constraint produces.
++        """
++        return True
++
+     @abstractmethod
+     def structure_info(self) -> _GetInfoFunc:
+         """
+diff --git a/python/sglang/srt/function_call/function_call_parser.py b/python/sglang/srt/function_call/function_call_parser.py
+index 669228a815..53dec1df34 100644
+--- a/python/sglang/srt/function_call/function_call_parser.py
++++ b/python/sglang/srt/function_call/function_call_parser.py
+@@ -175,6 +175,50 @@ class FunctionCallParser:
+ 
+         return final_normal_text, final_calls
+ 
++    def replay_continuation(self, continuation_text: str) -> None:
++        """Replay prior output without re-emitting it to restore parser state."""
++        if not self.tools or not continuation_text:
++            return
++
++        # Preserve multi-character detector markers while feeding ordinary text
++        # incrementally, matching the parser's live streaming state machine.
++        marker_attrs = (
++            "bot_token",
++            "eot_token",
++            "tool_call_separator",
++            "invoke_end_token",
++            "tool_call_begin",
++            "tool_call_end",
++            "tool_call_start_token",
++            "tool_call_end_token",
++        )
++        markers = {
++            value
++            for attr in marker_attrs
++            if isinstance(
++                value := getattr(self.detector, attr, None), str
++            )
++            and len(value) > 1
++        }
++        if not markers:
++            for char in continuation_text:
++                self.parse_stream_chunk(char)
++            return
++
++        import re
++
++        pattern = "|".join(
++            re.escape(marker) for marker in sorted(markers, key=len, reverse=True)
++        )
++        for part in re.split(f"({pattern})", continuation_text):
++            if not part:
++                continue
++            if part in markers:
++                self.parse_stream_chunk(part)
++            else:
++                for char in part:
++                    self.parse_stream_chunk(char)
++
+     def get_legacy_structural_tag(
+         self, at_least_one: bool = False
+     ) -> StructuralTagResponseFormat:
+@@ -261,7 +305,20 @@ class FunctionCallParser:
+                 if structural_tag is not None:
+                     return ("structural_tag", structural_tag)
+ 
+-            if is_required or should_constrain_auto:
++            # GLM-47 keeps the model-native structural tag for "auto" only.
++            # For "required" / named tools the constraint is the plain JSON
++            # Schema below, which always embeds the tool parameters. This
++            # matches the pre-0.5.17 branch behaviour: the native glm_4_7 tag
++            # only includes the parameter schema when the tool declares
++            # strict=true, so with the protocol default strict=false it
++            # constrains nothing but the <tool_call>/<arg_key>/<arg_value>
++            # envelope (special-character field names such as price$limit are
++            # rewritten, and unresolvable $ref entries are not detected).
++            # Other detectors keep using their native tag for "required".
++            use_native_for_required = (
++                self.detector.uses_native_structural_tag_for_required()
++            )
++            if should_constrain_auto or (is_required and use_native_for_required):
+                 structural_tag_tools = self.tools
+                 if self.tool_strict_level >= ToolStrictLevel.PARAMETER:
+                     structural_tag_tools = [
+@@ -285,10 +342,8 @@ class FunctionCallParser:
+ 
+                 # Fallback to legacy structural tag if model-native tag is not supported.
+                 if self.detector.supports_structural_tag():
+-                    # For "required"/named: always use structural_tag to preserve the
+-                    # model's native tool call format. Schema is only included when
+-                    # strict=True, per OpenAI protocol semantics.
+-                    # For "auto": only constrain when strict is enabled.
++                    # at_least_one keeps "required"/named constrained to at
++                    # least one tool call.
+                     tag = self.get_legacy_structural_tag(at_least_one=is_required)
+                     return ("structural_tag", tag)
+ 
+diff --git a/python/sglang/srt/function_call/glm47_moe_detector.py b/python/sglang/srt/function_call/glm47_moe_detector.py
+index 90bdb2aedc..13a1721f5f 100644
+--- a/python/sglang/srt/function_call/glm47_moe_detector.py
++++ b/python/sglang/srt/function_call/glm47_moe_detector.py
+@@ -6,6 +6,7 @@ from functools import lru_cache
+ from typing import Any, Dict, List, Literal, Optional, Tuple, Union
+ 
+ from sglang.srt.entrypoints.openai.protocol import Tool, ToolChoice
++from sglang.srt.environ import ToolStrictLevel
+ from sglang.srt.function_call.base_format_detector import (
+     BaseFormatDetector,
+     StructuralTag,
+@@ -16,11 +17,21 @@ from sglang.srt.function_call.core_types import (
+     ToolCallItem,
+     _GetInfoFunc,
+ )
++from xgrammar.structural_tag import (
++    ConstStringFormat,
++    JSONSchemaFormat,
++    RegexFormat,
++    SequenceFormat,
++    TagFormat,
++    TagsWithSeparatorFormat,
++    TriggeredTagsFormat,
++)
+ from sglang.srt.function_call.utils import (
+     infer_type_from_json_schema,
+     safe_literal_eval,
+ )
+ 
++
+ logger = logging.getLogger(__name__)
+ 
+ 
+@@ -39,6 +50,57 @@ def _glm47_native_structural_tag_available() -> bool:
+         return False
+ 
+ 
++_IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
++
++
++def _schema_needs_legacy_structural_tag(parameters) -> bool:
++    """Return True when the native glm_4_7 tag cannot represent this schema.
++
++    The native tag encodes ``<arg_key>`` as ``xml_variable_name``, i.e. an
++    identifier. Property names containing ``$ # &``, spaces, dots, slashes or
++    non-ASCII characters cannot be expressed and the model rewrites them
++    (``price$limit`` -> ``price_limit``, ``field.name`` -> ``field_name``).
++    The native tag also resolves ``$ref`` per tool, so a reference that is not
++    present in the tool's own ``$defs`` fails compilation.
++
++    In both cases fall back to the legacy regex tag (used by the pre-0.5.17
++    branch), whose ``<arg_key>`` accepts arbitrary text.
++    """
++    if not isinstance(parameters, dict):
++        return False
++
++    properties = parameters.get("properties")
++    if isinstance(properties, dict):
++        for name in properties:
++            if not _IDENTIFIER_RE.match(str(name)):
++                return True
++
++    defs = parameters.get("$defs") or {}
++
++    def _has_unresolved_ref(node) -> bool:
++        if isinstance(node, dict):
++            ref = node.get("$ref")
++            if isinstance(ref, str) and ref.startswith("#/$defs/"):
++                if ref.rsplit("/", 1)[-1] not in defs:
++                    return True
++            return any(_has_unresolved_ref(value) for value in node.values())
++        if isinstance(node, list):
++            return any(_has_unresolved_ref(value) for value in node)
++        return False
++
++    return _has_unresolved_ref(parameters)
++
++
++def _tools_need_legacy_structural_tag(tools) -> bool:
++    for tool in tools or []:
++        function = getattr(tool, "function", None)
++        if function is None:
++            continue
++        if _schema_needs_legacy_structural_tag(function.parameters):
++            return True
++    return False
++
++
+ class StreamState(str, Enum):
+     """State machine states for XML to JSON streaming conversion."""
+ 
+@@ -815,8 +877,26 @@ class Glm47MoeDetector(BaseFormatDetector):
+         return arguments
+ 
+     def supports_structural_tag(self) -> bool:
++        # Restore baseline behaviour: use the xgrammar-native glm_4_7
++        # structural tag (source branch ds-dev-community-glm-0312-w4 ran this
++        # via the probe returning True under xgrammar 0.2.1). b915380841 had
++        # hard-coded this to False, dropping all FC constraint and regressing
++        # evalscope schema_accuracy 0.997->0.844. NOTE: tools whose parameters
++        # use $ref pointing outside their own schema will FATAL in the native
++        # path (xgrammar per-tool EBNF ref resolver); handle $ref separately.
+         return _glm47_native_structural_tag_available()
+ 
++    def uses_native_structural_tag_for_required(self) -> bool:
++        """
++        uses_native_structural_tag_for_required
++        """
++        # tool_choice="required" / named tools use the plain JSON Schema
++        # constraint (FunctionCallParser.get_structure_constraint), because the
++        # native glm_4_7 tag only embeds the parameter schema when the tool is
++        # strict. The response is therefore a JSON array and must be parsed by
++        # JsonArrayParser rather than this XML-based parser.
++        return False
++
+     def get_structural_tag(
+         self,
+         tools: Union[List[Tool], None] = None,
+@@ -826,6 +906,13 @@ class Glm47MoeDetector(BaseFormatDetector):
+     ) -> Optional[StructuralTag]:
+         if not self.supports_structural_tag():
+             return None
++        # For "auto", keep the native tag (which drives the schema_accuracy
++        # baseline) unless the tools contain property names or $ref entries the
++        # native grammar cannot represent; those use the legacy regex tag.
++        if tool_choice == "auto" and _tools_need_legacy_structural_tag(tools):
++            return self._get_legacy_structural_tag(
++                tools or [], parallel_tool_calls=parallel_tool_calls
++            )
+         return super().get_structural_tag(
+             tools=tools,
+             tool_choice=tool_choice,
+@@ -833,6 +920,59 @@ class Glm47MoeDetector(BaseFormatDetector):
+             parallel_tool_calls=parallel_tool_calls,
+         )
+ 
++    def _get_legacy_structural_tag(
++        self, tools: List[Tool], parallel_tool_calls: bool = True
++    ) -> StructuralTag:
++        """Pre-0.5.17 GLM-47 structural tag.
++
++        ``<arg_key>`` accepts arbitrary text (``.*``), so property names that
++        are not valid identifiers are preserved verbatim.
++        """
++        return StructuralTag(
++            format=TriggeredTagsFormat(
++                triggers=[self.bot_token],
++                tags=[
++                    TagFormat(
++                        begin=self.bot_token,
++                        end=self.eot_token,
++                        content=SequenceFormat(
++                            elements=[ConstStringFormat(value=f"{tool.function.name}")]
++                            + (
++                                [
++                                    JSONSchemaFormat(json_schema=property_schema)
++                                    for property_schema in tool.function.parameters[
++                                        "properties"
++                                    ]
++                                ]
++                                if self.tool_strict_level == ToolStrictLevel.PARAMETER
++                                and tool.function.parameters is not None
++                                and tool.function.strict
++                                else [
++                                    TagsWithSeparatorFormat(
++                                        tags=[
++                                            TagFormat(
++                                                begin="<arg_key>",
++                                                end="</arg_value>",
++                                                content=RegexFormat(
++                                                    pattern=r"^.*</arg_key><arg_value>.*$"
++                                                ),
++                                            )
++                                        ],
++                                        separator="",
++                                        at_least_one=False,
++                                        stop_after_first=False,
++                                    )
++                                ]
++                            ),
++                        ),
++                    )
++                    for tool in tools
++                ],
++                at_least_one=False,
++                stop_after_first=(not parallel_tool_calls),
++            )
++        )
++
+     def structure_info(self) -> _GetInfoFunc:
+         raise NotImplementedError
+ 
+diff --git a/python/sglang/srt/function_call/json_array_parser.py b/python/sglang/srt/function_call/json_array_parser.py
+index e38e3b1b05..00421c0e35 100644
+--- a/python/sglang/srt/function_call/json_array_parser.py
++++ b/python/sglang/srt/function_call/json_array_parser.py
+@@ -1,9 +1,19 @@
+-from typing import List
++"""Parser for JSON array tool calls with JSON schema constraints.
++
++This module provides JsonArrayParser for parsing JSON array tool calls
++when JSON schema constraints are active, typically used when tool_choice
++is set to "required" or a specific tool is named.
++"""
++
++import logging
++from typing import List, Optional
+ 
+ from sglang.srt.entrypoints.openai.protocol import Tool
+ from sglang.srt.function_call.base_format_detector import BaseFormatDetector
+ from sglang.srt.function_call.core_types import StreamingParseResult
+ 
++logger = logging.getLogger(__name__)
++
+ 
+ class JsonArrayParser(BaseFormatDetector):
+     """
+@@ -13,8 +23,8 @@ class JsonArrayParser(BaseFormatDetector):
+     bypassing model-specific parsers in favor of direct JSON array parsing.
+     """
+ 
+-    def __init__(self):
+-        super().__init__()
++    def __init__(self, tools: Optional[List[Tool]] = None):
++        super().__init__(tools=tools or [])
+         # Configure for JSON array parsing
+         self.bot_token = "["
+         self.eot_token = "]"
+@@ -42,6 +52,48 @@ class JsonArrayParser(BaseFormatDetector):
+         """
+         return super().parse_streaming_increment(new_text, tools)
+ 
++    # Multi-char structural markers. Must be fed atomically during replay;
++    # splitting them mid-marker triggers detector buffer-clear and drops state.
++    # Subclasses with extra markers MUST extend this list.
++    _REPLAY_MARKER_ATTRS = (
++        "bot_token",
++        "eot_token",
++        "tool_call_separator",
++    )
++
++    def replay_continuation(self, continuation_text: str):
++        """Replay continuation text to restore parser state.
++
++        Char-by-char so partial-args state (prev_tool_call_arr,
++        streamed_args_for_tool) tracks live streaming. Multi-char structural
++        markers fed atomically — splitting them would let detector buffer-clear
++        drop the marker.
++        """
++        if not continuation_text or not self.tools:
++            return
++
++        markers = {
++            v
++            for a in self._REPLAY_MARKER_ATTRS
++            if isinstance(v := getattr(self, a, None), str) and len(v) > 1
++        }
++        if not markers:
++            for ch in continuation_text:
++                self.parse_streaming_increment(ch, self.tools)
++            return
++
++        import re
++
++        pattern = "|".join(re.escape(m) for m in sorted(markers, key=len, reverse=True))
++        for part in re.split(f"({pattern})", continuation_text):
++            if not part:
++                continue
++            if part in markers:
++                self.parse_streaming_increment(part, self.tools)
++            else:
++                for ch in part:
++                    self.parse_streaming_increment(ch, self.tools)
++
+     def structure_info(self) -> callable:
+         """
+         Return a function that creates StructureInfo for constrained generation.

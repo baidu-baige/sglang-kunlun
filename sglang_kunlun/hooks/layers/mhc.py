@@ -1,3 +1,5 @@
+# Copyright 2026 Baidu, Inc.
+# Licensed under the Apache License, Version 2.0.
 """Kunlun replacement for the DeepSeek V4 MHC Sinkhorn kernel."""
 
 from __future__ import annotations

@@ -1,0 +1,2469 @@
+Subject: [PATCH 03/21] glm53: pd-scheduling
+
+Coordinate prefill admission and decode handoff. Check bootstrap ports, cancellation and CP ownership with Mooncake.
+
+diff --git a/python/sglang/srt/arg_groups/pd_disaggregation_hook.py b/python/sglang/srt/arg_groups/pd_disaggregation_hook.py
+index ddaf80744e..a5e96e3490 100644
+--- a/python/sglang/srt/arg_groups/pd_disaggregation_hook.py
++++ b/python/sglang/srt/arg_groups/pd_disaggregation_hook.py
+@@ -15,6 +15,43 @@ logger = logging.getLogger(__name__)
+ 
+ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
+     """Validate and normalize PD-disaggregation server args."""
++    if server_args.disaggregation_zmq_ports is not None:
++        raw_ports = server_args.disaggregation_zmq_ports
++        if isinstance(raw_ports, str):
++            ports = []
++            for token in raw_ports.split(","):
++                token = token.strip()
++                if not token:
++                    continue
++                if "-" in token:
++                    start, end = token.split("-", 1)
++                    start, end = int(start), int(end)
++                    if start <= 0 or end < start:
++                        raise ValueError(
++                            "--disaggregation-zmq-ports contains an invalid range: "
++                            f"{token!r}"
++                        )
++                    ports.extend(range(start, end + 1))
++                else:
++                    port = int(token)
++                    if port <= 0:
++                        raise ValueError(
++                            "--disaggregation-zmq-ports values must be positive."
++                        )
++                    ports.append(port)
++            server_args.disaggregation_zmq_ports = ports
++        if not server_args.disaggregation_zmq_ports:
++            raise ValueError("--disaggregation-zmq-ports resulted in an empty port list.")
++        if server_args.disaggregation_mode not in ("prefill", "decode"):
++            raise ValueError(
++                "--disaggregation-zmq-ports requires --disaggregation-mode prefill or decode."
++            )
++        if len(set(server_args.disaggregation_zmq_ports)) != len(
++            server_args.disaggregation_zmq_ports
++        ):
++            raise ValueError("Duplicate ports in --disaggregation-zmq-ports.")
++    if server_args.disaggregation_zmq_max_sockets <= 0:
++        raise ValueError("--disaggregation-zmq-max-sockets must be positive.")
+     # "mooncake_tcp" is mooncake with the TCP transport forced: set MC_FORCE_TCP
+     # so mooncake installs TcpTransport instead of RDMA, rewrite the backend to
+     # mooncake, and skip RDMA HCA selection. Must run before backend-name checks.
+diff --git a/python/sglang/srt/disaggregation/common/conn.py b/python/sglang/srt/disaggregation/common/conn.py
+index c25d4755a1..dd1d2460a9 100644
+--- a/python/sglang/srt/disaggregation/common/conn.py
++++ b/python/sglang/srt/disaggregation/common/conn.py
+@@ -198,10 +198,25 @@ class CommonKVManager(BaseKVManager):
+ 
+         # bind zmq socket
+         self._zmq_ctx = zmq.Context()
++        zmq_port = None
++        if server_args.disaggregation_zmq_ports is not None:
++            port_index = self.kv_args.gpu_id
++            ports = server_args.disaggregation_zmq_ports
++            if port_index >= len(ports):
++                raise ValueError(
++                    f"gpu_id {port_index} exceeds the number of specified ports "
++                    f"({len(ports)})."
++                )
++            zmq_port = ports[port_index]
+         self.rank_port, self.server_socket = get_zmq_socket_on_host(
+-            self._zmq_ctx, zmq.PULL, host=self.local_ip
++            self._zmq_ctx, zmq.PULL, host=self.local_ip, port=zmq_port
++        )
++        logger.debug(
++            "kv manager bind to %s:%s (%s port)",
++            self.local_ip,
++            self.rank_port,
++            "fixed" if zmq_port is not None else "random",
+         )
+-        logger.debug(f"kv manager bind to {self.local_ip}:{self.rank_port}")
+ 
+         self.request_status: Dict[int, KVPoll] = {}
+         self._socket_cache: Dict[str, zmq.Socket] = {}
+@@ -307,7 +322,15 @@ class CommonKVManager(BaseKVManager):
+         return src_token_lens
+ 
+     def check_status(self, bootstrap_room: int) -> KVPoll:
+-        return self.request_status[bootstrap_room]
++        status = self.request_status.get(bootstrap_room)
++        if status is None:
++            # The transfer for this room already concluded and clear() removed
++            # the entry (e.g. a parallel sample sharing the room completed
++            # first, or the request was torn down). Treat as complete so a
++            # poll on a cleared room never raises KeyError and takes down the
++            # whole scheduler.
++            return KVPoll.Success
++        return status
+ 
+     def update_status(self, bootstrap_room: int, status: KVPoll):
+         if bootstrap_room not in self.request_status:
+@@ -1248,6 +1271,12 @@ class CommonKVReceiver(BaseKVReceiver):
+     _socket_locks = {}
+     _global_lock = threading.Lock()
+ 
++    @classmethod
++    def configure_max_sockets(cls, max_sockets: int) -> None:
++        """Set the shared receiver context socket cap before creating sockets."""
++        cls._ctx.set(zmq.MAX_SOCKETS, max_sockets)
++        logger.info("%s ZMQ MAX_SOCKETS set to %s", cls.__name__, max_sockets)
++
+     def __init__(
+         self,
+         mgr: CommonKVManager,
+@@ -1256,12 +1285,16 @@ class CommonKVReceiver(BaseKVReceiver):
+     ):
+         self.bootstrap_room = bootstrap_room
+         self.bootstrap_addr = bootstrap_addr
++        self.bootstrap_infos = None
+         self.kv_mgr = mgr
+         self.conclude_state: Optional[KVPoll] = None
+         self.require_staging: bool = False
+         self.init_time: Optional[float] = None
+         self.abort_notified: bool = False
+-        self.kv_mgr.addr_to_rooms_tracker[self.bootstrap_addr].add(self.bootstrap_room)
++        with self.kv_mgr.connection_lock:
++            self.kv_mgr.addr_to_rooms_tracker[self.bootstrap_addr].add(
++                self.bootstrap_room
++            )
+         self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Bootstrapping)
+ 
+     def init(self, prefill_dp_rank: int):
+@@ -1485,6 +1518,12 @@ class CommonKVReceiver(BaseKVReceiver):
+         self.kv_mgr.request_status.pop(self.bootstrap_room, None)
+         self.kv_mgr.required_prefill_response_num_table.pop(self.bootstrap_room, None)
+         self.kv_mgr.prefill_response_tracker.pop(self.bootstrap_room, None)
++        with self.kv_mgr.connection_lock:
++            rooms = self.kv_mgr.addr_to_rooms_tracker.get(self.bootstrap_addr)
++            if rooms is not None:
++                rooms.discard(self.bootstrap_room)
++                if not rooms:
++                    self.kv_mgr.addr_to_rooms_tracker.pop(self.bootstrap_addr, None)
+ 
+     def abort(self):
+         self.kv_mgr.record_failure(
+diff --git a/python/sglang/srt/disaggregation/common/staging_handler.py b/python/sglang/srt/disaggregation/common/staging_handler.py
+index b2ef46ad16..968757f7cc 100644
+--- a/python/sglang/srt/disaggregation/common/staging_handler.py
++++ b/python/sglang/srt/disaggregation/common/staging_handler.py
+@@ -82,19 +82,25 @@ class DecodeStagingHandler:
+         self.total_kv_heads = total_kv_heads
+         self.tp_rank = tp_rank
+         self.scheduler = scheduler
++        # CHUNK_READY arrives on the transport listener while quarantine drain
++        # runs on the scheduler thread.  Room state and allocation ownership
++        # must be serialized across those two threads.
++        self._room_lock = threading.RLock()
+         self._room_to_decode_req: dict = {}
+-        # Stashed at registration: removal paths null decode_req.kv_receiver
+-        # before unregister runs, but release_room still needs it.
+         self._room_to_receiver: dict = {}
+         self._wm_subscribers: dict = {}
++        # Rooms marked aborted reject late CHUNK_READY notifications.  The
++        # room remains registered until all already-submitted CUDA work drains.
++        self._aborted_rooms: set = set()
+ 
+     def register_wm_subscriber(self, receiver, session_id: str) -> None:
+         """Register a prefill's bootstrap connection for watermark broadcasts."""
+-        if receiver is None or not receiver.bootstrap_infos:
+-            return
+-        key = tuple(str(bi) for bi in receiver.bootstrap_infos)
+-        if key not in self._wm_subscribers:
+-            self._wm_subscribers[key] = (receiver, session_id)
++        with self._room_lock:
++            if receiver is None or not getattr(receiver, "bootstrap_infos", None):
++                return
++            key = tuple(str(bi) for bi in receiver.bootstrap_infos)
++            if key not in self._wm_subscribers:
++                self._wm_subscribers[key] = (receiver, session_id)
+ 
+     def num_writers_for(self, decode_req) -> int:
+         """Compute num_writers for a specific request based on its prefill TP."""
+@@ -140,49 +146,97 @@ class DecodeStagingHandler:
+     # ------------------------------------------------------------------
+ 
+     def register_decode_req(self, room: int, decode_req: DecodeRequest) -> None:
+-        # Called once per room from pop_preallocated, before send_metadata.
+-        decode_req._staging_scatter_done = False
+-        decode_req._chunk_events = []
+-        self._room_to_decode_req[room] = decode_req
+-        self._room_to_receiver[room] = decode_req.kv_receiver
++        with self._room_lock:
++            decode_req._staging_scatter_done = False
++            decode_req._chunk_events = []
++            decode_req._scatter_event = None
++            decode_req._scatter_alloc_id = -1
++            decode_req._staging_last_scatter_submitted = False
++            self._room_to_decode_req[room] = decode_req
++            self._room_to_receiver[room] = decode_req.kv_receiver
+ 
+     def unregister_decode_req(self, room: int) -> None:
+-        # Pop before release_room so no new arrival can start consuming the slots.
+-        decode_req = self._room_to_decode_req.pop(room, None)
+-        receiver = self._room_to_receiver.pop(room, None)
+-        if decode_req is not None:
+-            self.release_room(room, decode_req, receiver)
+-        self.kv_manager._staging_ctx.room_receivers.pop(room, None)
+-        self.kv_manager._staging_ctx.room_bootstrap.pop(room, None)
++        with self._room_lock:
++            decode_req = self._room_to_decode_req.pop(room, None)
++            receiver = self._room_to_receiver.pop(room, None)
++            if decode_req is not None:
++                self.release_room(room, decode_req, receiver)
++            self._aborted_rooms.discard(room)
++            self._wm_subscribers = {
++                key: value
++                for key, value in self._wm_subscribers.items()
++                if getattr(value[0], "bootstrap_room", None) != room
++            }
++            cleanup = getattr(self.kv_manager, "cleanup_staging_room", None)
++            if cleanup is not None:
++                cleanup(room)
+ 
+     def release_room(self, room: int, decode_req: DecodeRequest, receiver) -> None:
+-        """Free outstanding staging allocations of a room; no-op after a
+-        clean Success, releases watermark-pinning leaks on failure/abort."""
+-        # Drain in-flight scatters before freeing anything, including one whose
+-        # event is not yet in _chunk_events (submit_chunk_scatter records it
+-        # after launching the kernel), so no scatter reads a freed staging slot
+-        # or writes into KV-pool pages the failure path frees for reuse.
+-        stream = self.staging_allocator._scatter_stream
++        """Drain scatter work and release any allocations not already reported."""
++        stream = getattr(self.staging_allocator, "_scatter_stream", None)
+         if stream is not None:
+             stream.synchronize()
+-        chunk_infos = receiver.chunk_staging_infos if receiver is not None else []
+-        unscattered_allocs = []
+-        for chunk_idx, info in enumerate(chunk_infos):
+-            if info[0] >= 0:
+-                unscattered_allocs.append((chunk_idx, info[0]))
+-                chunk_infos[chunk_idx] = (-1, -1, 0, -1, 0)
+-        for chunk_idx, alloc_id in unscattered_allocs:
+-            logger.warning(
+-                "[STAGING] releasing unscattered staging allocation "
+-                "room=%s chunk=%s alloc_id=%s",
+-                room,
+-                chunk_idx,
+-                alloc_id,
+-            )
+-            self._free_and_send_watermark(alloc_id, decode_req)
+-        for _event, alloc_id in decode_req._chunk_events:
++        chunk_infos = getattr(receiver, "chunk_staging_infos", []) if receiver else []
++        for index, info in enumerate(chunk_infos):
++            alloc_id = info[0]
++            if alloc_id >= 0:
++                chunk_infos[index] = (-1, -1, 0, -1, 0)
++                self._free_and_send_watermark(alloc_id, decode_req)
++        for _event, alloc_id in getattr(decode_req, "_chunk_events", []) or []:
+             self._free_and_send_watermark(alloc_id, decode_req)
+-        decode_req._chunk_events.clear()
++        decode_req._chunk_events = []
++
++    def mark_room_aborted(self, room: int) -> None:
++        """Quiesce a room while retaining its request for event cleanup."""
++        with self._room_lock:
++            self._aborted_rooms.add(room)
++
++    def has_pending_cuda_writes(self, decode_req) -> bool:
++        """Return whether submitted scatter work can still write destination KV."""
++        with self._room_lock:
++            chunk_events = getattr(decode_req, "_chunk_events", None) or []
++            if chunk_events:
++                return True
++            scatter_event = getattr(decode_req, "_scatter_event", None)
++            return scatter_event is not None
++
++    def finish_aborted_room(self, decode_req) -> bool:
++        """Free unsubmitted allocations after CUDA and remote writes quiesce."""
++        with self._room_lock:
++            room = decode_req.req.bootstrap_room
++            if room not in self._aborted_rooms:
++                return False
++            if self.has_pending_cuda_writes(decode_req):
++                return False
++
++            for index, info in enumerate(
++                getattr(decode_req.kv_receiver, "chunk_staging_infos", []) or []
++            ):
++                alloc_id, staging_offset = info[0], info[1]
++                if alloc_id >= 0 and staging_offset >= 0:
++                    self._free_and_send_watermark(alloc_id, decode_req)
++                    decode_req.kv_receiver.chunk_staging_infos[index] = (
++                        -1,
++                        -1,
++                        0,
++                        -1,
++                        0,
++                    )
++
++            writer_counts = getattr(self.kv_manager, "_chunk_writer_counts", None)
++            if writer_counts is not None:
++                writer_counts.pop(room, None)
++            return True
++
++    def is_room_aborted(self, room: int) -> bool:
++        """Return whether a staging room has been marked as aborted."""
++        with self._room_lock:
++            return room in self._aborted_rooms
++
++    def has_active_rooms(self) -> bool:
++        """Return whether any active or aborted staging rooms remain."""
++        with self._room_lock:
++            return bool(self._room_to_decode_req or self._aborted_rooms)
+ 
+     # ------------------------------------------------------------------
+     # Scatter submission: called from decode_thread (background)
+@@ -196,44 +250,52 @@ class DecodeStagingHandler:
+         Called from decode_thread.  Records a CUDA event on decode_req so
+         the main thread can later check completion and free the allocation.
+         """
+-        decode_req = self._room_to_decode_req.get(room)
+-        if decode_req is None:
+-            logger.warning(
+-                "[STAGING] submit_chunk_scatter: room=%s not registered, "
+-                "chunk_idx=%s. This should not happen if register_decode_req "
+-                "is called at kv_receiver.init() time.",
+-                room,
+-                chunk_idx,
+-            )
+-            return False
+-        receiver = self._room_to_receiver.get(room)
+-        chunk_infos = receiver.chunk_staging_infos if receiver is not None else []
+-        if chunk_idx >= len(chunk_infos):
+-            return False
+-        alloc_id, staging_offset, _, _, _ = chunk_infos[chunk_idx]
+-        if staging_offset < 0 or alloc_id < 0:
+-            return False
+-
+-        ok = self._scatter_region(staging_offset, page_start, num_pages, decode_req)
+-        if ok:
+-            event = torch.cuda.Event()
+-            event.record(self.staging_allocator._scatter_stream)
+-            # Append before zeroing so the completion check always sees either
+-            # the slot or the event.
+-            decode_req._chunk_events.append((event, alloc_id))
+-            chunk_infos[chunk_idx] = (-1, -1, 0, -1, 0)
+-        else:
+-            logger.warning(
+-                "submit_chunk_scatter failed room=%s chunk_idx=%s tp_rank=%s",
+-                room,
+-                chunk_idx,
+-                self.tp_rank,
+-            )
+-        return ok
++        with self._room_lock:
++            if room in self._aborted_rooms:
++                logger.info(
++                    "Ignoring chunk scatter for aborted room=%s chunk=%s",
++                    room,
++                    chunk_idx,
++                )
++                return False
++            decode_req = self._room_to_decode_req.get(room)
++            if decode_req is None:
++                logger.warning(
++                    "[STAGING] submit_chunk_scatter: room=%s not registered, "
++                    "chunk_idx=%s. This should not happen if register_decode_req "
++                    "is called at kv_receiver.init() time.",
++                    room,
++                    chunk_idx,
++                )
++                return False
++            chunk_infos = getattr(decode_req.kv_receiver, "chunk_staging_infos", [])
++            if chunk_idx >= len(chunk_infos):
++                return False
++            alloc_id, staging_offset, _, _, _ = chunk_infos[chunk_idx]
++            if staging_offset < 0 or alloc_id < 0:
++                return False
++
++            ok = self._scatter_region(staging_offset, page_start, num_pages, decode_req)
++            if ok:
++                event = torch.cuda.Event()
++                event.record(self.staging_allocator._scatter_stream)
++                if not hasattr(decode_req, "_chunk_events"):
++                    decode_req._chunk_events = []
++                decode_req._chunk_events.append((event, alloc_id))
++                chunk_infos[chunk_idx] = (-1, -1, 0, -1, 0)
++            else:
++                logger.warning(
++                    "submit_chunk_scatter failed room=%s chunk_idx=%s tp_rank=%s",
++                    room,
++                    chunk_idx,
++                    self.tp_rank,
++                )
++            return ok
+ 
+     def is_staging_room(self, room: int) -> bool:
+         """Check if a room is registered for staging scatter."""
+-        return room in self._room_to_decode_req
++        with self._room_lock:
++            return room in self._room_to_decode_req
+ 
+     def handle_chunk_arrived(
+         self,
+@@ -250,22 +312,30 @@ class DecodeStagingHandler:
+         once all writers for this chunk have reported in. Returns True if scatter
+         was submitted.
+         """
+-        chunk_writer_counts[room][chunk_idx].append((page_start, num_pages, writer_id))
+-        decode_req = self._room_to_decode_req.get(room)
+-        if decode_req is None:
+-            logger.warning(
+-                "Staging chunk arrived for unregistered room=%s chunk=%d, skipping",
+-                room,
+-                chunk_idx,
+-            )
++        with self._room_lock:
++            if room in self._aborted_rooms:
++                logger.info(
++                    "Ignoring late staging chunk for aborted room=%s chunk=%s",
++                    room,
++                    chunk_idx,
++                )
++                return False
++            decode_req = self._room_to_decode_req.get(room)
++            if decode_req is None:
++                logger.warning(
++                    "Staging chunk arrived for unregistered room=%s chunk=%d, skipping",
++                    room,
++                    chunk_idx,
++                )
++                return False
++            chunk_writer_counts[room][chunk_idx].append((page_start, num_pages, writer_id))
++            writers_arrived = len(chunk_writer_counts[room][chunk_idx])
++            num_writers = self.num_writers_for(decode_req)
++            if writers_arrived >= num_writers:
++                self.submit_chunk_scatter(room, chunk_idx, page_start, num_pages)
++                del chunk_writer_counts[room][chunk_idx]
++                return True
+             return False
+-        writers_arrived = len(chunk_writer_counts[room][chunk_idx])
+-        num_writers = self.num_writers_for(decode_req)
+-        if writers_arrived >= num_writers:
+-            self.submit_chunk_scatter(room, chunk_idx, page_start, num_pages)
+-            del chunk_writer_counts[room][chunk_idx]
+-            return True
+-        return False
+ 
+     def submit_last_scatter_async(self, room: int) -> bool:
+         """Submit scatter for the last chunk when all ranks report Success.
+@@ -274,25 +344,29 @@ class DecodeStagingHandler:
+         ``_staging_last_scatter_submitted`` so the main thread sees the
+         event when it checks the flag (CPython GIL guarantees ordering).
+         """
+-        decode_req = self._room_to_decode_req.get(room)
+-        if decode_req is None:
+-            logger.warning(
+-                "[STAGING] submit_last_scatter_async: room=%s not registered. "
+-                "This should not happen if register_decode_req is called at "
+-                "kv_receiver.init() time.",
+-                room,
+-            )
+-            return False
+-        alloc_id = self._submit_last_scatter(decode_req)
+-        if alloc_id >= 0:
+-            event = torch.cuda.Event()
+-            event.record(self.staging_allocator._scatter_stream)
+-            decode_req._scatter_event = event
+-            decode_req._scatter_alloc_id = alloc_id
+-            decode_req._staging_last_scatter_submitted = True
+-        else:
+-            decode_req._staging_scatter_done = True
+-        return True
++        with self._room_lock:
++            if room in self._aborted_rooms:
++                logger.info("Ignoring last scatter for aborted room=%s", room)
++                return False
++            decode_req = self._room_to_decode_req.get(room)
++            if decode_req is None:
++                logger.warning(
++                    "[STAGING] submit_last_scatter_async: room=%s not registered. "
++                    "This should not happen if register_decode_req is called at "
++                    "kv_receiver.init() time.",
++                    room,
++                )
++                return False
++            alloc_id = self._submit_last_scatter(decode_req)
++            if alloc_id >= 0:
++                event = torch.cuda.Event()
++                event.record(self.staging_allocator._scatter_stream)
++                decode_req._scatter_event = event
++                decode_req._scatter_alloc_id = alloc_id
++                decode_req._staging_last_scatter_submitted = True
++            else:
++                decode_req._staging_scatter_done = True
++            return True
+ 
+     # ------------------------------------------------------------------
+     # Event check + free: called from main thread (pop_transferred)
+@@ -300,7 +374,10 @@ class DecodeStagingHandler:
+ 
+     def is_done(self, decode_req: DecodeRequest) -> bool:
+         """Return True if staging scatter is complete for this request."""
+-        return decode_req._staging_scatter_done and not decode_req._chunk_events
++        with self._room_lock:
++            if not getattr(decode_req, "_staging_scatter_done", False):
++                return False
++            return not getattr(decode_req, "_chunk_events", None)
+ 
+     def advance_scatter(self, decode_req: DecodeRequest) -> None:
+         """Check CUDA events and free completed staging allocations.
+@@ -309,24 +386,24 @@ class DecodeStagingHandler:
+         (via submit_chunk_scatter / submit_last_scatter_async).  This
+         method only polls the recorded events and releases staging memory.
+         """
+-        room = decode_req.req.bootstrap_room
+-        chunk_events = getattr(decode_req, "_chunk_events", None)
+-        if chunk_events:
+-            for i in range(len(chunk_events) - 1, -1, -1):
+-                event, alloc_id = chunk_events[i]
+-                if event.query():
+-                    chunk_events.pop(i)
+-                    self._free_and_send_watermark(alloc_id, decode_req)
+-
+-        if not getattr(decode_req, "_staging_last_scatter_submitted", False):
+-            return
+-
+-        event = getattr(decode_req, "_scatter_event", None)
+-        if event is not None and event.query():
+-            self._free_and_send_watermark(decode_req._scatter_alloc_id, decode_req)
+-            decode_req._scatter_event = None
+-            decode_req._scatter_alloc_id = -1
+-            decode_req._staging_scatter_done = True
++        with self._room_lock:
++            chunk_events = getattr(decode_req, "_chunk_events", None)
++            if chunk_events:
++                for i in range(len(chunk_events) - 1, -1, -1):
++                    event, alloc_id = chunk_events[i]
++                    if event.query():
++                        chunk_events.pop(i)
++                        self._free_and_send_watermark(alloc_id, decode_req)
++
++            if not getattr(decode_req, "_staging_last_scatter_submitted", False):
++                return
++
++            event = getattr(decode_req, "_scatter_event", None)
++            if event is not None and event.query():
++                self._free_and_send_watermark(decode_req._scatter_alloc_id, decode_req)
++                decode_req._scatter_event = None
++                decode_req._scatter_alloc_id = -1
++                decode_req._staging_scatter_done = True
+ 
+     # ------------------------------------------------------------------
+     # Internal methods
+@@ -357,7 +434,7 @@ class DecodeStagingHandler:
+         device = k_buffers[0].device
+         torch.cuda.set_device(device)
+ 
+-        if self.staging_allocator._scatter_stream is None:
++        if not hasattr(self.staging_allocator, "_scatter_stream"):
+             self.staging_allocator._scatter_stream = torch.cuda.Stream(device=device)
+ 
+         scatter_stream = self.staging_allocator._scatter_stream
+@@ -395,7 +472,7 @@ class DecodeStagingHandler:
+     def _submit_last_scatter(self, decode_req: DecodeRequest) -> int:
+         """Submit scatter for the last chunk. Returns alloc_id >= 0, or -1."""
+         receiver = decode_req.kv_receiver
+-        chunk_infos = receiver.chunk_staging_infos if receiver is not None else []
++        chunk_infos = getattr(receiver, "chunk_staging_infos", [])
+         if not chunk_infos:
+             return -1
+ 
+@@ -412,6 +489,8 @@ class DecodeStagingHandler:
+         ok = self._scatter_region(
+             staging_offset, page_start, last_num_pages, decode_req
+         )
++        if ok:
++            chunk_infos[-1] = (-1, -1, 0, -1, 0)
+         return alloc_id if ok else -1
+ 
+     def _free_and_send_watermark(
+@@ -646,18 +725,22 @@ def _get_custom_mem_pool(device: str):
+     return custom_mem_pool, pool_type
+ 
+ 
+-def init_staging_buffers(
+-    register_fn, kv_args, count: int, chunked_prefill_size: int
+-) -> list:
+-    """Create prefill-side staging buffers, each sized to one prefill chunk.
++def init_staging_buffers(register_fn, kv_args, count: int) -> list:
++    """Create prefill-side staging buffers and register them with the transport.
+ 
+-    Sizing to one chunk (``chunked_prefill_size`` tokens of this rank's KV) means
+-    a chunk can never be too large for the buffer.
++    Args:
++        register_fn: callable(ptr: int, size: int) that registers a memory
++            region with the transport backend.
++        kv_args: KVArgs with gpu_id.
++        count: number of staging buffers to create.
++
++    Returns list of StagingBuffer instances.
+     """
+     from sglang.srt.disaggregation.common.staging_buffer import StagingBuffer
++    from sglang.srt.environ import envs
+ 
+-    full_chunk_pages = max(1, chunked_prefill_size // kv_args.page_size)
+-    size_bytes = full_chunk_pages * sum(kv_args.kv_item_lens)
++    size_mb = envs.SGLANG_DISAGG_STAGING_BUFFER_SIZE_MB.get()
++    size_bytes = size_mb * 1024 * 1024
+     gpu_id = kv_args.gpu_id
+     device = f"cuda:{gpu_id}"
+ 
+@@ -734,7 +817,7 @@ def handle_staging_req(
+             session_id,
+         )
+         return
+-    infos = receiver.chunk_staging_infos
++    infos = getattr(receiver, "chunk_staging_infos", [])
+ 
+     if chunk_idx < len(infos) and infos[chunk_idx][0] >= 0:
+         _, offset, rnd, end, _ = infos[chunk_idx]
+diff --git a/python/sglang/srt/disaggregation/decode.py b/python/sglang/srt/disaggregation/decode.py
+index 240e20deff..eed8c59447 100644
+--- a/python/sglang/srt/disaggregation/decode.py
++++ b/python/sglang/srt/disaggregation/decode.py
+@@ -89,6 +89,7 @@ from sglang.srt.observability.req_time_stats import (
+ )
+ from sglang.srt.runtime_context import get_disagg, get_parallel
+ from sglang.srt.utils import get_num_new_pages, is_npu
++from sglang.srt.utils.common import to_device_nonblocking
+ from sglang.srt.utils.network import NetworkAddress
+ from sglang.srt.utils.nvtx_utils import scheduler_nvtx_method
+ from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
+@@ -97,6 +98,16 @@ logger = logging.getLogger(__name__)
+ 
+ _is_npu = is_npu()
+ 
++
++def _start_page_indices_d2h(kv_indices: torch.Tensor, page_size: int) -> torch.Tensor:
++    """Async ``kv_to_page_indices``: returns a pinned host tensor that is valid
++    once a CUDA event recorded after this call has completed."""
++    pages = kv_indices[::page_size] // page_size
++    host = torch.empty(pages.shape, dtype=pages.dtype, pin_memory=True)
++    host.copy_(pages, non_blocking=True)
++    return host
++
++
+ if TYPE_CHECKING:
+     from sglang.srt.managers.schedule_batch import Req
+     from sglang.srt.managers.scheduler import Scheduler
+@@ -132,7 +143,6 @@ class DecodeReqToTokenPool:
+         memory_saver_adapter = TorchMemorySaverAdapter.create(
+             enable=enable_memory_saver
+         )
+-
+         self.size = size
+         # +1 padding row at index 0; see ReqToTokenPool for rationale.
+         self._alloc_size = size + pre_alloc_size + 1
+@@ -273,6 +283,8 @@ class DecodeRequest:
+     waiting_for_input: bool = False
+     metadata_buffer_index: int = -1
+     is_rebootstrap: bool = False
++    # Time when lazy decode entered the post-compute allocation wait.
++    lazy_alloc_wait_start: Optional[float] = None
+ 
+     # HiCache Status
+     prefix_match: Optional[DecodePrefixMatch] = None
+@@ -290,6 +302,15 @@ class DecodeRequest:
+         return self.req.priority
+ 
+ 
++@dataclass
++class QuarantinedDecodeRequest:
++    """An aborted request whose KV and metadata may still receive late writes."""
++
++    decode_req: DecodeRequest
++    quarantined_at: float
++    deadline: float
++
++
+ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+     """
+     Store the requests that are preallocating.
+@@ -341,6 +362,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+         self.queue: List[DecodeRequest] = []
+         self.retracted_queue: List[Req] = []
+         self.pending_reqs: List[DecodeRequest] = []
++        # Pre-allocated requests whose page-index D2H copy is still in flight;
++        # their send_metadata is issued by flush_pending_send_metadata().
++        self._pending_send_metadata: List[tuple] = []
+         self._ensure_retry_count: Dict[str, int] = {}
+         self._max_ensure_retries: int = 15  # scheduling cycles
+         self._ensure_last_attempt_time: Dict[str, float] = {}
+@@ -359,6 +383,13 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+                 "(e.g. GQA, MHA). MLA models should not set this flag."
+             )
+         self.kv_manager = self._init_kv_manager()
++        # Decode-side lazy KV allocation; only the mooncake manager implements it.
++        self.lazy_alloc = (
++            transfer_backend == TransferBackend.MOONCAKE and self.kv_manager.lazy_alloc
++        )
++        self.lazy_indices_timeout = (
++            envs.SGLANG_DISAGGREGATION_LAZY_INDICES_TIMEOUT.get()
++        )
+         if self.enable_staging:
+             self.transfer_queue._init_staging_handler(self.kv_manager)
+ 
+@@ -495,6 +526,12 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+             self.scheduler.server_args,
+             self.is_mla_backend,
+         )
++        receiver_class = get_kv_class(self.transfer_backend, KVClassType.RECEIVER)
++        configure_max_sockets = getattr(receiver_class, "configure_max_sockets", None)
++        if configure_max_sockets is not None:
++            configure_max_sockets(
++                self.scheduler.server_args.disaggregation_zmq_max_sockets
++            )
+         # Staging buffer setup (only when heterogeneous TP staging is enabled)
+         if self.enable_staging and not self.is_mla_backend:
+             kv_pool_for_heads = self.token_to_kv_pool
+@@ -626,6 +663,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+         held = self.held_rebootstrap_reqs
+         self.held_rebootstrap_reqs = []
+         for req in held:
++            if req.finished() or getattr(req, "to_finish", None) is not None:
++                continue
+             self.add(req, is_rebootstrap=True)
+ 
+     @staticmethod
+@@ -678,8 +717,19 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+             self.add(req, is_retracted=is_retracted)
+ 
+     def release_memory_occupation(self):
+-        self.queue.clear()
+-        self.retracted_queue.clear()
++        if self.queue or self.retracted_queue or self.pending_reqs:
++            raise RuntimeError(
++                "cannot release decode preallocation memory with live requests: "
++                f"queue={len(self.queue)} retracted={len(self.retracted_queue)} "
++                f"pending={len(self.pending_reqs)} "
++                f"held_rebootstrap={len(self.held_rebootstrap_reqs)}"
++            )
++        if self.held_rebootstrap_reqs:
++            raise RuntimeError(
++                "cannot release decode preallocation memory with held rebootstrap requests"
++            )
++        self._ensure_retry_count.clear()
++        self._ensure_last_attempt_time.clear()
+         if hasattr(self.kv_manager, "deregister_buffer_to_engine"):
+             self.kv_manager.deregister_buffer_to_engine()
+ 
+@@ -754,6 +804,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+                 decode_req.kv_receiver.conclude_state == KVPoll.Failed
+                 for decode_req in self.queue
+             )
++            and not self.lazy_alloc
+         ):
+             return
+ 
+@@ -778,7 +829,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+             if poll == KVPoll.Bootstrapping:
+                 pass
+             elif poll == KVPoll.WaitingForInput:
+-                decode_req.waiting_for_input = True
++                if not decode_req.waiting_for_input:
++                    decode_req.waiting_for_input = True
++                    if self.lazy_alloc:
++                        decode_req.lazy_alloc_wait_start = time.time()
+                 decode_req.req.time_stats.set_bootstrap_done_time()
+             elif poll == KVPoll.Failed:
+                 error_message = f"Decode handshake failed for request rank={self.tp_rank} {decode_req.req.rid=} {decode_req.req.bootstrap_room=}"
+@@ -847,6 +901,58 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+ 
+         return ready, remaining
+ 
++    def _can_defer_send_metadata(
++        self, decode_req: DecodeRequest, state_types, kv_indices
++    ) -> bool:
++        """Whether pop_preallocated may send this request's metadata later.
++
++        Only the plain paged path whose state payloads are page indices of the
++        main KV (DSA indexer) is deferred; every other path keeps the original
++        synchronous ordering.
++        """
++        return (
++            isinstance(kv_indices, torch.Tensor)
++            and kv_indices.is_cuda
++            and not self.scheduler.enable_hisparse
++            and not decode_req.is_rebootstrap
++            and not (
++                self.transfer_queue.enable_staging
++                and getattr(decode_req.kv_receiver, "require_staging", False)
++            )
++            and not hasattr(self.req_to_token_pool, "req_to_token_c4")
++            and all(
++                st in (StateType.DSA, StateType.MINIMAX_INDEX_K) for st in state_types
++            )
++        )
++
++    def flush_pending_send_metadata(self) -> None:
++        """Send metadata for pre-allocated requests whose page-index copy landed.
++
++        The copy is enqueued on the scheduler stream behind the WAR barrier, so
++        it completes together with the in-flight forward; by the next scheduler
++        iteration it is normally done and this never blocks.
++        """
++        if not self._pending_send_metadata:
++            return
++        remaining = []
++        for entry in self._pending_send_metadata:
++            decode_req, pages, states, kwargs, copy_done = entry
++            if not copy_done.query():
++                remaining.append(entry)
++                continue
++            if decode_req.kv_receiver is None or isinstance(
++                decode_req.req.finished_reason, FINISH_ABORT
++            ):
++                # Aborted / cleaned up while the copy was in flight.
++                continue
++            decode_req.kv_receiver.send_metadata(
++                pages.numpy().astype(np.int32),
++                decode_req.metadata_buffer_index,
++                [x.numpy() if isinstance(x, torch.Tensor) else x for x in states],
++                **kwargs,
++            )
++        self._pending_send_metadata = remaining
++
+     def _resolve_pending_reqs(self) -> None:
+         """Batch-resolve prefill_dp_ranks for pending requests and initialize receivers."""
+         if not self.pending_reqs:
+@@ -891,6 +997,31 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+         for decode_req, prefill_dp_rank in resolved:
+             decode_req.kv_receiver.init(prefill_dp_rank)
+ 
++    def _abort_timed_out_lazy_reqs(self) -> None:
++        """Abort lazy requests that waited too long for decode KV allocation.
++
++        The allocation loop in ``pop_preallocated`` stops at the first request
++        that does not fit (strict FIFO), so requests queued behind a blocked head
++        never reach any per-request check inside it. Scanning here, before that
++        loop, keeps the FIFO order while still giving every request its own
++        deadline. Fake transfers never joined the lazy protocol (no CLAIM was
++        sent and their receiver has no ``lazy_abort``), so they are skipped.
++        """
++        if not self.lazy_alloc:
++            return
++        now = time.time()
++        for decode_req in self.queue:
++            wait_start = decode_req.lazy_alloc_wait_start
++            if wait_start is None or now - wait_start < self.lazy_indices_timeout:
++                continue
++            if _is_fake_transfer(decode_req.req, self.scheduler.server_args):
++                continue
++            decode_req.kv_receiver.lazy_abort(
++                f"Decode lazy KV allocation timed out after {now - wait_start:.1f}s "
++                f"waiting for free KV for request rank={self.tp_rank} "
++                f"{decode_req.req.rid=} {decode_req.req.bootstrap_room=}"
++            )
++
+     def pop_preallocated(
+         self,
+         rids_to_check: Optional[List[str]] = None,
+@@ -905,6 +1036,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+             raise ValueError("rids_to_check cannot be used in PP mode")
+ 
+         self._resolve_pending_reqs()
++        self._abort_timed_out_lazy_reqs()
+         self._update_handshake_waiters(rids_to_check, pp_good_rids, pp_bad_rids)
+         if is_pp_mode:
+             rids_to_check = set(pp_good_rids) | set(pp_bad_rids)
+@@ -997,6 +1129,14 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+             if not decode_req.waiting_for_input:
+                 continue
+ 
++            # A lazy request aborted by _abort_timed_out_lazy_reqs is dequeued by
++            # the next handshake poll; it must not be allocated in the meantime.
++            if (
++                self.lazy_alloc
++                and decode_req.kv_receiver.conclude_state == KVPoll.Failed
++            ):
++                continue
++
+             if self.req_to_token_pool.available_size() <= 0:
+                 break
+ 
+@@ -1237,18 +1377,41 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+                         prefix_len=total_prefix_len,
+                     )
+                 )
+-            state_indices: Optional[List] = [
+-                payloads[st]() if st in payloads else None for st in state_types
+-            ]
++            # Deferred path: start the page-index D2H copies now and send the
++            # metadata on a later iteration (flush_pending_send_metadata), so
++            # the scheduler never blocks on the in-flight forward here.
++            defer_metadata = self._can_defer_send_metadata(
++                decode_req, state_types, kv_indices
++            )
++            if defer_metadata:
++                # Same content as _dsa_payload, copied without blocking.
++                dsa_kv_full = self.req_to_token_pool.req_to_token[
++                    decode_req.req.req_pool_idx, :seq_len
++                ]
++                state_indices = [
++                    _start_page_indices_d2h(
++                        dsa_kv_full, self.token_to_kv_pool.page_size
++                    )
++                    for _ in state_types
++                ]
++            else:
++                state_indices: Optional[List] = [
++                    payloads[st]() if st in payloads else None for st in state_types
++                ]
+ 
+             decode_req.metadata_buffer_index = (
+                 self.req_to_metadata_buffer_idx_allocator.alloc()
+             )
+             assert decode_req.metadata_buffer_index is not None
+             # int32 for ZMQ serialization -- from_zmq reads np.int32.
+-            page_indices = kv_to_page_indices(kv_indices, kv_transfer_page_size).astype(
+-                np.int32
+-            )
++            if defer_metadata:
++                page_indices = _start_page_indices_d2h(
++                    kv_indices, kv_transfer_page_size
++                )
++            else:
++                page_indices = kv_to_page_indices(
++                    kv_indices, kv_transfer_page_size
++                ).astype(np.int32)
+             device_page_indices = None
+             if (
+                 self.scheduler.enable_hisparse
+@@ -1285,12 +1448,25 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+                 self.transfer_queue.staging_handler.register_decode_req(
+                     decode_req.req.bootstrap_room, decode_req
+                 )
+-            decode_req.kv_receiver.send_metadata(
+-                page_indices,
+-                decode_req.metadata_buffer_index,
+-                state_indices,
+-                **metadata_kwargs,
+-            )
++            if defer_metadata:
++                copy_done = torch.cuda.Event()
++                copy_done.record()
++                self._pending_send_metadata.append(
++                    (
++                        decode_req,
++                        page_indices,
++                        state_indices,
++                        metadata_kwargs,
++                        copy_done,
++                    )
++                )
++            else:
++                decode_req.kv_receiver.send_metadata(
++                    page_indices,
++                    decode_req.metadata_buffer_index,
++                    state_indices,
++                    **metadata_kwargs,
++                )
+             if decode_req.is_rebootstrap:
+                 self.kv_manager.submit_prefill_recompute(
+                     decode_req.kv_receiver,
+@@ -1705,7 +1881,7 @@ def alloc_for_decode_prealloc(
+         last_loc = (
+             prefix_indices[-1:].to(dtype=torch.int64, device=device)
+             if prefix_len > 0
+-            else torch.tensor([-1], dtype=torch.int64, device=device)
++            else to_device_nonblocking([-1], torch.int64, device)
+         )
+         extra_kwargs = {}
+         dsv4_unwrap_prealloc = None
+@@ -1729,9 +1905,9 @@ def alloc_for_decode_prealloc(
+             # alloc_extend which allocates SWA at full page count; the
+             # SWA budget in that case may slightly under-estimate.
+             kv_loc = allocator.alloc_extend_swa_tail(
+-                prefix_lens=torch.tensor([0], dtype=torch.int64, device=device),
++                prefix_lens=to_device_nonblocking([0], torch.int64, device),
+                 prefix_lens_cpu=torch.tensor([0], dtype=torch.int64),
+-                seq_lens=torch.tensor([fill_len], dtype=torch.int64, device=device),
++                seq_lens=to_device_nonblocking([fill_len], torch.int64, device),
+                 seq_lens_cpu=torch.tensor([fill_len], dtype=torch.int64),
+                 last_loc=last_loc,
+                 extend_num_tokens=fill_len,
+@@ -1741,11 +1917,11 @@ def alloc_for_decode_prealloc(
+             req.kv.swa_evicted_seqlen = fill_len - swa_tail_len
+         else:
+             kv_loc = allocator.alloc_extend(
+-                prefix_lens=torch.tensor(
+-                    [total_prefix_len], dtype=torch.int64, device=device
++                prefix_lens=to_device_nonblocking(
++                    [total_prefix_len], torch.int64, device
+                 ),
+                 prefix_lens_cpu=torch.tensor([total_prefix_len], dtype=torch.int64),
+-                seq_lens=torch.tensor([fill_len], dtype=torch.int64, device=device),
++                seq_lens=to_device_nonblocking([fill_len], torch.int64, device),
+                 seq_lens_cpu=torch.tensor([fill_len], dtype=torch.int64),
+                 last_loc=last_loc,
+                 extend_num_tokens=delta_len,
+@@ -1782,6 +1958,83 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+         self.spec_algorithm = scheduler.spec_algorithm
+         self.enable_staging = envs.SGLANG_DISAGG_STAGING_BUFFER.get()
+         self.staging_handler = None
++        self.quarantine: List[QuarantinedDecodeRequest] = []
++
++    def _release_quarantined(self, entry: QuarantinedDecodeRequest) -> None:
++        decode_req = entry.decode_req
++        if self.enable_staging and self.staging_handler is not None:
++            if not self.staging_handler.finish_aborted_room(decode_req):
++                raise RuntimeError(
++                    f"attempted to release staging room {decode_req.req.bootstrap_room} "
++                    "before local CUDA writes were drained"
++                )
++        release_kv_cache(decode_req.req, self.tree_cache, is_insert=False)
++        idx = decode_req.metadata_buffer_index
++        self.metadata_buffers.bootstrap_room[idx] = 0
++        self.req_to_metadata_buffer_idx_allocator.free(idx)
++        discard = getattr(decode_req.kv_receiver, "discard_abort_ack_state", None)
++        if discard is not None:
++            discard()
++        if self.enable_staging and self.staging_handler.is_staging_room(
++            decode_req.req.bootstrap_room
++        ):
++            self.staging_handler.unregister_decode_req(decode_req.req.bootstrap_room)
++            kv_mgr = getattr(decode_req.kv_receiver, "kv_mgr", None)
++            if kv_mgr is not None and hasattr(kv_mgr, "_chunk_writer_counts"):
++                kv_mgr._chunk_writer_counts.pop(decode_req.req.bootstrap_room, None)
++        decode_req.kv_receiver.clear()
++        decode_req.kv_receiver = None
++
++    def _staging_writes_drained(self, decode_req: DecodeRequest) -> bool:
++        if not self.enable_staging or not self.staging_handler.is_staging_room(
++            decode_req.req.bootstrap_room
++        ):
++            return True
++        self.staging_handler.advance_scatter(decode_req)
++        return not self.staging_handler.has_pending_cuda_writes(decode_req)
++
++    def drain_quarantine(self) -> None:
++        """Release quarantined requests whose transfer state is safe to clean up."""
++        if not self.quarantine:
++            return
++        now = time.perf_counter()
++        pending = []
++        for entry in self.quarantine:
++            decode_req = entry.decode_req
++            ack_safe = getattr(decode_req.kv_receiver, "is_kv_safe_to_release", None)
++            ack_safe = ack_safe is None or ack_safe()
++            if ack_safe and self._staging_writes_drained(decode_req):
++                self._release_quarantined(entry)
++            elif now >= entry.deadline:
++                logger.warning(
++                    "Quarantine deadline reached for rid=%s room=%s after %.1fs; "
++                    "retaining KV until ABORT_ACK and local staging drain are proven",
++                    decode_req.req.rid,
++                    decode_req.req.bootstrap_room,
++                    now - entry.quarantined_at,
++                )
++                entry.deadline = now + max(
++                    5.0, entry.deadline - entry.quarantined_at
++                )
++                pending.append(entry)
++            else:
++                pending.append(entry)
++        self.quarantine = pending
++
++    def quarantine_request(self, decode_req: DecodeRequest) -> None:
++        """Quarantine a decode request until its KV transfer is fully drained."""
++        now = time.perf_counter()
++        kv_mgr = getattr(decode_req.kv_receiver, "kv_mgr", None)
++        timeout = float(getattr(kv_mgr, "abort_quarantine_timeout", 60.0))
++        if self.enable_staging and self.staging_handler is not None:
++            self.staging_handler.mark_room_aborted(decode_req.req.bootstrap_room)
++        self.quarantine.append(
++            QuarantinedDecodeRequest(decode_req, now, now + timeout)
++        )
++
++    def num_quarantined(self) -> int:
++        """Return the number of requests currently held in quarantine."""
++        return len(self.quarantine)
+ 
+     def add(self, decode_req: DecodeRequest) -> None:
+         self.queue.append(decode_req)
+@@ -1978,6 +2231,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+         kv_manager._staging_handler = self.staging_handler
+ 
+     def pop_transferred(self, rids_to_check: Optional[List[str]] = None) -> List[Req]:
++        self.drain_quarantine()
+         if not self.queue:
+             return []
+ 
+@@ -1997,6 +2251,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+ 
+         transferred_reqs = []
+         indices_to_remove = set()
++        quarantined_indices = set()
+         for i, (decode_req, poll) in enumerate(zip(self.queue, polls)):
+             if rids_to_check is not None and decode_req.req.rid not in rids_to_check:
+                 continue
+@@ -2011,7 +2266,26 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+                     f"{decode_req.req.rid=} {decode_req.req.bootstrap_room=}"
+                 )
+                 is_propagated = False
++                begin_quiescence = getattr(
++                    decode_req.kv_receiver, "begin_abort_quiescence", None
++                )
++                if begin_quiescence is not None:
++                    begin_quiescence()
+                 if poll == KVPoll.Failed:
++                    refresh_registration = getattr(
++                        decode_req.kv_receiver, "refresh_registration", None
++                    )
++                    if refresh_registration is not None:
++                        try:
++                            refresh_registration()
++                        except Exception:
++                            logger.exception(
++                                "Mooncake registration refresh failed after decode "
++                                "transfer failure: rank=%s rid=%s bootstrap_room=%s",
++                                self.tp_rank,
++                                decode_req.req.rid,
++                                decode_req.req.bootstrap_room,
++                            )
+                     try:
+                         decode_req.kv_receiver.failure_exception()
+                     except Exception as e:
+@@ -2026,7 +2300,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+                 prepare_abort(
+                     decode_req.req,
+                     error_message,
+-                    status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
++                    status_code=HTTPStatus.REQUEST_TIMEOUT,
+                 )
+                 self.scheduler.output_streamer.stream_output(
+                     [decode_req.req],
+@@ -2034,10 +2308,29 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+                 )
+                 if self.scheduler.enable_hisparse:
+                     self.scheduler.hisparse_coordinator.request_finished(decode_req.req)
+-                # release pre-allocated kv cache, but don't insert into the tree since it's failed
+-                release_kv_cache(decode_req.req, self.tree_cache, is_insert=False)
+-                decode_req.kv_receiver.clear()
+-                decode_req.kv_receiver = None
++                safe_to_release = getattr(
++                    decode_req.kv_receiver, "is_kv_safe_to_release", None
++                )
++                has_staging_room = (
++                    self.enable_staging
++                    and self.staging_handler is not None
++                    and self.staging_handler.is_staging_room(
++                        decode_req.req.bootstrap_room
++                    )
++                )
++                if (
++                    safe_to_release is not None
++                    and not safe_to_release()
++                    or has_staging_room
++                ):
++                    self.quarantine_request(decode_req)
++                    quarantined_indices.add(i)
++                else:
++                    release_kv_cache(
++                        decode_req.req, self.tree_cache, is_insert=False
++                    )
++                    decode_req.kv_receiver.clear()
++                    decode_req.kv_receiver = None
+                 indices_to_remove.add(i)
+                 if self.scheduler.metrics_reporter.enable_metrics:
+                     self.scheduler.metrics_collector.increment_transfer_failed_reqs()
+@@ -2066,6 +2359,11 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+                         self.scheduler.metrics_collector.increment_transfer_failed_reqs()
+                 else:
+                     transferred_reqs.append(decode_req.req)
++                    if self.scheduler.metrics_reporter.enable_metrics:
++                        self.scheduler.metrics_collector.observe_kvcache_transfer_time(
++                            time.perf_counter()
++                            - decode_req.req.time_stats.decode_transfer_queue_entry_time
++                        )
+             elif poll in [
+                 KVPoll.Bootstrapping,
+                 KVPoll.WaitingForInput,
+@@ -2076,6 +2374,8 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+                 raise ValueError(f"Unexpected poll case: {poll}")
+ 
+         for i in indices_to_remove:
++            if i in quarantined_indices:
++                continue
+             if self.enable_staging and self.staging_handler.is_staging_room(
+                 self.queue[i].req.bootstrap_room
+             ):
+@@ -2097,7 +2397,16 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+ 
+     def release_memory_occupation(self):
+         """Clean up in-flight transfers before releasing GPU memory."""
+-        self.queue.clear()
++        active_staging = (
++            self.staging_handler is not None
++            and self.staging_handler.has_active_rooms()
++        )
++        if self.queue or self.quarantine or active_staging:
++            raise RuntimeError(
++                "cannot release decode transfer memory with live transfers: "
++                f"queue={len(self.queue)} quarantine={len(self.quarantine)} "
++                f"staging_rooms={active_staging}"
++            )
+ 
+     def resume_memory_occupation(self):
+         """Queues are already cleared on release; new transfers can be accepted."""
+@@ -2111,6 +2420,8 @@ class SchedulerDisaggregationDecodeMixin:
+ 
+         while True:
+             # Receive requests
++            self.iter_start_time = time.perf_counter()
++            self.metrics_reporter.iter_start_time = self.iter_start_time
+             recv_reqs = self.request_receiver.recv_requests()
+             self.process_input_requests(recv_reqs)
+             if self._engine_paused:
+@@ -2150,6 +2461,8 @@ class SchedulerDisaggregationDecodeMixin:
+ 
+         while True:
+             # Receive requests
++            self.iter_start_time = time.perf_counter()
++            self.metrics_reporter.iter_start_time = self.iter_start_time
+             recv_reqs = self.request_receiver.recv_requests()
+             self.process_input_requests(recv_reqs)
+             if self._engine_paused:
+@@ -2174,6 +2487,22 @@ class SchedulerDisaggregationDecodeMixin:
+             if disable_overlap_for_batch and self.last_batch:
+                 pop_and_process()
+ 
++            # In decode disaggregation mode, the previous batch's accepted grammar
++            # tokens must be applied before generating the current batch's mask.
++            # Reuse the same overlapped grammar handoff as the centralized path.
++            if (
++                batch
++                and batch.is_spec_v2
++                and batch.spec_algorithm.is_eagle()
++                and batch.has_grammar
++                and batch.forward_mode.is_decode()
++                and len(self.result_queue) > 0
++            ):
++                last_batch, last_result = self.result_queue[-1]
++                if last_batch.has_grammar:
++                    batch.pending_accept_info = (last_batch, last_result)
++                    last_result.grammar_accept_processed = True
++
+             # Launch the current batch
+             if batch:
+                 batch_result = self.run_batch(batch)
+@@ -2310,6 +2639,7 @@ class SchedulerDisaggregationDecodeMixin:
+         return new_batch
+ 
+     def process_decode_queue(self: Scheduler):
++        self.disagg_decode_prealloc_queue.flush_pending_send_metadata()
+         if self.enable_decode_hicache:
+             self.tree_cache.check_hicache_events()
+ 
+diff --git a/python/sglang/srt/disaggregation/decode_schedule_batch_mixin.py b/python/sglang/srt/disaggregation/decode_schedule_batch_mixin.py
+index 9eaedb980a..7d6dbe0b2d 100644
+--- a/python/sglang/srt/disaggregation/decode_schedule_batch_mixin.py
++++ b/python/sglang/srt/disaggregation/decode_schedule_batch_mixin.py
+@@ -11,6 +11,7 @@ from sglang.srt.managers.overlap_utils import RelayPayload
+ from sglang.srt.mem_cache.common import maybe_cache_unfinished_req
+ from sglang.srt.model_executor.forward_batch_info import ForwardMode
+ from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
++from sglang.srt.utils.common import to_device_nonblocking
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -77,18 +78,18 @@ class ScheduleBatchDisaggregationDecodeMixin:
+             pre_lens.append(pre_len)
+ 
+         # Set fields
+-        self.input_ids = torch.tensor(
+-            sum(input_ids, array("q")), dtype=torch.int32, device=self.device
++        # Non-blocking H2D: this runs on the overlap scheduler stream while
++        # the previous forward is in flight (see to_device_nonblocking).
++        self.input_ids = to_device_nonblocking(
++            sum(input_ids, array("q")), torch.int32, self.device
+         )
+-        self.req_pool_indices = torch.tensor(
+-            req_pool_indices, dtype=torch.int64, device=self.device
++        self.req_pool_indices = to_device_nonblocking(
++            req_pool_indices, torch.int64, self.device
+         )
+         self.req_pool_indices_cpu = torch.tensor(req_pool_indices, dtype=torch.int64)
+-        self.seq_lens = torch.tensor(seq_lens, dtype=torch.int64, device=self.device)
++        self.seq_lens = to_device_nonblocking(seq_lens, torch.int64, self.device)
+         self.seq_lens_cpu = torch.tensor(seq_lens, dtype=torch.int64)
+-        self.orig_seq_lens = torch.tensor(
+-            seq_lens, dtype=torch.int32, device=self.device
+-        )
++        self.orig_seq_lens = to_device_nonblocking(seq_lens, torch.int32, self.device)
+         self.out_cache_loc = out_cache_loc
+         self.seq_lens_sum = sum(seq_lens)
+ 
+@@ -138,8 +139,8 @@ class ScheduleBatchDisaggregationDecodeMixin:
+                         error_message, HTTPStatus.INTERNAL_SERVER_ERROR
+                     )
+                 req.grammar.finished = req.finished()
+-        last_tokens_tensor = torch.tensor(
+-            last_tokens, dtype=torch.int64, device=self.device
++        last_tokens_tensor = to_device_nonblocking(
++            last_tokens, torch.int64, self.device
+         )
+ 
+         spec_info = self.spec_algorithm.build_disagg_draft_input(
+diff --git a/python/sglang/srt/disaggregation/encode_receiver.py b/python/sglang/srt/disaggregation/encode_receiver.py
+index 07961389d6..b2736fc96f 100644
+--- a/python/sglang/srt/disaggregation/encode_receiver.py
++++ b/python/sglang/srt/disaggregation/encode_receiver.py
+@@ -2123,6 +2123,7 @@ class MMReceiverBase(ABC):
+             dllm_config=self.scheduler.dllm_config,
+         )
+         req.tokenizer = self.scheduler.tokenizer
++        req.tokenize_only = getattr(recv_req, "tokenize_only", False)
+         return req
+ 
+     async def allocate_embedding_buffer(self, req_id, total_bytes):
+diff --git a/python/sglang/srt/disaggregation/fake/conn.py b/python/sglang/srt/disaggregation/fake/conn.py
+index 15a76c039a..f717dbca2a 100644
+--- a/python/sglang/srt/disaggregation/fake/conn.py
++++ b/python/sglang/srt/disaggregation/fake/conn.py
+@@ -69,8 +69,12 @@ class FakeKVSender(BaseKVSender):
+         kv_indices: list[int],
+         aux_index: Optional[int] = None,
+     ):
++        # Lazy %-formatting: kv_indices holds one entry per page (or token), so
++        # an f-string would format the whole array even with DEBUG off.
+         logger.debug(
+-            f"FakeKVSender init with kv_indices: {kv_indices}, aux_index: {aux_index}"
++            "FakeKVSender init with kv_indices: %s, aux_index: %s",
++            kv_indices,
++            aux_index,
+         )
+         pass
+ 
+@@ -82,7 +86,9 @@ class FakeKVSender(BaseKVSender):
+     ):
+         self.has_sent = True
+         logger.debug(
+-            f"FakeKVSender send with kv_indices: {kv_indices}, state_indices: {state_indices}"
++            "FakeKVSender send with kv_indices: %s, state_indices: %s",
++            kv_indices,
++            state_indices,
+         )
+ 
+     def failure_exception(self):
+@@ -129,8 +135,14 @@ class FakeKVReceiver(BaseKVReceiver):
+         decode_prefix_len: Optional[int] = None,
+     ):
+         self.has_sent_metadata = True
++        # Called on the decode scheduler thread for every admitted request. At
++        # ctx60k the page indices (960 entries, below numpy's 1000-element
++        # summarization threshold) cost ~2 ms to format even with DEBUG off.
+         logger.debug(
+-            f"FakeKVReceiver send_metadata with kv_indices: {kv_indices}, aux_index: {aux_index}, state_indices: {state_indices}"
++            "FakeKVReceiver send_metadata with kv_indices: %s, aux_index: %s, state_indices: %s",
++            kv_indices,
++            aux_index,
++            state_indices,
+         )
+ 
+     def failure_exception(self):
+diff --git a/python/sglang/srt/disaggregation/prefill.py b/python/sglang/srt/disaggregation/prefill.py
+index 5642c64efa..9378a611bb 100644
+--- a/python/sglang/srt/disaggregation/prefill.py
++++ b/python/sglang/srt/disaggregation/prefill.py
+@@ -19,10 +19,16 @@ Life cycle of a request in the prefill server
+ 
+ from __future__ import annotations
+ 
++import copy
+ import hashlib
+ import logging
++import queue
++import threading
++import time
+ from array import array
+ from collections import deque
++from contextlib import nullcontext
++from functools import partial
+ from http import HTTPStatus
+ from typing import TYPE_CHECKING, List, Optional
+ 
+@@ -32,6 +38,10 @@ import torch
+ from sglang.srt.disaggregation.base import KVPoll
+ from sglang.srt.disaggregation.base.conn import StateType
+ from sglang.srt.disaggregation.common.conn import CommonKVManager
++from sglang.srt.disaggregation.prefill_continuous import (
++    ContinuousPrefillController,
++    make_try_get,
++)
+ from sglang.srt.disaggregation.utils import (
+     FAKE_BOOTSTRAP_HOST,
+     DisaggregationMode,
+@@ -45,11 +55,11 @@ from sglang.srt.disaggregation.utils import (
+     is_dsv4_c128_online_enabled,
+     is_mla_backend,
+     poll_and_all_reduce_attn_cp_tp_group,
+-    poll_and_all_reduce_pp,
+     prepare_abort,
+     setup_state_kv_args,
+ )
+ from sglang.srt.environ import envs
++from sglang.srt.managers.io_struct import TraceTrigger
+ from sglang.srt.managers.schedule_batch import (
+     FINISH_ABORT,
+     FINISH_LENGTH,
+@@ -57,6 +67,9 @@ from sglang.srt.managers.schedule_batch import (
+     Req,
+     ScheduleBatch,
+ )
++from sglang.srt.managers.scheduler_components.prefill_admission import (
++    PrefillAdmission,
++)
+ from sglang.srt.mem_cache.common import (
+     kv_to_page_indices,
+     kv_to_page_num,
+@@ -65,8 +78,6 @@ from sglang.srt.mem_cache.common import (
+ )
+ from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
+ from sglang.srt.observability.req_time_stats import set_schedule_time_batch
+-from sglang.srt.runtime_context import get_disagg
+-from sglang.srt.utils import is_npu
+ from sglang.srt.utils.nvtx_utils import scheduler_nvtx_method
+ 
+ if TYPE_CHECKING:
+@@ -77,8 +88,6 @@ if TYPE_CHECKING:
+ 
+ logger = logging.getLogger(__name__)
+ 
+-_is_npu = is_npu()
+-
+ 
+ def should_force_retry(req: Req) -> bool:
+     """Test hook to force a request into optimistic prefill retry."""
+@@ -148,34 +157,11 @@ class PrefillBootstrapQueue:
+             self.scheduler.tp_worker.model_runner.effective_max_total_num_tokens
+         )
+         self.transfer_backend = transfer_backend
+-        if envs.SGLANG_DISAGG_STAGING_BUFFER.get():
+-            if self.is_mla_backend:
+-                raise RuntimeError(
+-                    "SGLANG_DISAGG_STAGING_BUFFER is designed for non-MLA models "
+-                    "(e.g. GQA, MHA). MLA models should not set this flag."
+-                )
+-            server_args = self.scheduler.server_args
+-            page_size = self.scheduler.token_to_kv_pool_allocator.page_size
+-            cps = server_args.chunked_prefill_size or 8192
+-            # Staging slices each send into a fixed page-aligned grid, so an
+-            # unbounded (-1) or non-page-aligned chunk size has no valid grid.
+-            if cps <= 0 or cps % page_size != 0:
+-                raise RuntimeError(
+-                    f"SGLANG_DISAGG_STAGING_BUFFER requires a positive "
+-                    f"chunked_prefill_size that is a multiple of page_size "
+-                    f"({page_size}); got {server_args.chunked_prefill_size}."
+-                )
+-            if self.pp_size > 1:
+-                # Staging writer accounting has no pp dimension.
+-                raise RuntimeError(
+-                    "SGLANG_DISAGG_STAGING_BUFFER does not support pp_size > 1."
+-                )
+-            if server_args.enable_prefill_context_parallel:
+-                # CP rewrites index_slice per rank, breaking the chunk grid.
+-                raise RuntimeError(
+-                    "SGLANG_DISAGG_STAGING_BUFFER does not support "
+-                    "prefill context parallelism."
+-                )
++        if envs.SGLANG_DISAGG_STAGING_BUFFER.get() and self.is_mla_backend:
++            raise RuntimeError(
++                "SGLANG_DISAGG_STAGING_BUFFER is designed for non-MLA models "
++                "(e.g. GQA, MHA). MLA models should not set this flag."
++            )
+         self.kv_manager = self._init_kv_manager()
+ 
+     def _init_kv_manager(self) -> CommonKVManager:
+@@ -336,8 +322,7 @@ class PrefillBootstrapQueue:
+         req.start_send_idx = decode_prefix_len
+         num_kv_indices_to_send = num_kv_indices - decode_prefix_len
+         num_pages = kv_to_page_num(
+-            num_kv_indices_to_send,
+-            self.scheduler.token_to_kv_pool_allocator.page_size,
++            num_kv_indices_to_send, self.token_to_kv_pool.page_size
+         )
+         req.disagg_kv_sender.init(num_pages, req.metadata_buffer_index)
+         req.pending_bootstrap = False
+@@ -371,15 +356,13 @@ class PrefillBootstrapQueue:
+     def pop_bootstrapped(
+         self,
+         return_failed_reqs: bool = False,
+-        pp_good_rids: Optional[List[str]] = None,
+-        pp_bad_rids: Optional[List[str]] = None,
+-    ) -> List[Req] | tuple[List[Req], List[Req]]:
++        rids_to_check: Optional[List[str]] = None,
++    ) -> List[Req]:
+         """
+         pop the reqs which has finished bootstrapping
+ 
+         return_failed_reqs: For PP, on rank 0, also return the failed reqs to notify the next rank
+-        pp_good_rids: RIDs that PP consensus determined as WaitingForInput.
+-        pp_bad_rids: RIDs that PP consensus determined as Failed.
++        rids_to_check: For PP, on rank > 0, check the rids from the previous rank has consensus with the current rank.
+         """
+ 
+         bootstrapped_reqs = []
+@@ -392,32 +375,21 @@ class PrefillBootstrapQueue:
+             else:
+                 return [], []
+ 
+-        if self.pp_size > 1:
+-            polls = poll_and_all_reduce_pp(
+-                (req.rid for req in self.queue),
+-                KVPoll.WaitingForInput,
+-                pp_good_rids,
+-                pp_bad_rids,
+-            )
+-            uncovered = [i for i, poll in enumerate(polls) if poll is None]
+-            if uncovered:
+-                local_polls = poll_and_all_reduce_attn_cp_tp_group(
+-                    [self.queue[i].disagg_kv_sender for i in uncovered],
+-                    self.scheduler.attn_cp_cpu_group,
+-                    self.scheduler.attn_tp_cpu_group,
+-                )
+-                for i, local_poll in zip(uncovered, local_polls):
+-                    if local_poll == KVPoll.Failed:
+-                        polls[i] = KVPoll.Failed
+-        else:
+-            polls = poll_and_all_reduce_attn_cp_tp_group(
+-                [req.disagg_kv_sender for req in self.queue],
+-                self.scheduler.attn_cp_cpu_group,
+-                self.scheduler.attn_tp_cpu_group,
+-            )
++        polls = poll_and_all_reduce_attn_cp_tp_group(
++            [req.disagg_kv_sender for req in self.queue],
++            self.scheduler.attn_cp_cpu_group,
++            self.scheduler.attn_tp_cpu_group,
++        )
+ 
+         for i, (req, poll) in enumerate(zip(self.queue, polls)):
+-            if poll is None:
++            if (
++                rids_to_check is not None
++                and req.rid not in rids_to_check
++                and poll != KVPoll.Failed
++            ):
++                # In PP mode, successful bootstrap still requires cross-rank
++                # consensus. Local failures are terminal and must be drained
++                # even if an earlier PP rank has already removed the request.
+                 continue
+ 
+             if poll == KVPoll.Failed:
+@@ -446,6 +418,19 @@ class PrefillBootstrapQueue:
+                 bootstrapped_reqs.append(req)
+                 indices_to_remove.add(i)
+                 req.time_stats.set_wait_queue_entry_time()
++            elif poll == KVPoll.Transferring:
++                # KV transfer still in progress; keep waiting in the bootstrap queue.
++                continue
++            elif poll == KVPoll.Success:
++                # Room already reached terminal Success while the req is still
++                # un-finalized in the bootstrap queue. A queued req has not sent KV
++                # yet, so this is an anomalous/stale room state; the sender has
++                # cached this Success, so admitting would prematurely complete the
++                # request and risk serving with incomplete KV. Fail this request
++                # gracefully (retryable) instead of taking down the engine.
++                self.scheduler.handle_bootstrap_failure(req)
++                indices_to_remove.add(i)
++                failed_reqs.append(req)
+             else:
+                 raise RuntimeError(
+                     f"Unexpected poll state {poll} for req {req.rid} in pop_bootstrapped"
+@@ -532,6 +517,7 @@ class SchedulerDisaggregationPrefillMixin:
+         self: Scheduler,
+         running_batch: ScheduleBatch,
+         last_batch: Optional[ScheduleBatch],
++        *, deferred_finalize: Optional[List] = None,
+     ) -> NextBatchPlan:
+         self.process_pending_chunked_abort()
+ 
+@@ -541,7 +527,10 @@ class SchedulerDisaggregationPrefillMixin:
+ 
+         self.resolve_waiting_queue_bootstrap()
+ 
+-        self.process_prefill_chunk(last_batch=last_batch, running_batch=running_batch)
++        self.process_prefill_chunk(
++            last_batch=last_batch, running_batch=running_batch,
++            deferred_finalize=deferred_finalize,
++        )
+ 
+         prefill_plan = self.get_new_batch_prefill(running_batch)
+         batch = prefill_plan.batch_to_run
+@@ -622,6 +611,12 @@ class SchedulerDisaggregationPrefillMixin:
+                     self.maybe_prefetch_staging_for_batch(batch)
+                 batch_result = self.run_batch(batch)
+                 self._apply_war_barrier()
++                # Publish completion of the submitted forward so the next
++                # batch's AS restore can keep its device work off this forward
++                # while its host-side submit already runs ahead.
++                _pf_fwd_done = self.device_module.Event()
++                _pf_fwd_done.record(self.forward_stream)
++                self.tree_cache._pf_forward_done_event = _pf_fwd_done
+                 self.result_queue.append((batch.copy(), batch_result))
+             else:
+                 batch_result = None
+@@ -643,6 +638,446 @@ class SchedulerDisaggregationPrefillMixin:
+             # Update last_batch
+             self.last_batch = batch
+ 
++    # ===== forward worker thread (threaded overlap) =====
++
++    def _ensure_prefill_fwd_thread(self: Scheduler) -> None:
++        """Start the forward worker thread on demand.
++
++        Gated by SGLANG_ENABLE_PREFILL_FWD_THREAD; when it is off the base loop
++        runs unchanged and no thread is created.
++        """
++        if getattr(self, "_fwd_thread", None) is not None:
++            return
++        # 中文：沿用新版run_event_loop建立的schedule_stream和WAR上下文。
++        for _ in range(64):
++            if self.schedule_stream.cuda_stream != self.forward_stream.cuda_stream:
++                break
++            self.schedule_stream = self.device_module.Stream()
++        else:
++            raise RuntimeError(
++                "Threaded prefill requires distinct schedule and forward streams"
++            )
++        if (
++            not self.enable_asradix_cache
++            or self.tree_cache.attention_type != "DSA"
++            or getattr(self, "enable_unified_memory", False)
++            or getattr(self, "enable_hisparse", False)
++        ):
++            raise RuntimeError(
++                "Threaded AS prefill requires ordinary paged DSA cache ownership"
++            )
++        if self.enable_asradix_cache:
++            from sglang.kernels.ops.attention.dsa.transform_index import (
++                warmup_transform_index_page_table_prefill,
++            )
++
++            # 中文：先加载随 chunk/尾批形状切换的 DSA 页表 kernel，再开启 worker。
++            # 只做 .warmup() 不会加载 CUDA module，必须完成 _init_handles()。
++            warmup_transform_index_page_table_prefill(f"cuda:{self.gpu_id}")
++            logger.info("DSA prefill transform modules ready")
++            # 在 worker 启动前准备独立 restore communicator 和互不复用的 CUDA stream，
++            # 避免调度线程与 forward 线程无意共享流，导致恢复与前向重新串行。
++            self.tree_cache.initialize_threaded_restore(
++                reserved_streams={
++                    "forward": self.forward_stream,
++                    "schedule": self.schedule_stream,
++                    "result_copy": self.copy_stream,
++                }
++            )
++        self._fwd_in_q = queue.Queue(maxsize=1)
++        self._fwd_out_q = queue.Queue(maxsize=1)
++        # Continuous admission may take the result off _fwd_out_q while it
++        # polls. _fwd_collect consumes this single stashed item first.
++        self._fwd_stashed = None
++        self._fwd_submission_done = threading.Event()
++        self._fwd_submission_done.set()
++        self._pf_forward_inflight = False
++        self._fwd_thread = threading.Thread(
++            target=self._prefill_fwd_thread_main, name="prefill_fwd", daemon=True
++        )
++        self._fwd_thread.start()
++        logger.info("[PF_ENV] gpu=%s threaded=on", getattr(self, "gpu_id", "?"))
++
++    @torch.no_grad()
++    def _prefill_fwd_thread_main(self: Scheduler) -> None:
++        """Run prefill forwards off the scheduler thread.
++
++        A prefill forward only *enqueues* device work; the KV allocator, the
++        radix tree and req_to_token are mutated on the scheduler thread only,
++        so the two threads never write the same state.
++        """
++        device_module = getattr(self, "device_module", None)
++        if device_module is not None and hasattr(device_module, "set_device"):
++            device_module.set_device(self.gpu_id)
++        while True:
++            item = self._fwd_in_q.get()
++            if item is None:  # shutdown sentinel
++                return
++            batch, prep_done, input_lens, logprob_lens = item
++            try:
++                with self.device_module.StreamContext(self.forward_stream):
++                    # prep_done 同时覆盖本批元数据和缓存就绪依赖；worker 只提交前向，
++                    # KV 分配、radix 锁与 req_to_token 修改仍由调度线程独占。
++                    self.forward_stream.wait_event(prep_done)
++                    result = self.run_batch(
++                        batch,
++                        prep_done_event=prep_done,
++                        extend_input_len_per_req=input_lens,
++                        extend_logprob_start_len_per_req=logprob_lens,
++                    )
++                    done = self.device_module.Event()
++                    done.record(self.forward_stream)
++                    self.tree_cache._pf_forward_done_event = done
++                batch_copy = batch.copy()
++                # ScheduleBatch.copy() intentionally omits forward-only fields.
++                # EAGLE result processing still needs the worker's draft output.
++                batch_copy.spec_info = batch.spec_info
++                self._fwd_out_q.put((result, batch_copy, None))
++            except BaseException as exc:  # relay to the scheduler thread
++                self._fwd_out_q.put((None, None, exc))
++            finally:
++                # 中文：这里只交接 CPU 的 CUDA 提交阶段，不等待 GPU 执行完成。
++                # 新 shape 的算子可能隐式同步 context，不能与下一批 AS NCCL
++                # 提交交错；否则一个 rank 的初始化会等另一个尚未提交的通信。
++                self._fwd_submission_done.set()
++
++    def _fwd_submit(self: Scheduler, batch) -> None:
++        prep_done = self.device_module.Event()
++        prep_done.record(self.schedule_stream)
++        input_lens = (
++            [req.extend_range.length for req in batch.reqs]
++            if batch.return_logprob
++            else None
++        )
++        logprob_lens = (
++            list(batch.extend_logprob_start_lens)
++            if batch.return_logprob
++            else None
++        )
++        self._pf_forward_inflight = True
++        self._fwd_submission_done.clear()
++        self._fwd_in_q.put((batch, prep_done, input_lens, logprob_lens))
++
++    def _fwd_collect(self: Scheduler):
++        item = getattr(self, "_fwd_stashed", None)
++        if item is None:
++            item = self._fwd_out_q.get()
++        else:
++            self._fwd_stashed = None
++        result, batch_copy, exc = item
++        if exc is not None:
++            raise exc
++        self._pf_forward_inflight = False
++        return result, batch_copy
++
++    def _stash_fwd_result(self: Scheduler, item) -> None:
++        if self._fwd_stashed is not None:
++            raise RuntimeError("prefill forward result stash is already occupied")
++        self._fwd_stashed = item
++
++    @torch.no_grad()
++    def event_loop_overlap_disagg_prefill_threaded(self: Scheduler) -> None:
++        """启动有界 forward worker，并在独立调度流中执行 prefill 重叠循环。"""
++        # The shared idle/flush predicate expects this even though the threaded
++        # path owns its result through the bounded worker queue instead.
++        self.result_queue = deque()
++        self._ensure_prefill_fwd_thread()
++        with self.device_module.StreamContext(self.schedule_stream):
++            self._event_loop_overlap_disagg_prefill_threaded_impl()
++
++    def _snapshot_batch_for_forward(self: Scheduler, batch):
++        """Keep admission's batch filtering separate from the worker's inputs."""
++        # 下一轮准入会过滤/修改 batch、sampling 和 spec；worker 必须使用提交时快照。
++        # req 对象继续共享以保持请求身份，列表和可变前向状态各自复制。
++        snap = copy.copy(batch)
++        snap.reqs = batch.reqs[:]
++        if batch.sampling_info is not None:
++            snap.sampling_info = batch.sampling_info.copy_for_forward()
++        if batch.spec_info is not None:
++            snap.spec_info = copy.copy(batch.spec_info)
++        return snap
++
++    def begin_next_disagg_prefill_batch(
++        self: Scheduler,
++        *,
++        running_batch: ScheduleBatch,
++        last_batch: Optional[ScheduleBatch],
++        deferred_finalize: List,
++    ) -> PrefillAdmission:
++        """Open and initially fill an admission without sealing its batch."""
++        self.process_pending_chunked_abort()
++        running_batch.batch_is_full = False
++        self.resolve_waiting_queue_bootstrap()
++        self.process_prefill_chunk(
++            last_batch=last_batch,
++            running_batch=running_batch,
++            deferred_finalize=deferred_finalize,
++        )
++
++        prefill_delayer_single_pass = None
++        if self.prefill_delayer:
++            max_pool_usage = (
++                self.pool_stats_observer.get_pool_stats().get_max_pool_usage()
++            )
++            prefill_delayer_single_pass = PrefillDelayerSinglePassExecutor(
++                self.prefill_delayer, token_usage=max_pool_usage
++            )
++        admission = self._open_prefill_admission(
++            prefill_delayer_single_pass=prefill_delayer_single_pass,
++            running_batch=running_batch,
++        )
++        self._admit_prefill_candidates(admission, admission.initial_candidates)
++        return admission
++
++    def finish_next_disagg_prefill_batch(
++        self: Scheduler, admission: PrefillAdmission
++    ) -> NextBatchPlan:
++        """Seal a continuous admission and apply the normal batch adapters."""
++        if admission.adder is None:
++            ret, running_batch = None, admission.running_batch
++        else:
++            ret, running_batch = self._seal_prefill_admission(admission)
++        if self.prefill_delayer and admission.prefill_delayer_single_pass is not None:
++            admission.prefill_delayer_single_pass.finalize(
++                actual_prefill=ret is not None
++            )
++        ret = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(ret)
++        if ret:
++            set_schedule_time_batch(ret)
++        return NextBatchPlan(batch_to_run=ret, running_batch=running_batch)
++
++    def _pop_bootstrapped_into_waiting(
++        self: Scheduler,
++    ) -> None:
++        ready = self.disagg_prefill_bootstrap_queue.pop_bootstrapped()
++        if ready:
++            self.waiting_queue.extend(ready)
++
++    def _admit_while_forward_runs(
++        self: Scheduler,
++        admission: PrefillAdmission,
++        controller: ContinuousPrefillController,
++        try_get,
++    ) -> PrefillAdmission:
++        """Keep filling the same adder until the previous forward returns."""
++        while not admission.closed and not controller.poll_forward_done(try_get):
++            recv_reqs = self.request_receiver.recv_requests()
++            self.process_input_requests(recv_reqs)
++            self._pop_bootstrapped_into_waiting()
++            if self.enable_asradix_cache:
++                # This is the existing TP/FIFO completion protocol.  It
++                # reclaims completed writes while deferred reads remain in the
++                # outer handoff scope.
++                self.tree_cache.check_ascache_events()
++            if self._engine_paused:
++                continue
++            candidates = [
++                req
++                for req in self.waiting_queue
++                if req.rid not in admission.offered
++            ]
++            if not candidates:
++                continue
++            if admission.adder is None:
++                admission = self._open_prefill_admission(
++                    prefill_delayer_single_pass=(
++                        admission.prefill_delayer_single_pass
++                    ),
++                    running_batch=admission.running_batch,
++                )
++                if admission.adder is None:
++                    admission.closed = True
++                    continue
++            self._admit_prefill_candidates(admission, candidates)
++            if admission.adder is not None:
++                self.open_prefill_admission_rids = frozenset(
++                    req.rid for req in admission.adder.can_run_list
++                )
++        return admission
++
++    @torch.no_grad()
++    def event_loop_overlap_disagg_prefill_continuous(
++        self: Scheduler,
++    ) -> None:
++        """Run AHEAD admission while keeping the next batch open."""
++        self.result_queue = deque()
++        self._ensure_prefill_fwd_thread()
++        controller = ContinuousPrefillController(
++            is_leader=(
++                getattr(self.ps, "attn_tp_rank", getattr(self.ps, "tp_rank", 0))
++                == 0
++                and getattr(self.ps, "attn_cp_rank", 0) == 0
++            ),
++            attn_tp_cpu_group=self.attn_tp_cpu_group,
++            attn_cp_cpu_group=self.attn_cp_cpu_group,
++            poll_s=envs.SGLANG_PREFILL_ADMISSION_POLL_MS.get() / 1000.0,
++        )
++        try_get = make_try_get(
++            self._fwd_out_q,
++            self._stash_fwd_result,
++            has_stash=lambda: self._fwd_stashed is not None,
++        )
++        inflight = None
++
++        with self.device_module.StreamContext(self.schedule_stream):
++            while True:
++                self.iter_start_time = time.perf_counter()
++                self.metrics_reporter.iter_start_time = self.iter_start_time
++                recv_reqs = self.request_receiver.recv_requests()
++                self.process_input_requests(recv_reqs)
++                if self._engine_paused:
++                    continue
++                self._pop_bootstrapped_into_waiting()
++
++                deferred_finalize = []
++                load_scope = (
++                    self.tree_cache.batch_as_load_handoffs()
++                    if self.enable_asradix_cache
++                    else nullcontext()
++                )
++                with load_scope:
++                    admission = self.begin_next_disagg_prefill_batch(
++                        running_batch=self.running_batch,
++                        last_batch=self.last_batch,
++                        deferred_finalize=deferred_finalize,
++                    )
++                    if inflight is not None:
++                        self.open_prefill_admission_rids = frozenset(
++                            req.rid for req in admission.adder.can_run_list
++                        ) if admission.adder is not None else frozenset()
++                        admission = self._admit_while_forward_runs(
++                            admission, controller, try_get
++                        )
++                    self.open_prefill_admission_rids = frozenset()
++                    plan = self.finish_next_disagg_prefill_batch(admission)
++
++                self.running_batch = plan.running_batch
++                batch = self.ngram_embedding_manager.prepare_for_forward(
++                    plan.batch_to_run, chunked_req=self.chunked_req
++                )
++                self.cur_batch_for_debug = batch
++
++                prev_result = None
++                prev_copy = None
++                if inflight is not None:
++                    prev_result, prev_copy = self._fwd_collect()
++
++                if prev_result is not None:
++                    self._apply_war_barrier()
++                    self.launch_batch_sample_if_needed(prev_result, prev_copy)
++                    if getattr(prev_result, "copy_done", None) is not None:
++                        prev_result.copy_done.synchronize()
++
++                for finalize in deferred_finalize:
++                    finalize()
++
++                if prev_result is not None:
++                    self.process_batch_result(prev_copy, prev_result)
++                elif (
++                    batch is None
++                    and inflight is None
++                    and not self.disagg_prefill_inflight_queue
++                    and not self.waiting_queue
++                ):
++                    self.on_idle()
++
++                self.process_disagg_prefill_inflight_queue()
++                self.last_batch = batch
++
++                if batch:
++                    if self.enable_staging:
++                        self.maybe_prefetch_staging_for_batch(batch)
++                    snap = self._snapshot_batch_for_forward(batch)
++                    self._fwd_submit(snap)
++                else:
++                    snap = None
++                inflight = snap
++
++    @torch.no_grad()
++    def _event_loop_overlap_disagg_prefill_threaded_impl(self: Scheduler) -> None:
++        """Overlap loop with the forward launched on a worker thread.
++
++        Admission starts after the worker has enqueued the previous forward.
++        AS restore can overlap that forward's GPU execution. Sampling, deferred
++        KV publication and scheduler CUDA cleanup finish before the next worker
++        submission, keeping shape-dependent initialization out of that overlap.
++        """
++        inflight = None
++
++        while True:
++            # _fwd_submit only records the scheduler-stream dependency and puts
++            # the batch in the bounded worker queue. Admission must start
++            # immediately after that handoff; waiting for run_batch() to return
++            # here serializes the AS load-back with the forward.
++            self.iter_start_time = time.perf_counter()
++            self.metrics_reporter.iter_start_time = self.iter_start_time
++            recv_reqs = self.request_receiver.recv_requests()
++            self.process_input_requests(recv_reqs)
++            if self._engine_paused:
++                continue
++            self.waiting_queue.extend(
++                self.disagg_prefill_bootstrap_queue.pop_bootstrapped()
++            )
++
++            # Admission (prefix match, AS load-back submit, page allocation)
++            # overlaps the previous forward. Carry the computed chunk's prefix
++            # into admission now, but publish its KV only after completion.
++            # 可以提前复用 chunk 的页索引，但 KV 数据必须在上一批完成后才对外发布。
++            # deferred_finalize 保存这次发布义务，异常或部分 chunk 也不能重复发布。
++            deferred_finalize = []
++            plan = self.get_next_disagg_prefill_batch_to_run(
++                running_batch=self.running_batch, last_batch=self.last_batch,
++                deferred_finalize=deferred_finalize,
++            )
++            self.running_batch = plan.running_batch
++            batch = self.ngram_embedding_manager.prepare_for_forward(
++                plan.batch_to_run, chunked_req=self.chunked_req
++            )
++            self.cur_batch_for_debug = batch
++
++            prev_result = None
++            prev_copy = None
++            if inflight is not None:
++                prev_result, prev_copy = self._fwd_collect()
++
++            if prev_result is not None:
++                # 中文：保持0.5.17显式batch采样和WAR交接，不能使用旧cur_batch隐式状态。
++                self._apply_war_barrier()
++                self.launch_batch_sample_if_needed(prev_result, prev_copy)
++
++                # Delayed sampling records copy_done, so it must run before
++                # this fence and before deferred code can repoint/free KV.
++                if getattr(prev_result, "copy_done", None) is not None:
++                    prev_result.copy_done.synchronize()
++
++            for finalize in deferred_finalize:
++                finalize()
++
++            if prev_result is not None:
++                self.process_batch_result(prev_copy, prev_result)
++            elif (
++                batch is None
++                and inflight is None
++                and not self.disagg_prefill_inflight_queue
++                and not self.waiting_queue
++            ):
++                # Only truly idle: a pending KV transfer still protects pages
++                # and would look like a leak to check_memory().
++                self.on_idle()
++
++            self.process_disagg_prefill_inflight_queue()
++            self.last_batch = batch
++            # 中文：页释放、缓存写入计划和 P/D 完成处理也会访问 CUDA。
++            # 在它们完成后才交给 worker，主线程下一轮先等待提交阶段交接。
++            if batch:
++                if self.enable_staging:
++                    self.maybe_prefetch_staging_for_batch(batch)
++                snap = self._snapshot_batch_for_forward(batch)
++                self._fwd_submit(snap)
++            else:
++                snap = None
++            inflight = snap
++
+     def process_batch_result_disagg_prefill(
+         self: Scheduler,
+         batch: ScheduleBatch,
+@@ -694,10 +1129,12 @@ class SchedulerDisaggregationPrefillMixin:
+             if extend_logprob_start_len < extend_input_len:
+                 logprob_pt += extend_input_len - extend_logprob_start_len
+ 
++        completed_req_ids = set()
+         for i, (req, next_token_id) in enumerate(
+             zip(batch.reqs, next_token_ids, strict=True)
+         ):
+             if req.inflight_middle_chunks <= 0:
++                completed_req_ids.add(req.rid)
+                 req.time_stats.set_prefill_finished_time()
+ 
+                 # Test hook: exercise the release/requeue retry path.
+@@ -745,6 +1182,11 @@ class SchedulerDisaggregationPrefillMixin:
+                 if not req.pending_bootstrap:
+                     self.send_kv_chunk(req, last_chunk=True)
+                 req.time_stats.set_prefill_transfer_queue_entry_time()
++                if self.metrics_reporter.enable_metrics:
++                    self.metrics_collector.observe_prompt_calculation_time(
++                        req.time_stats.prefill_transfer_queue_entry_time
++                        - req.time_stats.forward_entry_time
++                    )
+ 
+                 if req.grammar is not None:
+                     try:
+@@ -754,7 +1196,7 @@ class SchedulerDisaggregationPrefillMixin:
+                         prepare_abort(
+                             req,
+                             error_message,
+-                            status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
++                            status_code=HTTPStatus.REQUEST_TIMEOUT,
+                         )
+                     req.grammar.finished = req.finished()
+             else:
+@@ -806,6 +1248,32 @@ class SchedulerDisaggregationPrefillMixin:
+                     self.send_kv_chunk(req, last_chunk=False, end_idx=req.tmp_end_idx)
+                 req.time_stats.set_last_chunked_prefill_finish_time()
+ 
++        # The P response only carries the first token and transfer metadata.
++        # Once the final KV chunk has been submitted, complete the P-side
++        # request immediately so the router can begin forwarding D's stream
++        # while the transfer drains in the background.
++        stream_reqs = [
++            req
++            for req in batch.reqs
++            if req.rid in completed_req_ids and req.finished_reason is None
++        ]
++        for req in stream_reqs:
++            req.finished_reason = FINISH_LENGTH(length=0)
++            trace_req = req.to_trace_req
++            if (
++                trace_req is not None
++                and trace_req.trigger == TraceTrigger.ON_FINISH
++                and trace_req.return_online
++            ):
++                self._run_trace(trace_req, req)
++                req.to_trace_req = None
++        if stream_reqs:
++            self.output_streamer.stream_output(
++                stream_reqs,
++                any(req.return_logprob for req in stream_reqs),
++                None,
++            )
++
+         can_run_cuda_graph = result.can_run_cuda_graph
+         self.metrics_reporter.report_prefill_stats(
+             batch=batch,
+@@ -868,13 +1336,26 @@ class SchedulerDisaggregationPrefillMixin:
+                 # todo: set Transferring correctly in backend
+                 undone_reqs.append(req)
+             elif poll == KVPoll.Success:  # transfer done
+-                if not isinstance(req.finished_reason, FINISH_ABORT):
+-                    req.finished_reason = FINISH_LENGTH(length=0)
++                self.batch_result_processor._fire_pending_trace(req)
+                 release_kv_cache(req, self.tree_cache)  # unlock the tree
+                 # FIXME: clean up req's data in transfer engine
+                 req.disagg_kv_sender.clear()
+                 done_reqs.append(req)
+                 req.time_stats.set_prefill_kv_transfer_finish_time()
++                if self.metrics_reporter.enable_metrics:
++                    self.metrics_collector.observe_kvcache_transfer_time(
++                        req.time_stats.prefill_kv_transfer_finish_time
++                        - req.time_stats.prefill_transfer_queue_entry_time
++                    )
++                    # Align with source branch ds-dev-community-glm-0312-w4:
++                    # the P/D prefill also observes time_to_first_token (first
++                    # token latency from bootstrap queue entry to KV transfer
++                    # finish), which the migration dropped. Without it the
++                    # metric is never exposed on the prefill /metrics.
++                    self.metrics_collector.observe_time_to_first_token(
++                        req.time_stats.prefill_kv_transfer_finish_time
++                        - req.time_stats.prefill_bootstrap_queue_entry_time
++                    )
+             elif poll == KVPoll.Failed:
+                 self.handle_inflight_transfer_failure(req)
+                 done_reqs.append(req)
+@@ -885,6 +1366,12 @@ class SchedulerDisaggregationPrefillMixin:
+ 
+         for req in done_reqs:
+             req.time_stats.set_completion_time()
++            if self.metrics_reporter.enable_metrics and not isinstance(
++                req.finished_reason, FINISH_ABORT
++            ):
++                self.metrics_collector.observe_request_first_token_forward_time(
++                    req.time_stats.get_request_first_token_forward_time()
++                )
+ 
+         for req in done_reqs:
+             if isinstance(req.finished_reason, FINISH_ABORT):
+@@ -904,12 +1391,8 @@ class SchedulerDisaggregationPrefillMixin:
+                 if "speed_gb_s" in metrics:
+                     self.metrics_reporter.kv_transfer_speed_gb_s = metrics["speed_gb_s"]
+ 
+-        # Stream requests which have finished transfer
+-        self.output_streamer.stream_output(
+-            done_reqs,
+-            any(req.return_logprob for req in done_reqs),
+-            None,
+-        )
++        # P-side output was streamed when the final KV chunk was submitted;
++        # this pass only releases transfer resources.
+         for req in done_reqs:
+             req: Req
+ 
+@@ -944,7 +1427,7 @@ class SchedulerDisaggregationPrefillMixin:
+         release_kv_cache(req, self.tree_cache)  # unlock the tree
+         if not isinstance(req.finished_reason, FINISH_ABORT):
+             prepare_abort(
+-                req, error_message, status_code=HTTPStatus.INTERNAL_SERVER_ERROR
++                req, error_message, status_code=HTTPStatus.REQUEST_TIMEOUT
+             )
+         if self.metrics_reporter.enable_metrics:
+             self.metrics_collector.increment_transfer_failed_reqs()
+@@ -993,7 +1476,7 @@ class SchedulerDisaggregationPrefillMixin:
+             release_kv_cache(req, self.tree_cache)
+         maybe_release_metadata_buffer(req, self.req_to_metadata_buffer_idx_allocator)
+         req.pending_bootstrap = False
+-        prepare_abort(req, error_message, status_code=HTTPStatus.INTERNAL_SERVER_ERROR)
++        prepare_abort(req, error_message, status_code=HTTPStatus.REQUEST_TIMEOUT)
+         self.output_streamer.stream_output([req], req.return_logprob)
+         if self.metrics_reporter.enable_metrics:
+             self.metrics_collector.increment_bootstrap_failed_reqs()
+@@ -1014,6 +1497,16 @@ class SchedulerDisaggregationPrefillMixin:
+             # the request entered the waiting queue, so finalize should not fail.
+             assert self.disagg_prefill_bootstrap_queue.finalize_bootstrap(req)
+             return True
++        elif poll == KVPoll.Transferring:
++            # KV transfer still in progress; keep waiting.
++            return False
++        elif poll == KVPoll.Success:
++            # A parked (already forwarded) req whose room is in terminal Success
++            # without an initialized sender — anomalous/stale, so transfer tracking
++            # is unreliable. Fail this request gracefully (retryable) instead of
++            # admitting and risking serving with incomplete KV.
++            self.handle_bootstrap_failure(req)
++            return False
+         else:
+             raise RuntimeError(
+                 f"Unexpected poll state {poll} for req {req.rid} in handle_pending_bootstrap"
+@@ -1035,11 +1528,22 @@ class SchedulerDisaggregationPrefillMixin:
+         self: Scheduler,
+         last_batch: Optional[ScheduleBatch],
+         running_batch: ScheduleBatch,
++        *, deferred_finalize: Optional[List] = None,
+     ) -> None:
+         chunked_req_to_exclude = set()
+         if (req := self.chunked_req) is not None:
+             chunked_req_to_exclude.add(req)
+-            maybe_cache_unfinished_req(req, self.tree_cache, chunked=True)
++            if deferred_finalize is None:
++                maybe_cache_unfinished_req(req, self.tree_cache, chunked=True)
++            else:
++                chunk_end = req.extend_range.end
++                deferred_finalize.append(
++                    partial(self._finalize_prefill_chunk, req, chunk_end)
++                )
++                # 中文：下一批只借用已分配的页索引；上一批完成后才把KV发布进树。
++                req.prefix_indices = self.req_to_token_pool.req_to_token[
++                    req.req_pool_idx, :chunk_end
++                ].to(dtype=torch.int64, copy=True)
+ 
+             if not self.check_bootstrap(req):
+                 if is_aborted(req):
+@@ -1087,11 +1591,7 @@ class SchedulerDisaggregationPrefillMixin:
+         cached_end = len(req.prefix_indices) - req.host_hit_length
+         if cached_end <= req.start_send_idx:
+             return
+-        if cached_end % self.token_to_kv_pool_allocator.page_size != 0:
+-            # DCP radix hits can end on a logical cache-page boundary that is
+-            # not a complete physical DCP page. The regular final send covers
+-            # the full range; only skip this optional early-send optimization.
+-            return
++        assert cached_end % self.token_to_kv_pool_allocator.page_size == 0
+         # Early-send issues the KV read before this step's forward is enqueued,
+         # but under overlap scheduling the PRIOR step's prefill forward may still
+         # be writing these prefix pages on forward_stream. Record a completion
+@@ -1103,6 +1603,15 @@ class SchedulerDisaggregationPrefillMixin:
+             req.disagg_kv_sender._early_send_wait_event = ev
+         self.send_kv_chunk(req, last_chunk=False, end_idx=cached_end)
+ 
++    def _finalize_prefill_chunk(self: Scheduler, req: Req, chunk_end: int) -> None:
++        """Publish the completed chunk using the new explicit extend range."""
++        live_range = req.extend_range
++        try:
++            req.extend_range = live_range._replace(end=chunk_end)
++            maybe_cache_unfinished_req(req, self.tree_cache, chunked=True)
++        finally:
++            req.extend_range = live_range
++
+     def send_kv_chunk(
+         self: Scheduler,
+         req: Req,
+@@ -1206,37 +1715,24 @@ class SchedulerDisaggregationPrefillMixin:
+             state_types = (
+                 self.disagg_prefill_bootstrap_queue.kv_manager.kv_args.state_types
+             )
+-            # MINIMAX_INDEX_K reuses _dsa_payload: index rows live at the same loc
+-            # as main KV on the same page_size.
+-            payloads = {
+-                StateType.MAMBA: _mamba_payload,
+-                StateType.SWA: _swa_payload,
+-                StateType.DSA: _dsa_payload,
+-                StateType.MINIMAX_INDEX_K: _dsa_payload,
+-                StateType.SWA_RING: _swa_ring_payload,
+-                StateType.C128_STATE: _c128_state_payload,
+-            }
+-            if _is_npu and isinstance(
+-                self.token_to_kv_pool_allocator.get_kvcache(),
+-                DeepSeekV4TokenToKVPool,
+-            ):
+-                from sglang.srt.hardware_backend.npu.dsv4.dsv4_common_hooks import (
+-                    dsv4_state_payloads,
+-                )
+-
+-                payloads.update(
+-                    dsv4_state_payloads(
+-                        self.req_to_token_pool,
+-                        req.req_pool_idx,
+-                        seq_len,
+-                        page_size,
+-                        self.sliding_window_size,
+-                        prefix_len=0,
+-                    )
+-                )
+-            state_indices = [
+-                payloads[st]() if st in payloads else None for st in state_types
+-            ]
++            state_indices = []
++            for st in state_types:
++                if st == StateType.MAMBA:
++                    state_indices.append(_mamba_payload())
++                elif st == StateType.SWA:
++                    state_indices.append(_swa_payload())
++                elif st == StateType.DSA:
++                    state_indices.append(_dsa_payload())
++                elif st == StateType.MINIMAX_INDEX_K:
++                    # Index rows live at the same loc as main KV on the same
++                    # page_size, so reuse the full-seq page-ids.
++                    state_indices.append(_dsa_payload())
++                elif st == StateType.SWA_RING:
++                    state_indices.append(_swa_ring_payload())
++                elif st == StateType.C128_STATE:
++                    state_indices.append(_c128_state_payload())
++                else:
++                    state_indices.append(None)
+ 
+         kv_indices = self.req_to_token_pool.req_to_token[
+             req.req_pool_idx, start_idx:end_idx
+@@ -1253,7 +1749,7 @@ class SchedulerDisaggregationPrefillMixin:
+ 
+     def optimistic_release_and_requeue(self: Scheduler, req: Req) -> None:
+         """Release KV cache and requeue an optimistic prefill request."""
+-        max_attempts = get_disagg().optimistic_prefill_attempts
++        max_attempts = self.server_args.optimistic_prefill_attempts
+         maybe_cache_unfinished_req(req, self.tree_cache)
+         release_kv_cache(req, self.tree_cache)
+         req.reset_for_retract()
+diff --git a/python/sglang/srt/disaggregation/prefill_continuous.py b/python/sglang/srt/disaggregation/prefill_continuous.py
+new file mode 100644
+index 0000000000..12a8183d61
+--- /dev/null
++++ b/python/sglang/srt/disaggregation/prefill_continuous.py
+@@ -0,0 +1,91 @@
++"""Rank-consistent controller for continuous prefill admission."""
++
++from __future__ import annotations
++
++import queue
++from typing import Callable
++
++import torch
++import torch.distributed as dist
++
++
++class ContinuousPrefillController:
++    """Coordinate the forward completion poll across scheduler ranks.
++
++    Each scheduler rank owns one forward worker and therefore must consume its
++    own worker result.  The collective only decides whether every rank has
++    reached the same completion point; it must not let one fast rank release
++    the group early.
++    """
++
++    def __init__(
++        self,
++        *,
++        is_leader: bool,
++        attn_tp_cpu_group,
++        attn_cp_cpu_group,
++        poll_s: float,
++    ):
++        self.is_leader = is_leader
++        groups = []
++        seen = set()
++        for group in (attn_tp_cpu_group, attn_cp_cpu_group):
++            if group is None:
++                continue
++            try:
++                world_size = dist.get_world_size(group=group)
++            except Exception:
++                world_size = 1
++            if world_size > 1 and id(group) not in seen:
++                groups.append(group)
++                seen.add(id(group))
++        self._groups = groups
++        self.poll_s = max(float(poll_s), 1.0e-4)
++
++    def poll_forward_done(self, try_get: Callable[[float], bool]) -> bool:
++        """Poll every local worker and reduce completion with MIN.
++
++        The previous implementation polled only the CP0/TP0 worker and used
++        MAX.  That allowed one rank to enter ``_fwd_collect`` while another
++        rank was still executing its forward, which deadlocked the scheduler
++        group under uneven GPU progress.
++        """
++
++        # Results are rank-local.  Every rank must take its own item from the
++        # bounded queue so that _fwd_collect() can consume it later.
++        local_done = bool(try_get(self.poll_s))
++        if not self._groups:
++            return local_done
++
++        status = torch.tensor([1 if local_done else 0], dtype=torch.int32)
++        for group in self._groups:
++            # Keep the same TP-then-CP order used by the existing
++            # poll_and_all_reduce_attn_cp_tp_group helper.  MIN means all
++            # participants have received their local forward result.
++            dist.all_reduce(status, op=dist.ReduceOp.MIN, group=group)
++        return bool(status.item())
++
++
++def make_try_get(
++    out_q: "queue.Queue",
++    stash: Callable[[object], None],
++    has_stash: Callable[[], bool] | None = None,
++) -> Callable[[float], bool]:
++    """Return a bounded wait that removes at most one worker result.
++
++    A rank may finish its local forward before another rank.  Once its result
++    is stashed, it must keep reporting ``done`` while the other ranks catch
++    up; otherwise the MIN all-reduce can never observe all ranks as complete.
++    """
++
++    def try_get(timeout: float) -> bool:
++        if has_stash is not None and has_stash():
++            return True
++        try:
++            item = out_q.get(timeout=timeout)
++        except queue.Empty:
++            return False
++        stash(item)
++        return True
++
++    return try_get
+diff --git a/python/sglang/srt/utils/network.py b/python/sglang/srt/utils/network.py
+index cec89c715c..55d46e0030 100644
+--- a/python/sglang/srt/utils/network.py
++++ b/python/sglang/srt/utils/network.py
+@@ -203,6 +203,7 @@ def get_zmq_socket_on_host(
+     context: zmq.Context,
+     socket_type: zmq.SocketType,
+     host: Optional[str] = None,
++    port: Optional[Union[int, Tuple[int, int]]] = None,
+ ) -> Tuple[int, zmq.Socket]:
+     """Create and configure a ZeroMQ socket.
+ 
+@@ -215,7 +216,8 @@ def get_zmq_socket_on_host(
+             cross-machine reachability must pass an explicit host.
+ 
+     Returns:
+-        Tuple of (port, socket) where port is the randomly assigned TCP port.
++        Tuple of (port, socket). A fixed integer port is bound directly; a
++        ``(min_port, max_port)`` tuple requests a random port in that range.
+     """
+     socket = context.socket(socket_type)
+     config_socket(socket, socket_type)
+@@ -226,8 +228,16 @@ def get_zmq_socket_on_host(
+         bind_host = f"tcp://[{host}]"
+     else:
+         bind_host = f"tcp://{host}"
+-    port = socket.bind_to_random_port(bind_host)
+-    return port, socket
++    if isinstance(port, int):
++        socket.bind(f"{bind_host}:{port}")
++        return port, socket
++    if isinstance(port, tuple):
++        bound_port = socket.bind_to_random_port(
++            bind_host, min_port=port[0], max_port=port[1]
++        )
++    else:
++        bound_port = socket.bind_to_random_port(bind_host)
++    return bound_port, socket
+ 
+ 
+ def config_socket(socket, socket_type: zmq.SocketType):

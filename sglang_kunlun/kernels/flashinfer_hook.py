@@ -1,3 +1,5 @@
+# Copyright 2026 Baidu, Inc.
+# Licensed under the Apache License, Version 2.0.
 """Kunlun compatibility hooks for optional flashinfer helper symbols."""
 
 from __future__ import annotations

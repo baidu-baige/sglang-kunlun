@@ -1,3 +1,5 @@
+# Copyright 2026 Baidu, Inc.
+# Licensed under the Apache License, Version 2.0.
 """Kunlun implementation of the DeepSeek sparse-attention indexer.
 
 Single patch point: ``Indexer.forward_cuda`` / ``Indexer.forward_xpu`` are replaced
@@ -244,7 +246,7 @@ def _get_topk_paged(
         context_lens=seqlens_32,
     )
 
-    # NOTE: reverted luno-4142 (1830d8ea) -- scale the gathered k scales here
+    # Scale the gathered k scales here
     # instead of relying on the kernel's q_is_int8 argument.
     if q_fp8.dtype is torch.int8:
         k_scale /= 127

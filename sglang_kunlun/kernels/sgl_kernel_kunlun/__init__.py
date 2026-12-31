@@ -1,3 +1,5 @@
+# Copyright 2026 Baidu, Inc.
+# Licensed under the Apache License, Version 2.0.
 """Kunlun-backed implementations of sgl_kernel APIs."""
 
 from .layernorm import fused_add_rmsnorm, rmsnorm

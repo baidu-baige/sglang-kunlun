@@ -1,3 +1,5 @@
+# Copyright 2026 Baidu, Inc.
+# Licensed under the Apache License, Version 2.0.
 """Kunlun compressed-tensors W8A8 linear scheme."""
 
 from __future__ import annotations

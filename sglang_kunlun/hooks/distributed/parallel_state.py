@@ -1,3 +1,5 @@
+# Copyright 2026 Baidu, Inc.
+# Licensed under the Apache License, Version 2.0.
 """Hooks for ``sglang.srt.distributed.parallel_state``.
 
 Source: kunlun-0.5.10-mimo: sgl-kernel/.../patch/distributed/parallel_state.py
@@ -77,7 +79,7 @@ def kunlun_init_model_parallel_group(
     if use_torch_symm_mem_allreduce is None:
         use_torch_symm_mem_allreduce = _ENABLE_TORCH_SYMM_MEM_ALL_REDUCE
 
-    return GroupCoordinator(
+    coord = GroupCoordinator(
         group_ranks=group_ranks,
         local_rank=local_rank,
         torch_distributed_backend=backend,
@@ -94,3 +96,19 @@ def kunlun_init_model_parallel_group(
         rank_offset=rank_offset,
         max_world_size=max_world_size,
     )
+
+    # Vertical pin: GroupCoordinator derives its device from ``is_cuda_alike()``,
+    # which is False in the serving processes on this stack, so it falls back to
+    # ``device=cpu``. The DP-attention scheduler metadata all_gather then runs
+    # CPU tensors on the device group and aborts with "No backend type
+    # associated with device type cpu". Pin the coordinator to the local device.
+    if getattr(coord, "device", None) is not None and coord.device.type == "cpu":
+        import torch
+        from sglang.srt.environ import envs
+
+        device_id = (
+            0 if envs.SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS.get() else local_rank
+        )
+        coord.device = torch.device(f"cuda:{device_id}")
+        coord.device_module = torch.get_device_module(coord.device)
+    return coord

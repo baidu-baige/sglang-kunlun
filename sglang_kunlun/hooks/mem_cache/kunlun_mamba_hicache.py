@@ -1,3 +1,5 @@
+# Copyright 2026 Baidu, Inc.
+# Licensed under the Apache License, Version 2.0.
 """Relax the MambaPoolHost layout guard so Kunlun can run the hybrid (KDA
 state) HiCache host pool in ``layer_first``.
 

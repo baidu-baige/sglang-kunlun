@@ -1,3 +1,5 @@
+# Copyright 2026 Baidu, Inc.
+# Licensed under the Apache License, Version 2.0.
 """KunlunSRTPlatform — registered under entry_point ``kunlun``.
 
 Activation contract (see ``sglang.srt.platforms._resolve_platform``):
@@ -25,23 +27,7 @@ from .device import KunlunDeviceMixin
 
 
 class KunlunSRTPlatform(KunlunDeviceMixin, SRTPlatform):
-    supported_quantization = ["int8", "w8a8_int8", "compressed-tensors"]
-
-    def get_quantization_config(self, quantization: str):
-        """返回昆仑自己的量化配置类。
-
-        上游在 ``layers/quantization/__init__.py`` 里对 out-of-tree 平台会先问
-        ``current_platform.get_quantization_config(quantization)``，返回 None 才回落到
-        ``QUANTIZATION_METHODS``。不接这个口子的话 compressed-tensors 会走上游实现，
-        W4A8/W8A8 的 int8 fused MoE 在那边只有 NPU 分支、直接抛 NotImplementedError。
-        """
-        if quantization == "compressed-tensors":
-            from sglang_kunlun.hooks.layers.quantization.compressed_tensors import (
-                KunlunCompressedTensorsConfig,
-            )
-
-            return KunlunCompressedTensorsConfig
-        return None
+    supported_quantization = ["int8"]
 
     def __init__(self) -> None:
         super().__init__()
@@ -57,15 +43,16 @@ class KunlunSRTPlatform(KunlunDeviceMixin, SRTPlatform):
 
     @staticmethod
     def _extend_attention_backend_choices() -> None:
-        """Register the public Kunlun attention backend choices."""
+        """Register the ``"kunlun"`` attention backend choice.
+
+        Mirrors mimo: ``ATTENTION_BACKEND_CHOICES += ["kunlun"]``.
+        """
         try:
             import sglang.srt.server_args as server_args
 
             choices = getattr(server_args, "ATTENTION_BACKEND_CHOICES", None)
-            if choices is not None:
-                for backend in ("kunlun", "kunlun_compressed"):
-                    if backend not in choices:
-                        choices.append(backend)
+            if choices is not None and "kunlun" not in choices:
+                choices.append("kunlun")
         except Exception:
             pass
 
@@ -80,57 +67,6 @@ class KunlunSRTPlatform(KunlunDeviceMixin, SRTPlatform):
         """
         if getattr(server_args, "page_size", None) is None:
             server_args.page_size = 128
-
-        # DeepSeek-V4's upstream defaults run after this hook and select
-        # ``dsv4`` unconditionally. Preserve the user's public Kunlun name
-        # through that later model-specific adjustment.
-        if getattr(server_args, "attention_backend", None) == "kunlun_compressed":
-            from sglang.srt.arg_groups import deepseek_v4_hook
-
-            original = deepseek_v4_hook.apply_deepseek_v4_defaults
-            if not getattr(original, "_kunlun_compressed", False):
-                def apply_deepseek_v4_defaults(args, model_arch):
-                    requested = args.attention_backend
-                    requested_kv_dtype = args.kv_cache_dtype
-                    if requested == "kunlun_compressed" and requested_kv_dtype in ("fp16", "int8"):
-                        args.kv_cache_dtype = "bfloat16"
-                    original(args, model_arch)
-                    if requested == "kunlun_compressed":
-                        args.attention_backend = requested
-                        args.kv_cache_dtype = requested_kv_dtype
-                        if args.prefill_attention_backend in (None, "dsv4"):
-                            args.prefill_attention_backend = requested
-                        if args.decode_attention_backend in (None, "dsv4"):
-                            args.decode_attention_backend = requested
-
-                apply_deepseek_v4_defaults._kunlun_compressed = True
-                deepseek_v4_hook.apply_deepseek_v4_defaults = apply_deepseek_v4_defaults
-
-        # Allow an explicit fp16 KV cache for DeepSeek DSA on Kunlun. Upstream's
-        # ``_dsa_kv_cache_dtype_default`` post-process asserts bf16/fp8_e4m3 only
-        # and only skips on a real ``is_xpu()`` build; here torch_xmlir
-        # masquerades as CUDA so that assert runs and rejects float16. Wrap the
-        # pass so a float16/fp16 request passes through untouched (the fp16 pool
-        # wiring itself is handled by model_runner_kv_cache_mixin); every other
-        # dtype defers to the original pass byte-for-byte.
-        from sglang.srt.arg_groups import overrides as _ov
-
-        _orig_dsa_kv = _ov._dsa_kv_cache_dtype_default
-        if not getattr(_orig_dsa_kv, "_kunlun_fp16_kv", False):
-
-            def _dsa_kv_cache_dtype_default(view):
-                kvd = getattr(view, "kv_cache_dtype", None)
-                if kvd in ("fp16", "float16", "half"):
-                    return {"kv_cache_dtype": kvd}
-                return _orig_dsa_kv(view)
-
-            _dsa_kv_cache_dtype_default._kunlun_fp16_kv = True
-            _ov._dsa_kv_cache_dtype_default = _dsa_kv_cache_dtype_default
-            # POST_PROCESS_PASSES stores the pass by reference; keep it in sync.
-            passes = getattr(_ov, "POST_PROCESS_PASSES", None) or []
-            for _i, _f in enumerate(passes):
-                if _f is _orig_dsa_kv:
-                    passes[_i] = _dsa_kv_cache_dtype_default
 
     # ------------------------------------------------------------------
     # Subsystem factory methods

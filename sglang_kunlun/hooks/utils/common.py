@@ -1,3 +1,5 @@
+# Copyright 2026 Baidu, Inc.
+# Licensed under the Apache License, Version 2.0.
 """Hooks for ``sglang.srt.utils.common``.
 
 Source: kunlun-0.5.10-mimo: sgl-kernel/.../patch/utils/common.py

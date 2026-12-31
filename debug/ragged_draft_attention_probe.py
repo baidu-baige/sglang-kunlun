@@ -1,3 +1,5 @@
+# Copyright 2026 Baidu, Inc.
+# Licensed under the Apache License, Version 2.0.
 """Focused runtime probe for ragged DRAFT_EXTEND_V2 attention consumption."""
 
 from __future__ import annotations

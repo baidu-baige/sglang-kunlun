@@ -1,3 +1,5 @@
+# Copyright 2026 Baidu, Inc.
+# Licensed under the Apache License, Version 2.0.
 """Bridge between production call sites and the DSV4 precision probes.
 
 Production files keep one call per probe point; the implementation lives here.

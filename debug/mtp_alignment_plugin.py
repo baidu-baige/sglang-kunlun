@@ -1,3 +1,5 @@
+# Copyright 2026 Baidu, Inc.
+# Licensed under the Apache License, Version 2.0.
 """Install the shared MTP alignment probes when explicitly requested."""
 
 from __future__ import annotations

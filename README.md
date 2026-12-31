@@ -1,241 +1,85 @@
-# SGLang Kunlun
+# GLM-5.3 on SGLang Kunlun
 
-SGLang Kunlun is an out-of-tree (OOT) hardware platform plugin for running
-[SGLang](https://github.com/sgl-project/sglang) on Kunlun XPU hardware. It
-registers the Kunlun platform through SGLang entry points and keeps Kunlun-
-specific bootstrap, runtime hooks, and kernels outside the SGLang source tree.
-
-[Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md)
-
-## Latest News
-
-- **2026/06** — The `sglang-kunlun` package was created at version `0.1.0`.
-- **Current development** — Kunlun platform registration, runtime bootstrap,
-  attention, KV-cache, MoE, quantization, speculative decoding, and
-  disaggregation hooks are maintained in this repository.
-
-## Overview
-
-The plugin exposes the following SGLang entry points:
-
-- `sglang.srt.platforms`: registers the `kunlun` platform.
-- `sglang.srt.plugins`: registers the Kunlun general hooks.
-- `sglang-kunlun-launch`: provides an explicit Kunlun launcher when the
-  standard SGLang launcher is not sufficient for a deployment.
-
-The platform activation is conditional: on a machine where `torch_xmlir` is
-available, the plugin activates `KunlunSRTPlatform`; otherwise it returns
-`None` and does not take over platform discovery.
-
-### Key Features
-
-- **Out-of-tree integration** — Integrates with SGLang through Python entry
-  points and hooks instead of modifying the SGLang source tree.
-- **Kunlun bootstrap** — Applies import-order and CUDA-compatible compatibility
-  shims needed by the Kunlun runtime.
-- **Attention and graph integration** — Provides the Kunlun attention backend,
-  speculative-decoding attention paths, and graph-runner integration.
-- **KV-cache management** — Provides Kunlun MHA/MLA/DSA KV pools and a paged
-  KV-cache allocator.
-- **MoE and quantization hooks** — Includes Kunlun paths for fused MoE,
-  token dispatch, and INT8/W8A8-related operations.
-- **Speculative decoding** — Includes EAGLE and multi-layer EAGLE hooks.
-- **Disaggregation hooks** — Includes integration points for Prefill/Decode
-  disaggregation and Mooncake/RDMA-based KV transfer. Validate this path in
-  the target runtime before using it in production.
-- **OpenAI-compatible serving** — Uses SGLang's OpenAI-compatible server
-  interface once the Kunlun platform has been initialized.
-
-## Prerequisites
-
-- Kunlun XPU hardware; the deployment command below targets Kunlun3 P800.
-- Linux with a compatible Kunlun driver and runtime.
-- Kunlun-enabled PyTorch with `torch_xmlir` available.
-- Python `>= 3.10`.
-- A SGLang checkout/runtime and `sgl-kernel` checkout compatible with this
-  repository. The exact SGLang and runtime versions are deployment-specific;
-  keep them aligned with the current branch.
-
-The repository's Python packaging metadata is in
-[`pyproject.toml`](pyproject.toml), and the test/build dependencies are listed
-in [`requirements.txt`](requirements.txt).
-
-## Installation
-
-Set `YOUR_PATH` to the workspace containing `sglang-kunlun` and the compatible
-SGLang runtime, then install this package in editable mode:
-
-```bash
-YOUR_PATH=/path/to/your/workspace
-pip install -e "${YOUR_PATH}/sglang-kunlun"
-```
+This branch runs GLM-5.3 with [SGLang](https://github.com/sgl-project/sglang)
+v0.5.17 on Kunlun P800. The example uses two nodes with eight cards each:
+one for Prefill and one for Decode. It supports W8A8 attention, W4A8 MegaMoE,
+INT8 KV cache and NEXTN speculative decoding.
 
 ## Quick Start
 
-### Configure the Runtime
+Use the same [patched runtime](#build-the-runtime) on both nodes and a trusted
+compressed-tensors checkpoint with NEXTN weights. The launcher enables
+`--trust-remote-code`. Run the commands from this checkout on a trusted RDMA network.
 
-The following environment is the Kunlun startup configuration for the current
-MiMo-V2-Flash W8A8 INT8 example. Replace the paths and model path for your
-deployment.
-
-```bash
-YOUR_PATH=/path/to/your/workspace
-
-unset XPU_DUMMY_EVENT
-export PYTHONPATH="${YOUR_PATH}/sglang-kunlun:${YOUR_PATH}/aiak_sglang/python:${YOUR_PATH}/aiak_sglang/sgl-kernel/python"
-export SGLANG_IS_FLASHINFER_AVAILABLE=False
-export SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK=1
-export SGLANG_SET_CPU_AFFINITY=1
-export XMLIR_FORCE_USE_XPU_GRAPH=1
-export XPU_USE_FAST_SWIGLU=1
-export XPU_USE_DEFAULT_CTX=1
-export XMLIR_ENABLE_FAST_FC=1
-export XMLIR_CUDNN_ENABLED=1
-export CUDA_GRAPH_OPTIMIZE_STREAM=1
-
-# The standard launcher discovers Kunlun through the installed entry points.
-# Do not set these before Python starts; sitecustomize bootstraps XPU too early.
-unset SGLANG_PLATFORM SGLANG_USE_XPU
-```
-
-### Start the SGLang Server
+**1. Configure both nodes.** Replace the checkpoint path and adapt the network
+settings in the [launch example](examples/launch_glm53.sh) to each host.
 
 ```bash
-SGLANG_ENABLE_SPEC_V2=1 
-python3 -u -m sglang.launch_server \
-    --model-path /home/models/MiMo-V2-Flash-W8A8-INT8-Dynamic-official \
-    --speculative-algorithm EAGLE \
-    --quantization w8a8_int8 \
-    --max-total-tokens 650000 \
-    --disable-radix-cache \
-    --decode-log-interval 1 \
-    --host 0.0.0.0 \
-    --port 8806 \
-    --trust-remote-code \
-    --tp-size 8 \
-    --max-running-requests 64 \
-    --disable-overlap-schedule \
-    --attention-backend fa3 \
-    --disable-cuda-graph \
-    --mem-fraction-static 0.85
+source /root/miniconda/etc/profile.d/conda.sh
+conda activate python310_torch29_cuda
+export MODEL_PATH=/models/GLM-5.3-Attn-W8A8-MoE-W4A8-INT8-Dynamic
+export IB_DEVICE=mlx5_0 BKCL_SOCKET_IFNAME=eth0 NCCL_IB_GID_INDEX=3
+export BKCL_RDMA_NICS=eth1,eth1,eth2,eth2,eth3,eth3,eth4,eth4
 ```
 
-The command above is an example deployment configuration. In particular,
-`--model-path`, `--tp-size`, memory allocation, attention backend, and
-speculative-decoding settings must match the model and Kunlun runtime installed
-on the target machine.
-
-### Check the OpenAI-Compatible Endpoint
-
-List the model identifier exposed by the running server before sending a chat
-request:
+**2. Start one worker per node** in the configured shells.
 
 ```bash
-curl http://localhost:8806/v1/models
+# Node A: Prefill
+bash examples/launch_glm53.sh prefill
 ```
-
-Then send a request using the model identifier returned by that endpoint:
 
 ```bash
-curl http://localhost:8806/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "<model-id-from-v1-models>",
-    "messages": [{"role": "user", "content": "Hello!"}],
-    "max_tokens": 512
-  }'
+# Node B: Decode
+bash examples/launch_glm53.sh decode
 ```
 
-## Compatibility Notes
+For optional [No Think chat support](examples/chat_template/README.md), append
+`--chat-template /absolute/path/to/glm53-chat-template-nothink.jinja` to both commands.
 
-This repository is a platform plugin rather than a complete SGLang
-distribution. Model support depends on the SGLang version, Kunlun runtime,
-operator libraries, model weights, and launch configuration being compatible.
-The table below records paths explicitly represented in the current code; it
-is not a complete compatibility matrix.
-
-| Model or path | Evidence in this repository | Notes |
-| --- | --- | --- |
-| MiMo-V2-Flash | Current W8A8 INT8 launch example | Use the example only with a matching model/runtime environment. |
-| DeepSeek-V4 | DeepSeek-V4 model and KV-cache compatibility hooks | Runtime acceptance must be verified with the target SGLang/Kunlun versions. |
-| Other SGLang models | General platform, attention, KV-cache, MoE, and quantization hooks | Validate each model family and quantization mode separately. |
-
-## Version Matrix
-
-| Component | Version or branch | Source |
-| --- | --- | --- |
-| `sglang-kunlun` | `0.1.0` | [`pyproject.toml`](pyproject.toml) |
-| Development code | `main` | Current repository branch |
-| SGLang and Kunlun runtime | Deployment-specific | Must match the current plugin branch |
-
-## Architecture
-
-```text
-sglang-kunlun/
-├── sglang_kunlun/
-│   ├── platform/              # Kunlun device and SGLang platform entry point
-│   ├── bootstrap/             # Import-order, runtime, and compatibility shims
-│   ├── hooks/
-│   │   ├── layers/             # Attention, MoE, linear, rotary, and quantization hooks
-│   │   ├── mem_cache/          # Kunlun KV pools and paged allocator
-│   │   ├── model_executor/     # Model-runner and KV-cache integration
-│   │   ├── models/             # Model-specific hooks, including DeepSeek-V4
-│   │   ├── speculative/        # EAGLE and multi-layer EAGLE hooks
-│   │   ├── disaggregation/     # Prefill/Decode and KV-transfer hooks
-│   │   └── entrypoints/        # HTTP server integration hooks
-│   ├── kernels/                # Kunlun kernel shims and operator replacements
-│   ├── models/                 # External model package registration
-│   └── launch.py               # Explicit Kunlun launcher
-├── test/                       # Unit and contract tests
-├── build/                      # Repository packaging scripts
-├── pyproject.toml              # Package metadata and SGLang entry points
-├── requirements.txt            # Build and test dependencies
-├── LICENSE                     # Apache License 2.0
-└── NOTICE                      # Copyright and third-party notices
-```
-
-## Development and Validation
-
-Run the repository tests in an environment with the required Python
-dependencies installed:
+**3. Start the router** in another terminal on node A using the same Conda
+environment. Replace the example IPs. Both workers must return HTTP 200 before
+the router starts.
 
 ```bash
-python3 -m pytest -q
+export PREFILL_IP=192.0.2.10 DECODE_IP=192.0.2.11
+curl -fsS "http://$PREFILL_IP:8000/health" &&
+curl -fsS "http://$DECODE_IP:8000/health" &&
+python3 -m sglang_router.launch_router --pd-disaggregation \
+  --prefill "http://$PREFILL_IP:8000" --decode "http://$DECODE_IP:8000" \
+  --host "$PREFILL_IP" --port 8002
 ```
 
-The CI packaging script creates `output/sglang_kunlun.tar.gz`:
+**4. Send a request** from a client. Replace the router IP with node A's address.
+Check that `/workers` lists two healthy workers, then send a chat request.
 
 ```bash
-sh build/build.sh
+export ROUTER=http://192.0.2.10:8002
+curl -fsS "$ROUTER/workers"
+curl -fsS "$ROUTER/v1/chat/completions" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"GLM-5.3","messages":[{"role":"user","content":"Hello!"}],"max_tokens":512}'
 ```
 
-For changes affecting runtime behavior, validate on the target Kunlun
-environment with the relevant model, quantization mode, parallelism, and
-graph/disaggregation settings. A passing unit-test run alone does not establish
-end-to-end inference or performance correctness.
+## Build the runtime
 
-## Contributing
+Use BuildKit and an Ubuntu 22.04 base image with the `python310_torch29_cuda`
+Conda environment (Python 3.10, Torch 2.9.0), Git, curl and `libffi.so.7`.
+Set `GLM53_BASE_IMAGE` to that image. In a dedicated build context, place this
+checkout at `sglang-kunlun/` and supply two files under `sglang/`:
 
-We welcome contributions from the community. Please read the
-[Contributing Guide](CONTRIBUTING.md) before submitting a pull request.
+- `sglang-v0.5.17-src.tar.gz` — the pinned SGLang source archive at commit
+  `29481685462732237d80d86076d6563e1f658102`.
+- `sgl_kernel-0.3.21-cp39-abi3-linux_x86_64.whl` — the build with the CPython 3.10 extension.
 
-Recommended pull-request title prefixes are:
+Run from the context directory. The [installer](dockerfile/install.sh) downloads
+missing SDKs and verifies their checksums. Access to the SDK hosting sites and
+a Python package index is required.
 
-- `[Platform]` — Platform activation and device integration
-- `[Attention]` — Attention backends and KV-cache access
-- `[Kernel]` — Kernel shims and operator implementations
-- `[MoE]` — MoE, routing, and token-dispatch paths
-- `[Quantization]` — Quantization and dequantization paths
-- `[Speculative]` — EAGLE or other speculative-decoding paths
-- `[PD]` — Prefill/Decode disaggregation and KV transfer
-- `[Bugfix]` — Bug fixes
-- `[Doc]` — Documentation improvements
-- `[Test]` — Tests
-- `[CI]` — CI or packaging improvements
-- `[Misc]` — Other changes
+```bash
+bash sglang-kunlun/dockerfile/install.sh sglang --check-inputs
+docker build --build-arg GLM53_BASE_IMAGE="${GLM53_BASE_IMAGE:?set the base image}" \
+  -f sglang-kunlun/dockerfile/Dockerfile -t sglang-kunlun:glm53 .
+```
 
-## License
-
-This project is licensed under the Apache License 2.0. See [`LICENSE`](LICENSE)
-for the full license text and [`NOTICE`](NOTICE) for copyright attribution and
-third-party software notices.
+[Changelog](CHANGELOG.md)

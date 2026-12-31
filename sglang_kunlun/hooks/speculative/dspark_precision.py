@@ -1,3 +1,5 @@
+# Copyright 2026 Baidu, Inc.
+# Licensed under the Apache License, Version 2.0.
 """DSpark 精度修复：verify 后清理被拒草稿状态 + draft 权重量化规则对齐。
 
 原先这些改动直接落在 sglang/ 里，现全部收敛到插件：

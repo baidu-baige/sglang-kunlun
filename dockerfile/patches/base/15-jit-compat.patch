@@ -1,0 +1,2702 @@
+Subject: [PATCH 15/21] glm53: jit-compat
+
+Keep JIT wrappers and transitive headers available. Check dynamic imports before pruning any CUDA-only paths.
+
+diff --git a/python/sglang/jit_kernel/__init__.py b/python/sglang/jit_kernel/__init__.py
+new file mode 100644
+index 0000000000..e69de29bb2
+diff --git a/python/sglang/jit_kernel/csrc/quantization/mxfp4_dequant.cuh b/python/sglang/jit_kernel/csrc/quantization/mxfp4_dequant.cuh
+new file mode 100644
+index 0000000000..2e64fdd5bf
+--- /dev/null
++++ b/python/sglang/jit_kernel/csrc/quantization/mxfp4_dequant.cuh
+@@ -0,0 +1,498 @@
++#include <sgl_kernel/tensor.h>
++#include <sgl_kernel/utils.h>
++#include <sgl_kernel/utils.cuh>
++
++#include <tvm/ffi/container/tensor.h>
++
++#include <cuda_bf16.h>
++#include <cuda_runtime.h>
++
++namespace {
++
++constexpr int kPackedDim = 256;
++constexpr int kScaleDim = 16;
++constexpr int kTailDim = 64;
++constexpr int kHeadDim = kPackedDim * 2;
++constexpr int kOutputDim = kHeadDim + kTailDim;
++
++__device__ __forceinline__ float decode_e2m1(uint8_t code) {
++  constexpr float values[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
++  float value = values[code & 0x7];
++  return (code & 0x8) ? -value : value;
++}
++
++__device__ __forceinline__ uint16_t decode_e2m1_scaled_bf16_bits(
++    uint8_t code, uint8_t scale_byte) {
++  const uint16_t sign = static_cast<uint16_t>(code & 0x8) << 12;
++  const int magnitude = code & 0x7;
++  if (magnitude == 0 || scale_byte == 0) return sign;
++
++  // E2M1 magnitudes have either 1.0 or 1.5 as their significand. Multiplying
++  // by an E8M0 power of two therefore only changes the BF16 exponent.
++  const int output_exponent = static_cast<int>(scale_byte) + (magnitude >> 1) - 1;
++  if (output_exponent <= 0) {
++    // The only reachable nonzero underflow is 0.5 * 2^-126 = 2^-127.
++    return sign | 0x0040;
++  }
++  if (output_exponent >= 255) return sign | 0x7f80;
++
++  const uint16_t mantissa =
++      magnitude > 1 && (magnitude & 1) ? 0x0040 : 0;
++  return sign | static_cast<uint16_t>(output_exponent << 7) | mantissa;
++}
++
++__device__ __forceinline__ uint8_t encode_e2m1(float value) {
++  const float magnitude = fminf(fabsf(value), 6.0f);
++  uint8_t code = 0;
++  code += magnitude > 0.25f;
++  code += magnitude > 0.75f;
++  code += magnitude > 1.25f;
++  code += magnitude > 1.75f;
++  code += magnitude > 2.5f;
++  code += magnitude > 3.5f;
++  code += magnitude > 5.0f;
++  return code | (value < 0.0f ? 0x8 : 0x0);
++}
++
++__device__ __forceinline__ float warp_max(float value) {
++#pragma unroll
++  for (int offset = 16; offset > 0; offset >>= 1) {
++    value = fmaxf(value, __shfl_down_sync(0xffffffff, value, offset));
++  }
++  return __shfl_sync(0xffffffff, value, 0);
++}
++
++__device__ __forceinline__ float reciprocal_e8m0(int scale_byte) {
++  // E8M0 byte 254 represents 2^127. Its reciprocal is the FP32
++  // subnormal 2^-127; all other valid scales have a normal reciprocal.
++  const int bits =
++      scale_byte == 254 ? 0x00400000 : (254 - scale_byte) << 23;
++  return __int_as_float(bits);
++}
++
++__device__ __forceinline__ void quantize_mxfp4_group(
++    const __nv_bfloat16* __restrict__ row_input,
++    uint8_t* __restrict__ row_data_output,
++    uint8_t* __restrict__ row_scale_output,
++    int group,
++    int lane) {
++  const float value = __bfloat162float(row_input[group * 32 + lane]);
++  const float amax = warp_max(fabsf(value));
++  int scale_byte = 0;
++  float inv_scale = 0.0f;
++  if (lane == 0 && amax != 0.0f) {
++    // ceil(log2(amax / 6)) is either e - 2 or e - 1. The latter
++    // applies only when amax is above 1.5 * 2^e.
++    const int amax_bits = __float_as_int(amax);
++    const int exponent_bits = (amax_bits >> 23) & 0xff;
++    if (exponent_bits == 0xff) {
++      scale_byte = 254;
++    } else if (exponent_bits == 0) {
++      scale_byte = 1;
++    } else {
++      const int exponent = exponent_bits - 127;
++      const float power_of_two = __int_as_float(exponent_bits << 23);
++      const int scale_exponent =
++          amax > power_of_two * 1.5f ? exponent - 1 : exponent - 2;
++      scale_byte = scale_exponent + 127;
++    }
++    scale_byte = scale_byte < 1 ? 1 : scale_byte;
++    scale_byte = scale_byte > 254 ? 254 : scale_byte;
++    inv_scale = reciprocal_e8m0(scale_byte);
++  }
++  scale_byte = __shfl_sync(0xffffffff, scale_byte, 0);
++  inv_scale = __shfl_sync(0xffffffff, inv_scale, 0);
++  const int code = static_cast<int>(encode_e2m1(value * inv_scale));
++  const int pair_lane = (lane & 15) << 1;
++  const int low = __shfl_sync(0xffffffff, code, pair_lane);
++  const int high = __shfl_sync(0xffffffff, code, pair_lane + 1);
++  if (lane < 16) {
++    row_data_output[group * 16 + lane] =
++        static_cast<uint8_t>(low | (high << 4));
++  }
++  if (lane == 0) {
++    row_scale_output[group] = static_cast<uint8_t>(scale_byte);
++    }
++}
++template <int WarpsPerToken, bool LocationsInt64>
++__global__ void mxfp4_quantize_and_store_paged_parallel_kernel(
++    const __nv_bfloat16* __restrict__ input,
++    const __nv_bfloat16* __restrict__ tail_input,
++    const void* __restrict__ locations,
++    uint8_t* __restrict__ data_output,
++    uint8_t* __restrict__ scale_output,
++    __nv_bfloat16* __restrict__ tail_output,
++    int num_rows,
++    int64_t input_stride_token,
++    int64_t tail_input_stride_token,
++    int64_t data_output_stride_token,
++    int64_t scale_output_stride_token,
++    int64_t tail_output_stride_token) {
++  const int source_row = blockIdx.x;
++  if (source_row >= num_rows) return;
++
++  const int warp = threadIdx.x >> 5;
++  const int lane = threadIdx.x & 31;
++  int output_row = 0;
++  if (lane == 0) {
++    if constexpr (LocationsInt64) {
++      output_row = static_cast<int>(
++          reinterpret_cast<const int64_t*>(locations)[source_row]);
++    } else {
++      output_row =
++          static_cast<int>(reinterpret_cast<const int32_t*>(locations)[source_row]);
++    }
++  }
++  output_row = __shfl_sync(0xffffffff, output_row, 0);
++
++  const __nv_bfloat16* row_input =
++      input + static_cast<int64_t>(source_row) * input_stride_token;
++  const __nv_bfloat16* row_tail_input =
++      tail_input + static_cast<int64_t>(source_row) * tail_input_stride_token;
++  uint8_t* row_data_output =
++      data_output + static_cast<int64_t>(output_row) * data_output_stride_token;
++  uint8_t* row_scale_output =
++      scale_output + static_cast<int64_t>(output_row) * scale_output_stride_token;
++  __nv_bfloat16* row_tail_output =
++      tail_output + static_cast<int64_t>(output_row) * tail_output_stride_token;
++
++#pragma unroll
++  for (int group = warp; group < kScaleDim; group += WarpsPerToken) {
++    quantize_mxfp4_group(
++        row_input, row_data_output, row_scale_output, group, lane);
++  }
++
++  if (warp == 0) {
++    reinterpret_cast<uint32_t*>(row_tail_output)[lane] =
++        reinterpret_cast<const uint32_t*>(row_tail_input)[lane];
++  }
++}
++
++template <int WarpsPerBlock>
++__global__ void mxfp4_dequantize_paged_kernel(
++    const uint8_t* __restrict__ data,
++    const uint8_t* __restrict__ scales,
++    const __nv_bfloat16* __restrict__ tail,
++    const int32_t* __restrict__ locations,
++    __nv_bfloat16* __restrict__ output,
++    int32_t* __restrict__ compact_page_table,
++    int num_rows,
++    int64_t data_stride_token,
++    int64_t scale_stride_token,
++    int64_t tail_stride_token,
++    int64_t output_stride_token) {
++  const int warp = threadIdx.x >> 5;
++  const int lane = threadIdx.x & 31;
++  const int output_row = blockIdx.x * WarpsPerBlock + warp;
++  if (output_row >= num_rows) return;
++
++  int source_row = 0;
++  if (lane == 0) source_row = locations[output_row];
++  source_row = __shfl_sync(0xffffffff, source_row, 0);
++  const bool valid = source_row >= 0;
++  source_row = valid ? source_row : 0;
++
++  if (lane == 0) compact_page_table[output_row] = valid ? output_row : -1;
++
++  const uint8_t* row_data = data + static_cast<int64_t>(source_row) * data_stride_token;
++  const uint8_t* row_scales = scales + static_cast<int64_t>(source_row) * scale_stride_token;
++  const __nv_bfloat16* row_tail = tail + static_cast<int64_t>(source_row) * tail_stride_token;
++  __nv_bfloat16* row_output = output + static_cast<int64_t>(output_row) * output_stride_token;
++  auto* packed_output = reinterpret_cast<__nv_bfloat162*>(row_output);
++
++#pragma unroll
++  for (int packed_idx = lane; packed_idx < kPackedDim; packed_idx += 32) {
++    const uint8_t packed = row_data[packed_idx];
++    const uint8_t scale_byte = row_scales[packed_idx >> 4];
++    const uint32_t lo = decode_e2m1_scaled_bf16_bits(packed & 0xf, scale_byte);
++    const uint32_t hi = decode_e2m1_scaled_bf16_bits(packed >> 4, scale_byte);
++    reinterpret_cast<uint32_t*>(packed_output)[packed_idx] = lo | (hi << 16);
++  }
++
++  reinterpret_cast<uint32_t*>(row_output + kHeadDim)[lane] =
++      reinterpret_cast<const uint32_t*>(row_tail)[lane];
++}
++
++template <int WarpsPerBlock, bool CopyTail = true>
++__global__ void mxfp4_dequantize_paged_dedup_kernel(
++    const uint8_t* __restrict__ data,
++    const uint8_t* __restrict__ scales,
++    const __nv_bfloat16* __restrict__ tail,
++    const int32_t* __restrict__ locations,
++    __nv_bfloat16* __restrict__ output,
++    int32_t* __restrict__ page_table,
++    int32_t* __restrict__ claimed,
++    int num_occurrences,
++    int64_t data_stride_token,
++    int64_t scale_stride_token,
++    int64_t tail_stride_token,
++    int64_t output_stride_token) {
++  const int warp = threadIdx.x >> 5;
++  const int lane = threadIdx.x & 31;
++  const int occurrence = blockIdx.x * WarpsPerBlock + warp;
++  if (occurrence >= num_occurrences) return;
++
++  int source_row = 0;
++  int should_write = 0;
++  if (lane == 0) {
++    source_row = locations[occurrence];
++    page_table[occurrence] = source_row;
++    if (source_row >= 0) should_write = atomicCAS(claimed + source_row, 0, 1) == 0;
++  }
++  source_row = __shfl_sync(0xffffffff, source_row, 0);
++  should_write = __shfl_sync(0xffffffff, should_write, 0);
++  if (!should_write) return;
++
++  const uint8_t* row_data = data + static_cast<int64_t>(source_row) * data_stride_token;
++  const uint8_t* row_scales = scales + static_cast<int64_t>(source_row) * scale_stride_token;
++  __nv_bfloat16* row_output = output + static_cast<int64_t>(source_row) * output_stride_token;
++  auto* packed_output = reinterpret_cast<__nv_bfloat162*>(row_output);
++
++#pragma unroll
++  for (int packed_idx = lane; packed_idx < kPackedDim; packed_idx += 32) {
++    const uint8_t packed = row_data[packed_idx];
++    const uint8_t scale_byte = row_scales[packed_idx >> 4];
++    const uint32_t lo = decode_e2m1_scaled_bf16_bits(packed & 0xf, scale_byte);
++    const uint32_t hi = decode_e2m1_scaled_bf16_bits(packed >> 4, scale_byte);
++    reinterpret_cast<uint32_t*>(packed_output)[packed_idx] = lo | (hi << 16);
++  }
++
++  if constexpr (CopyTail) {
++    const __nv_bfloat16* row_tail = tail + static_cast<int64_t>(source_row) * tail_stride_token;
++    reinterpret_cast<uint32_t*>(row_output + kHeadDim)[lane] =
++        reinterpret_cast<const uint32_t*>(row_tail)[lane];
++  }
++}
++
++template <int WarpsPerBlock>
++void mxfp4_dequantize_paged(
++    tvm::ffi::TensorView data,
++    tvm::ffi::TensorView scales,
++    tvm::ffi::TensorView tail,
++    tvm::ffi::TensorView locations,
++    tvm::ffi::TensorView output,
++    tvm::ffi::TensorView compact_page_table) {
++  using namespace host;
++
++  auto CacheRows = SymbolicSize{"cache_rows"};
++  auto OutputRows = SymbolicSize{"output_rows"};
++  auto DataStride = SymbolicSize{"data_stride"};
++  auto ScaleStride = SymbolicSize{"scale_stride"};
++  auto TailStride = SymbolicSize{"tail_stride"};
++  auto OutputStride = SymbolicSize{"output_stride"};
++  auto device = SymbolicDevice{};
++
++  TensorMatcher({CacheRows, 1, kPackedDim})
++      .with_strides({DataStride, kPackedDim, 1})
++      .with_dtype<uint8_t>()
++      .with_device<kDLCUDA>(device)
++      .verify(data);
++  TensorMatcher({CacheRows, 1, kScaleDim})
++      .with_strides({ScaleStride, kScaleDim, 1})
++      .with_dtype<uint8_t>()
++      .with_device<kDLCUDA>(device)
++      .verify(scales);
++  TensorMatcher({CacheRows, 1, kTailDim})
++      .with_strides({TailStride, kTailDim, 1})
++      .with_dtype<bf16_t>()
++      .with_device<kDLCUDA>(device)
++      .verify(tail);
++  TensorMatcher({OutputRows})
++      .with_strides({1})
++      .with_dtype<int32_t>()
++      .with_device<kDLCUDA>(device)
++      .verify(locations)
++      .verify(compact_page_table);
++  TensorMatcher({OutputRows, 1, kOutputDim})
++      .with_strides({OutputStride, kOutputDim, 1})
++      .with_dtype<bf16_t>()
++      .with_device<kDLCUDA>(device)
++      .verify(output);
++
++  RuntimeCheck(
++      OutputRows.unwrap() > 0,
++      "MXFP4 dequantization requires at least one output row");
++  RuntimeCheck(
++      reinterpret_cast<uintptr_t>(tail.data_ptr()) % 4 == 0,
++      "MXFP4 tail must be 4-byte aligned");
++  RuntimeCheck(
++      reinterpret_cast<uintptr_t>(output.data_ptr()) % 4 == 0,
++      "MXFP4 output must be 4-byte aligned");
++
++  const int num_rows = static_cast<int>(OutputRows.unwrap());
++  const int block_size = WarpsPerBlock * 32;
++  const int grid_size = div_ceil(num_rows, WarpsPerBlock);
++  LaunchKernel(grid_size, block_size, device.unwrap())(
++      mxfp4_dequantize_paged_kernel<WarpsPerBlock>,
++      static_cast<const uint8_t*>(data.data_ptr()),
++      static_cast<const uint8_t*>(scales.data_ptr()),
++      static_cast<const __nv_bfloat16*>(tail.data_ptr()),
++      static_cast<const int32_t*>(locations.data_ptr()),
++      static_cast<__nv_bfloat16*>(output.data_ptr()),
++      static_cast<int32_t*>(compact_page_table.data_ptr()),
++      num_rows,
++      DataStride.unwrap(),
++      ScaleStride.unwrap(),
++      TailStride.unwrap(),
++      OutputStride.unwrap());
++}
++
++template <int WarpsPerToken, bool LocationsInt64>
++void mxfp4_quantize_and_store_paged(
++    tvm::ffi::TensorView input,
++    tvm::ffi::TensorView tail_input,
++    tvm::ffi::TensorView locations,
++    tvm::ffi::TensorView data_output,
++    tvm::ffi::TensorView scale_output,
++    tvm::ffi::TensorView tail_output) {
++  using namespace host;
++
++  auto InputRows = SymbolicSize{"input_rows"};
++  auto CacheRows = SymbolicSize{"cache_rows"};
++  auto InputStride = SymbolicSize{"input_stride"};
++  auto TailInputStride = SymbolicSize{"tail_input_stride"};
++  auto DataOutputStride = SymbolicSize{"data_output_stride"};
++  auto ScaleOutputStride = SymbolicSize{"scale_output_stride"};
++  auto TailOutputStride = SymbolicSize{"tail_output_stride"};
++  auto device = SymbolicDevice{};
++
++  TensorMatcher({InputRows, 1, kHeadDim})
++      .with_strides({InputStride, kHeadDim, 1})
++      .with_dtype<bf16_t>()
++      .with_device<kDLCUDA>(device)
++      .verify(input);
++  TensorMatcher({InputRows, 1, kTailDim})
++      .with_strides({TailInputStride, kTailDim, 1})
++      .with_dtype<bf16_t>()
++      .with_device<kDLCUDA>(device)
++      .verify(tail_input);
++  if constexpr (LocationsInt64) {
++    TensorMatcher({InputRows})
++        .with_strides({1})
++        .with_dtype<int64_t>()
++        .with_device<kDLCUDA>(device)
++        .verify(locations);
++  } else {
++    TensorMatcher({InputRows})
++        .with_strides({1})
++        .with_dtype<int32_t>()
++        .with_device<kDLCUDA>(device)
++        .verify(locations);
++  }
++  TensorMatcher({CacheRows, 1, kPackedDim})
++      .with_strides({DataOutputStride, kPackedDim, 1})
++      .with_dtype<uint8_t>()
++      .with_device<kDLCUDA>(device)
++      .verify(data_output);
++  TensorMatcher({CacheRows, 1, kScaleDim})
++      .with_strides({ScaleOutputStride, kScaleDim, 1})
++      .with_dtype<uint8_t>()
++      .with_device<kDLCUDA>(device)
++      .verify(scale_output);
++  TensorMatcher({CacheRows, 1, kTailDim})
++      .with_strides({TailOutputStride, kTailDim, 1})
++      .with_dtype<bf16_t>()
++      .with_device<kDLCUDA>(device)
++      .verify(tail_output);
++
++  RuntimeCheck(
++      InputRows.unwrap() > 0,
++      "MXFP4 quantization requires at least one input row");
++  RuntimeCheck(
++      reinterpret_cast<uintptr_t>(tail_input.data_ptr()) % 4 == 0,
++      "MXFP4 tail input must be 4-byte aligned");
++  RuntimeCheck(
++      reinterpret_cast<uintptr_t>(tail_output.data_ptr()) % 4 == 0,
++      "MXFP4 tail output must be 4-byte aligned");
++
++  const int num_rows = static_cast<int>(InputRows.unwrap());
++  const int block_size = WarpsPerToken * 32;
++  LaunchKernel(num_rows, block_size, device.unwrap())(
++      mxfp4_quantize_and_store_paged_parallel_kernel<
++          WarpsPerToken, LocationsInt64>,
++      static_cast<const __nv_bfloat16*>(input.data_ptr()),
++      static_cast<const __nv_bfloat16*>(tail_input.data_ptr()),
++      locations.data_ptr(),
++      static_cast<uint8_t*>(data_output.data_ptr()),
++      static_cast<uint8_t*>(scale_output.data_ptr()),
++      static_cast<__nv_bfloat16*>(tail_output.data_ptr()),
++      num_rows,
++      InputStride.unwrap(),
++      TailInputStride.unwrap(),
++      DataOutputStride.unwrap(),
++      ScaleOutputStride.unwrap(),
++      TailOutputStride.unwrap());
++}
++
++template <int WarpsPerBlock, bool CopyTail = true>
++void mxfp4_dequantize_paged_dedup(
++    tvm::ffi::TensorView data,
++    tvm::ffi::TensorView scales,
++    tvm::ffi::TensorView tail,
++    tvm::ffi::TensorView locations,
++    tvm::ffi::TensorView output,
++    tvm::ffi::TensorView page_table,
++    tvm::ffi::TensorView claimed) {
++  using namespace host;
++
++  auto CacheRows = SymbolicSize{"cache_rows"};
++  auto Occurrences = SymbolicSize{"occurrences"};
++  auto DataStride = SymbolicSize{"data_stride"};
++  auto ScaleStride = SymbolicSize{"scale_stride"};
++  auto TailStride = SymbolicSize{"tail_stride"};
++  auto OutputStride = SymbolicSize{"output_stride"};
++  auto device = SymbolicDevice{};
++
++  TensorMatcher({CacheRows, 1, kPackedDim})
++      .with_strides({DataStride, kPackedDim, 1})
++      .with_dtype<uint8_t>()
++      .with_device<kDLCUDA>(device)
++      .verify(data);
++  TensorMatcher({CacheRows, 1, kScaleDim})
++      .with_strides({ScaleStride, kScaleDim, 1})
++      .with_dtype<uint8_t>()
++      .with_device<kDLCUDA>(device)
++      .verify(scales);
++  TensorMatcher({CacheRows, 1, kTailDim})
++      .with_strides({TailStride, kTailDim, 1})
++      .with_dtype<bf16_t>()
++      .with_device<kDLCUDA>(device)
++      .verify(tail);
++  TensorMatcher({Occurrences})
++      .with_strides({1})
++      .with_dtype<int32_t>()
++      .with_device<kDLCUDA>(device)
++      .verify(locations)
++      .verify(page_table);
++  constexpr int OutputDim = CopyTail ? kOutputDim : kHeadDim;
++  TensorMatcher({CacheRows, 1, OutputDim})
++      .with_strides({OutputStride, OutputDim, 1})
++      .with_dtype<bf16_t>()
++      .with_device<kDLCUDA>(device)
++      .verify(output);
++  TensorMatcher({CacheRows})
++      .with_strides({1})
++      .with_dtype<int32_t>()
++      .with_device<kDLCUDA>(device)
++      .verify(claimed);
++
++  const int num_occurrences = static_cast<int>(Occurrences.unwrap());
++  const int block_size = WarpsPerBlock * 32;
++  const int grid_size = div_ceil(num_occurrences, WarpsPerBlock);
++  LaunchKernel(grid_size, block_size, device.unwrap())(
++      mxfp4_dequantize_paged_dedup_kernel<WarpsPerBlock, CopyTail>,
++      static_cast<const uint8_t*>(data.data_ptr()),
++      static_cast<const uint8_t*>(scales.data_ptr()),
++      static_cast<const __nv_bfloat16*>(tail.data_ptr()),
++      static_cast<const int32_t*>(locations.data_ptr()),
++      static_cast<__nv_bfloat16*>(output.data_ptr()),
++      static_cast<int32_t*>(page_table.data_ptr()),
++      static_cast<int32_t*>(claimed.data_ptr()),
++      num_occurrences,
++      DataStride.unwrap(),
++      ScaleStride.unwrap(),
++      TailStride.unwrap(),
++      OutputStride.unwrap());
++}
++
++}  // namespace
+diff --git a/python/sglang/jit_kernel/include/sgl_kernel/atomic.cuh b/python/sglang/jit_kernel/include/sgl_kernel/atomic.cuh
+new file mode 100644
+index 0000000000..574f79b8d8
+--- /dev/null
++++ b/python/sglang/jit_kernel/include/sgl_kernel/atomic.cuh
+@@ -0,0 +1,23 @@
++#pragma once
++#include <sgl_kernel/utils.cuh>
++
++namespace device::atomic {
++
++SGL_DEVICE float max(float* addr, float value) {
++#ifndef USE_ROCM
++  float old;
++  old = (value >= 0) ? __int_as_float(atomicMax((int*)addr, __float_as_int(value)))
++                     : __uint_as_float(atomicMin((unsigned int*)addr, __float_as_uint(value)));
++  return old;
++#else
++  int* addr_as_i = (int*)addr;
++  int old = *addr_as_i, assumed;
++  do {
++    assumed = old;
++    old = atomicCAS(addr_as_i, assumed, __float_as_int(fmaxf(value, __int_as_float(assumed))));
++  } while (assumed != old);
++  return __int_as_float(old);
++#endif
++}
++
++}  // namespace device::atomic
+diff --git a/python/sglang/jit_kernel/include/sgl_kernel/cta.cuh b/python/sglang/jit_kernel/include/sgl_kernel/cta.cuh
+new file mode 100644
+index 0000000000..28db34f025
+--- /dev/null
++++ b/python/sglang/jit_kernel/include/sgl_kernel/cta.cuh
+@@ -0,0 +1,22 @@
++#pragma once
++#include <sgl_kernel/math.cuh>
++#include <sgl_kernel/utils.cuh>
++#include <sgl_kernel/warp.cuh>
++
++namespace device::cta {
++
++template <typename T>
++SGL_DEVICE void reduce_max(T value, float* smem, float min_value = 0.0f) {
++  const uint32_t warp_id = threadIdx.x / kWarpThreads;
++  smem[warp_id] = warp::reduce_max(value);
++  __syncthreads();
++  if (warp_id == 0) {
++    const auto tx = threadIdx.x;
++    const auto local_value = tx * kWarpThreads < blockDim.x ? smem[tx] : min_value;
++    const auto max_value = warp::reduce_max(local_value);
++    smem[0] = max_value;
++  }
++  // no extra sync; it is caller's responsibility to sync if needed
++}
++
++}  // namespace device::cta
+diff --git a/python/sglang/jit_kernel/include/sgl_kernel/deepseek_v4/fp8_utils.cuh b/python/sglang/jit_kernel/include/sgl_kernel/deepseek_v4/fp8_utils.cuh
+new file mode 100644
+index 0000000000..4fdbb062c3
+--- /dev/null
++++ b/python/sglang/jit_kernel/include/sgl_kernel/deepseek_v4/fp8_utils.cuh
+@@ -0,0 +1,43 @@
++#pragma once
++
++#include <sgl_kernel/math.cuh>
++#include <sgl_kernel/type.cuh>
++#include <sgl_kernel/utils.cuh>
++
++#include <cstdint>
++#include <cuda_fp8.h>
++
++// Small helpers shared by the DeepSeek-V4 FP8/UE8M0 quantization kernels
++// (silu_and_mul_masked_post_quant, store, mega_moe_pre_dispatch, ...).
++// All functions are `SGL_DEVICE` (= `__forceinline__ __device__`) so
++// including this header in multiple translation units is ODR-safe.
++
++namespace deepseek_v4::fp8 {
++
++// Round `x` to the nearest representable UE8M0 value. Returns the raw
++// 8-bit biased exponent; the actual fp32 scale is `2^(exp - 127)`
++// (i.e. `__uint_as_float(exp << 23)`).
++SGL_DEVICE int32_t cast_to_ue8m0(float x) {
++  uint32_t u = __float_as_uint(x);
++  int32_t exp = int32_t((u >> 23) & 0xFF);
++  uint32_t mant = u & 0x7FFFFF;
++  return exp + (mant != 0);
++}
++
++// 1 / 2^(exp - 127) as fp32. Equivalent to `1.0f / __uint_as_float(exp << 23)`.
++SGL_DEVICE float inv_scale_ue8m0(int32_t exp) {
++  return __uint_as_float((127 + 127 - exp) << 23);
++}
++
++// Clamp to [-FP8_E4M3_MAX, FP8_E4M3_MAX].
++SGL_DEVICE float fp8_e4m3_clip(float val) {
++  namespace math = device::math;
++  return math::max(math::min(val, math::FP8_E4M3_MAX), -math::FP8_E4M3_MAX);
++}
++
++// Pack two fp32 values into a single fp8x2_e4m3 with clamping.
++SGL_DEVICE fp8x2_e4m3_t pack_fp8(float x, float y) {
++  return fp8x2_e4m3_t{fp32x2_t{fp8_e4m3_clip(x), fp8_e4m3_clip(y)}};
++}
++
++}  // namespace deepseek_v4::fp8
+diff --git a/python/sglang/jit_kernel/include/sgl_kernel/impl/norm.cuh b/python/sglang/jit_kernel/include/sgl_kernel/impl/norm.cuh
+new file mode 100644
+index 0000000000..cd024acd46
+--- /dev/null
++++ b/python/sglang/jit_kernel/include/sgl_kernel/impl/norm.cuh
+@@ -0,0 +1,168 @@
++#pragma once
++#include <sgl_kernel/math.cuh>
++#include <sgl_kernel/type.cuh>
++#include <sgl_kernel/utils.cuh>
++#include <sgl_kernel/vec.cuh>
++#include <sgl_kernel/warp.cuh>
++
++#include <cstdint>
++#include <type_traits>
++
++namespace host::norm {
++
++/**
++ * \brief Check if the given configuration is supported.
++ * \tparam T Element type (only fp16_t/bf16_t is supported)
++ * \tparam kDim Dimension size (usually hidden size)
++ */
++template <typename T, int64_t kDim>
++inline constexpr bool is_config_supported() {
++  if (!std::is_same_v<T, fp16_t> && !std::is_same_v<T, bf16_t>) return false;
++  if (kDim <= 256) {
++    return (kDim == 64 || kDim == 128 || kDim == 256);
++  } else {
++    return (kDim % 256 == 0 && kDim <= 8192);
++  }
++}
++
++/**
++ * \brief Determine whether to use cta norm based on dimension size.
++ * TL;DR: use warp norm for dim <= 256, cta norm otherwise.
++ * \tparam T Element type (fp16_t or bf16_t)
++ * \tparam kDim Dimension size (usually hidden size)
++ * \note This function assumes that the configuration is supported.
++ * \see `is_config_supported`
++ */
++template <typename T, int64_t kDim>
++inline constexpr bool should_use_cta() {
++  static_assert(is_config_supported<T, kDim>(), "Unsupported norm configuration");
++  return kDim > 256;
++}
++
++/**
++ * \brief Get the number of threads per CTA for cta norm.
++ * \tparam T Element type (fp16_t or bf16_t)
++ * \tparam kDim Dimension size (usually hidden size)
++ * \return Number of threads per CTA
++ */
++template <typename T, int64_t kDim>
++inline constexpr uint32_t get_cta_threads() {
++  static_assert(should_use_cta<T, kDim>());
++  return (kDim / 256) * device::kWarpThreads;
++}
++
++}  // namespace host::norm
++
++namespace device::norm {
++
++namespace details {
++
++template <int64_t kDim, bool kUseCTA, typename PackedFloat, std::size_t N>
++SGL_DEVICE AlignedVector<PackedFloat, N> apply_norm_impl(
++    const AlignedVector<PackedFloat, N> input,
++    const AlignedVector<PackedFloat, N> weight,
++    const float eps,
++    [[maybe_unused]] float* smem_buffer,
++    [[maybe_unused]] uint32_t num_warps) {
++  float sum_of_squares = 0.0f;
++
++#pragma unroll
++  for (auto i = 0u; i < N; ++i) {
++    const auto fp32_input = cast<fp32x2_t>(input[i]);
++    sum_of_squares += fp32_input.x * fp32_input.x;
++    sum_of_squares += fp32_input.y * fp32_input.y;
++  }
++
++  sum_of_squares = warp::reduce_sum(sum_of_squares);
++  float norm_factor;
++  if constexpr (kUseCTA) {
++    // need to synchronize across the cta
++    const auto warp_id = threadIdx.x / kWarpThreads;
++    smem_buffer[warp_id] = sum_of_squares;
++    __syncthreads();
++    // use the first warp to reduce
++    if (warp_id == 0) {
++      const auto tx = threadIdx.x;
++      const auto local_sum = tx < num_warps ? smem_buffer[tx] : 0.0f;
++      sum_of_squares = warp::reduce_sum(local_sum);
++      smem_buffer[32] = math::rsqrt(sum_of_squares / kDim + eps);
++    }
++    __syncthreads();
++    norm_factor = smem_buffer[32];
++  } else {
++    norm_factor = math::rsqrt(sum_of_squares / kDim + eps);
++  }
++
++  AlignedVector<PackedFloat, N> output;
++
++#pragma unroll
++  for (auto i = 0u; i < N; ++i) {
++    const auto fp32_input = cast<fp32x2_t>(input[i]);
++    const auto fp32_weight = cast<fp32x2_t>(weight[i]);
++    output[i] = cast<PackedFloat, fp32x2_t>({
++        fp32_input.x * norm_factor * fp32_weight.x,
++        fp32_input.y * norm_factor * fp32_weight.y,
++    });
++  }
++
++  return output;
++}
++
++}  // namespace details
++
++/**
++ * \brief Apply norm using warp-level implementation.
++ * \tparam kDim Dimension size
++ * \tparam T Element type (fp16_t or bf16_t)
++ * \param input Input vector
++ * \param weight Weight vector
++ * \param eps Epsilon value for numerical stability
++ * \return Normalized output vector
++ */
++template <int64_t kDim, typename T>
++SGL_DEVICE T apply_norm_warp(const T& input, const T& weight, float eps) {
++  static_assert(kDim <= 256, "Warp norm only supports dim <= 256");
++  return details::apply_norm_impl<kDim, false>(input, weight, eps, nullptr, 0);
++}
++
++/**
++ * \brief Apply norm using CTA-level implementation.
++ * \tparam kDim Dimension size
++ * \tparam T Element type (fp16_t or bf16_t)
++ * \param input Input vector
++ * \param weight Weight vector
++ * \param eps Epsilon value for numerical stability
++ * \param smem Shared memory buffer
++ * \param num_warps Number of warps in the CTA
++ * \return Normalized output vector
++ */
++template <int64_t kDim, typename T>
++SGL_DEVICE T apply_norm_cta(
++    const T& input, const T& weight, float eps, float* smem, uint32_t num_warps = blockDim.x / kWarpThreads) {
++  static_assert(kDim > 256, "CTA norm only supports dim > 256");
++  return details::apply_norm_impl<kDim, true>(input, weight, eps, smem, num_warps);
++}
++
++/**
++ * \brief Storage type for norm operation.
++ * For warp norm, the storage size depends on kDim.
++ * For cta norm, the storage size is fixed to 16B.
++ * We will also pack the input 16-bit floats into 32-bit types
++ * for faster CUDA core operations.
++ *
++ * \tparam T Element type (fp16_t or bf16_t)
++ * \tparam kDim Dimension size
++ */
++template <typename T, int64_t kDim>
++using StorageType = std::conditional_t<                    // storage type
++    (kDim > 256),                                          // whether to use cta norm
++    AlignedVector<packed_t<T>, 4>,                         // cta norm storage, fixed to 16B
++    AlignedVector<packed_t<T>, kDim / (2 * kWarpThreads)>  // warp norm storage
++    >;
++
++/**
++ * \brief Minimum shared memory size (in bytes) required for cta norm.
++ */
++inline constexpr uint32_t kSmemBufferSize = 33;
++
++}  // namespace device::norm
+diff --git a/python/sglang/jit_kernel/include/sgl_kernel/math.cuh b/python/sglang/jit_kernel/include/sgl_kernel/math.cuh
+new file mode 100644
+index 0000000000..97e6cf6374
+--- /dev/null
++++ b/python/sglang/jit_kernel/include/sgl_kernel/math.cuh
+@@ -0,0 +1,50 @@
++#pragma once
++#include <sgl_kernel/type.cuh>
++
++#include <cmath>
++
++namespace device::math {
++
++inline constexpr float log2e = 1.44269504088896340736f;
++inline constexpr float loge2 = 0.693147180559945309417f;
++inline constexpr float FP8_E4M3_MAX = 448.0f;
++static_assert(log2e * loge2 == 1.0f, "log2e * loge2 must be 1");
++
++template <typename T>
++SGL_DEVICE T max(T a, T b) {
++  return dtype_trait<T>::max(a, b);
++}
++
++template <typename T>
++SGL_DEVICE T min(T a, T b) {
++  return dtype_trait<T>::min(a, b);
++}
++
++template <typename T>
++SGL_DEVICE T abs(T a) {
++  return dtype_trait<T>::abs(a);
++}
++
++template <typename T>
++SGL_DEVICE T sqrt(T a) {
++  return dtype_trait<T>::sqrt(a);
++}
++
++template <typename T>
++SGL_DEVICE T rsqrt(T a) {
++  return dtype_trait<T>::rsqrt(a);
++}
++
++SGL_DEVICE float exp(float a) {
++  return ::expf(a);
++}
++
++SGL_DEVICE float sin(float a) {
++  return ::sinf(a);
++}
++
++SGL_DEVICE float cos(float a) {
++  return ::cosf(a);
++}
++
++}  // namespace device::math
+diff --git a/python/sglang/jit_kernel/include/sgl_kernel/runtime.cuh b/python/sglang/jit_kernel/include/sgl_kernel/runtime.cuh
+new file mode 100644
+index 0000000000..bf582999bf
+--- /dev/null
++++ b/python/sglang/jit_kernel/include/sgl_kernel/runtime.cuh
+@@ -0,0 +1,49 @@
++#pragma once
++
++#include <sgl_kernel/utils.cuh>
++
++#include <cstddef>
++#include <cstdint>
++#include <cuda_runtime.h>
++
++namespace host::runtime {
++
++// Return the maximum number of active blocks per SM for the given kernel
++template <typename T>
++inline auto get_blocks_per_sm(T&& kernel, int32_t block_dim, std::size_t dynamic_smem = 0) -> uint32_t {
++  int num_blocks_per_sm = 0;
++  RuntimeDeviceCheck(
++      cudaOccupancyMaxActiveBlocksPerMultiprocessor(&num_blocks_per_sm, kernel, block_dim, dynamic_smem));
++  return static_cast<uint32_t>(num_blocks_per_sm);
++}
++
++// Return the number of SMs for the given device
++inline auto get_sm_count(int device_id) -> uint32_t {
++  int sm_count;
++  RuntimeDeviceCheck(cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, device_id));
++  return static_cast<uint32_t>(sm_count);
++}
++
++// Return the Major compute capability for the given device
++inline auto get_cc_major(int device_id) -> int {
++  int cc_major;
++  RuntimeDeviceCheck(cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, device_id));
++  return cc_major;
++}
++
++// Return the runtime version
++inline auto get_runtime_version() -> int {
++  int runtime_version;
++  RuntimeDeviceCheck(cudaRuntimeGetVersion(&runtime_version));
++  return runtime_version;
++}
++
++// Return the maximum dynamic shared memory per block for the given kernel
++template <typename T>
++inline auto get_available_dynamic_smem_per_block(T&& kernel, int num_blocks, int block_size) -> std::size_t {
++  std::size_t smem_size;
++  RuntimeDeviceCheck(cudaOccupancyAvailableDynamicSMemPerBlock(&smem_size, kernel, num_blocks, block_size));
++  return smem_size;
++}
++
++}  // namespace host::runtime
+diff --git a/python/sglang/jit_kernel/include/sgl_kernel/scalar_type.hpp b/python/sglang/jit_kernel/include/sgl_kernel/scalar_type.hpp
+new file mode 100644
+index 0000000000..d1af13d10d
+--- /dev/null
++++ b/python/sglang/jit_kernel/include/sgl_kernel/scalar_type.hpp
+@@ -0,0 +1,334 @@
++#pragma once
++
++#include <cassert>
++#include <stdexcept>
++#ifndef __CUDACC__
++#include <variant>
++#endif
++
++namespace host {
++
++//
++//  ScalarType can represent a wide range of floating point and integer types,
++//  in particular it can be used to represent sub-byte data types (something
++//  that torch.dtype currently does not support).
++//
++//  The type definitions on the Python side can be found in: vllm/scalar_type.py
++//  these type definitions should be kept up to date with any Python API changes
++//  here.
++//
++class ScalarType {
++public:
++  enum NanRepr : uint8_t {
++    NAN_NONE = 0,                // nans are not supported
++    NAN_IEEE_754 = 1,            // nans are: exp all 1s, mantissa not all 0s
++    NAN_EXTD_RANGE_MAX_MIN = 2,  // nans are: exp all 1s, mantissa all 1s
++
++    NAN_REPR_ID_MAX
++  };
++
++  constexpr ScalarType(
++      uint8_t exponent,
++      uint8_t mantissa,
++      bool signed_,
++      int32_t bias,
++      bool finite_values_only = false,
++      NanRepr nan_repr = NAN_IEEE_754)
++      : exponent(exponent),
++        mantissa(mantissa),
++        signed_(signed_),
++        bias(bias),
++        finite_values_only(finite_values_only),
++        nan_repr(nan_repr) {};
++
++  static constexpr ScalarType int_(uint8_t size_bits, int32_t bias = 0) {
++    return ScalarType(0, size_bits - 1, true, bias);
++  }
++
++  static constexpr ScalarType uint(uint8_t size_bits, int32_t bias = 0) {
++    return ScalarType(0, size_bits, false, bias);
++  }
++
++  // IEEE 754 compliant floating point type
++  static constexpr ScalarType float_IEEE754(uint8_t exponent, uint8_t mantissa) {
++    assert(mantissa > 0 && exponent > 0);
++    return ScalarType(exponent, mantissa, true, 0, false, NAN_IEEE_754);
++  }
++
++  // IEEE 754 non-compliant floating point type
++  static constexpr ScalarType float_(uint8_t exponent, uint8_t mantissa, bool finite_values_only, NanRepr nan_repr) {
++    assert(nan_repr < NAN_REPR_ID_MAX);
++    assert(mantissa > 0 && exponent > 0);
++    assert(nan_repr != NAN_IEEE_754);
++    return ScalarType(exponent, mantissa, true, 0, finite_values_only, nan_repr);
++  }
++
++  uint8_t const exponent;  // size of the exponent field (0 for integer types)
++  uint8_t const mantissa;  // size of the mantissa field (size of the integer
++                           // excluding the sign bit for integer types)
++  bool const signed_;      // flag if the type supports negative numbers (i.e. has a
++                           // sign bit)
++  int32_t const bias;      // stored values equal value + bias,
++                           // used for quantized type
++
++  // Extra Floating point info
++  bool const finite_values_only;  // i.e. no +/-inf if true
++  NanRepr const nan_repr;         // how NaNs are represented
++                                  // (not applicable for integer types)
++
++  using Id = int64_t;
++
++private:
++  // Field size in id
++  template <typename T_>
++  static constexpr size_t member_id_field_width() {
++    using T = std::decay_t<T_>;
++    return std::is_same_v<T, bool> ? 1 : sizeof(T) * 8;
++  }
++
++  template <typename Fn, typename Init, typename Member, typename... Rest>
++  static constexpr auto reduce_members_helper(Fn f, Init val, Member member, Rest... rest) {
++    auto new_val = f(val, member);
++    if constexpr (sizeof...(rest) > 0) {
++      return reduce_members_helper(f, new_val, rest...);
++    } else {
++      return new_val;
++    };
++  }
++
++  template <typename Fn, typename Init>
++  constexpr auto reduce_members(Fn f, Init init) const {
++    // Should be in constructor order for `from_id`
++    return reduce_members_helper(f, init, exponent, mantissa, signed_, bias, finite_values_only, nan_repr);
++  };
++
++  template <typename Fn, typename Init>
++  static constexpr auto reduce_member_types(Fn f, Init init) {
++    constexpr auto dummy_type = ScalarType(0, 0, false, 0, false, NAN_NONE);
++    return dummy_type.reduce_members(f, init);
++  };
++
++  static constexpr auto id_size_bits() {
++    return reduce_member_types(
++        [](int acc, auto member) -> int { return acc + member_id_field_width<decltype(member)>(); }, 0);
++  }
++
++public:
++  // unique id for this scalar type that can be computed at compile time for
++  //  c++17 template specialization this is not needed once we migrate to
++  //  c++20 and can pass literal classes as template parameters
++  constexpr Id id() const {
++    static_assert(id_size_bits() <= sizeof(Id) * 8, "ScalarType id is too large to be stored");
++
++    auto or_and_advance = [](std::pair<Id, uint32_t> result, auto member) -> std::pair<Id, uint32_t> {
++      auto [id, bit_offset] = result;
++      auto constexpr bits = member_id_field_width<decltype(member)>();
++      return {id | (int64_t(member) & ((uint64_t(1) << bits) - 1)) << bit_offset, bit_offset + bits};
++    };
++    return reduce_members(or_and_advance, std::pair<Id, uint32_t>{}).first;
++  }
++
++  // create a ScalarType from an id, for c++17 template specialization,
++  //  this is not needed once we migrate to c++20 and can pass literal
++  //  classes as template parameters
++  static constexpr ScalarType from_id(Id id) {
++    auto extract_and_advance = [id](auto result, auto member) {
++      using T = decltype(member);
++      auto [tuple, bit_offset] = result;
++      auto constexpr bits = member_id_field_width<T>();
++      auto extracted_val = static_cast<T>((int64_t(id) >> bit_offset) & ((uint64_t(1) << bits) - 1));
++      auto new_tuple = std::tuple_cat(tuple, std::make_tuple(extracted_val));
++      return std::pair<decltype(new_tuple), int>{new_tuple, bit_offset + bits};
++    };
++
++    auto [tuple_args, _] = reduce_member_types(extract_and_advance, std::pair<std::tuple<>, int>{});
++    return std::apply([](auto... args) { return ScalarType(args...); }, tuple_args);
++  }
++
++  constexpr int64_t size_bits() const {
++    return mantissa + exponent + is_signed();
++  }
++  constexpr bool is_signed() const {
++    return signed_;
++  }
++  constexpr bool is_integer() const {
++    return exponent == 0;
++  }
++  constexpr bool is_floating_point() const {
++    return exponent > 0;
++  }
++  constexpr bool is_ieee_754() const {
++    return is_floating_point() && finite_values_only == false && nan_repr == NAN_IEEE_754;
++  }
++  constexpr bool has_nans() const {
++    return is_floating_point() && nan_repr != NAN_NONE;
++  }
++  constexpr bool has_infs() const {
++    return is_floating_point() && finite_values_only == false;
++  }
++  constexpr bool has_bias() const {
++    return bias != 0;
++  }
++
++#ifndef __CUDACC__
++private:
++  double _floating_point_max() const {
++    assert(mantissa <= 52 && exponent <= 11);
++
++    uint64_t max_mantissa = (uint64_t(1) << mantissa) - 1;
++    if (nan_repr == NAN_EXTD_RANGE_MAX_MIN) {
++      max_mantissa -= 1;
++    }
++
++    uint64_t max_exponent = (uint64_t(1) << exponent) - 2;
++    if (nan_repr == NAN_EXTD_RANGE_MAX_MIN || nan_repr == NAN_NONE) {
++      assert(exponent < 11);
++      max_exponent += 1;
++    }
++
++    // adjust the exponent to match that of a double
++    //  for now we assume the exponent bias is the standard 2^(e-1) -1, (where e
++    //  is the exponent bits), there is some precedent for non-standard biases,
++    //  example `float8_e4m3b11fnuz` here: https://github.com/jax-ml/ml_dtypes
++    //  but to avoid premature over complication we are just assuming the
++    //  standard exponent bias until there is a need to support non-standard
++    //  biases
++    uint64_t exponent_bias = (uint64_t(1) << (exponent - 1)) - 1;
++    uint64_t exponent_bias_double = (uint64_t(1) << 10) - 1;  // double e = 11
++
++    uint64_t max_exponent_double = max_exponent - exponent_bias + exponent_bias_double;
++
++    // shift the mantissa into the position for a double and
++    // the exponent
++    uint64_t double_raw = (max_mantissa << (52 - mantissa)) | (max_exponent_double << 52);
++
++    return *reinterpret_cast<double*>(&double_raw);
++  }
++
++  constexpr std::variant<int64_t, double> _raw_max() const {
++    if (is_floating_point()) {
++      return {_floating_point_max()};
++    } else {
++      assert(size_bits() < 64 || (size_bits() == 64 && is_signed()));
++      return {(int64_t(1) << mantissa) - 1};
++    }
++  }
++
++  constexpr std::variant<int64_t, double> _raw_min() const {
++    if (is_floating_point()) {
++      assert(is_signed());
++      constexpr uint64_t sign_bit_double = (uint64_t(1) << 63);
++
++      double max = _floating_point_max();
++      uint64_t max_raw = *reinterpret_cast<uint64_t*>(&max);
++      uint64_t min_raw = max_raw | sign_bit_double;
++      return {*reinterpret_cast<double*>(&min_raw)};
++    } else {
++      assert(!is_signed() || size_bits() <= 64);
++      if (is_signed()) {
++        // set the top bit to 1 (i.e. INT64_MIN) and the rest to 0
++        // then perform an arithmetic shift right to set all the bits above
++        // (size_bits() - 1) to 1
++        return {INT64_MIN >> (64 - size_bits())};
++      } else {
++        return {int64_t(0)};
++      }
++    }
++  }
++
++public:
++  // Max representable value for this scalar type.
++  // (accounting for bias if there is one)
++  constexpr std::variant<int64_t, double> max() const {
++    return std::visit([this](auto x) -> std::variant<int64_t, double> { return {x - bias}; }, _raw_max());
++  }
++
++  // Min representable value for this scalar type.
++  // (accounting for bias if there is one)
++  constexpr std::variant<int64_t, double> min() const {
++    return std::visit([this](auto x) -> std::variant<int64_t, double> { return {x - bias}; }, _raw_min());
++  }
++#endif  // __CUDACC__
++
++public:
++  std::string str() const {
++    /* naming generally follows: https://github.com/jax-ml/ml_dtypes
++     * for floating point types (leading f) the scheme is:
++     *  `float<size_bits>_e<exponent_bits>m<mantissa_bits>[flags]`
++     *  flags:
++     *  - no-flags: means it follows IEEE 754 conventions
++     *  - f: means finite values only (no infinities)
++     *  - n: means nans are supported (non-standard encoding)
++     * for integer types the scheme is:
++     *  `[u]int<size_bits>[b<bias>]`
++     *  - if bias is not present it means its zero
++     */
++    if (is_floating_point()) {
++      auto ret =
++          "float" + std::to_string(size_bits()) + "_e" + std::to_string(exponent) + "m" + std::to_string(mantissa);
++      if (!is_ieee_754()) {
++        if (finite_values_only) {
++          ret += "f";
++        }
++        if (nan_repr != NAN_NONE) {
++          ret += "n";
++        }
++      }
++      return ret;
++    } else {
++      auto ret = ((is_signed()) ? "int" : "uint") + std::to_string(size_bits());
++      if (has_bias()) {
++        ret += "b" + std::to_string(bias);
++      }
++      return ret;
++    }
++  }
++
++  constexpr bool operator==(ScalarType const& other) const {
++    return mantissa == other.mantissa && exponent == other.exponent && bias == other.bias && signed_ == other.signed_ &&
++           finite_values_only == other.finite_values_only && nan_repr == other.nan_repr;
++  }
++};
++
++using ScalarTypeId = ScalarType::Id;
++
++// "rust style" names generally following:
++//   https://github.com/pytorch/pytorch/blob/6d9f74f0af54751311f0dd71f7e5c01a93260ab3/torch/csrc/api/include/torch/types.h#L60-L70
++static inline constexpr auto kS4 = ScalarType::int_(4);
++static inline constexpr auto kU4 = ScalarType::uint(4);
++static inline constexpr auto kU4B8 = ScalarType::uint(4, 8);
++static inline constexpr auto kS8 = ScalarType::int_(8);
++static inline constexpr auto kU8 = ScalarType::uint(8);
++static inline constexpr auto kU8B128 = ScalarType::uint(8, 128);
++
++static inline constexpr auto kFE2M1f = ScalarType::float_(2, 1, true, ScalarType::NAN_NONE);
++static inline constexpr auto kFE3M2f = ScalarType::float_(3, 2, true, ScalarType::NAN_NONE);
++static inline constexpr auto kFE4M3fn = ScalarType::float_(4, 3, true, ScalarType::NAN_EXTD_RANGE_MAX_MIN);
++static inline constexpr auto kFE8M0fnu = ScalarType(8, 0, false, 0, true, ScalarType::NAN_EXTD_RANGE_MAX_MIN);
++static inline constexpr auto kFE5M2 = ScalarType::float_IEEE754(5, 2);
++static inline constexpr auto kFE8M7 = ScalarType::float_IEEE754(8, 7);
++static inline constexpr auto kFE5M10 = ScalarType::float_IEEE754(5, 10);
++
++// Fixed width style names, generally following:
++//  https://github.com/pytorch/pytorch/blob/6d9f74f0af54751311f0dd71f7e5c01a93260ab3/torch/csrc/api/include/torch/types.h#L47-L57
++static inline constexpr auto kInt4 = kS4;
++static inline constexpr auto kUint4 = kU4;
++static inline constexpr auto kUint4b8 = kU4B8;
++static inline constexpr auto kInt8 = kS8;
++static inline constexpr auto kUint8 = kU8;
++static inline constexpr auto kUint8b128 = kU8B128;
++
++static inline constexpr auto kFloat4_e2m1f = kFE2M1f;
++static inline constexpr auto kFloat6_e3m2f = kFE3M2f;
++static inline constexpr auto kFloat8_e4m3fn = kFE4M3fn;
++static inline constexpr auto kFloat8_e5m2 = kFE5M2;
++static inline constexpr auto kFloat16_e8m7 = kFE8M7;
++static inline constexpr auto kFloat16_e5m10 = kFE5M10;
++
++// colloquial names
++static inline constexpr auto kHalf = kFE5M10;
++static inline constexpr auto kFloat16 = kHalf;
++static inline constexpr auto kBFloat16 = kFE8M7;
++
++static inline constexpr auto kFloat16Id = kFloat16.id();
++}  // namespace host
+diff --git a/python/sglang/jit_kernel/include/sgl_kernel/source_location.h b/python/sglang/jit_kernel/include/sgl_kernel/source_location.h
+new file mode 100644
+index 0000000000..ac7806d929
+--- /dev/null
++++ b/python/sglang/jit_kernel/include/sgl_kernel/source_location.h
+@@ -0,0 +1,34 @@
++#pragma once
++#include <version>
++
++/// NOTE: fallback to a minimal source_location implementation
++#if defined(__cpp_lib_source_location)
++#include <source_location>
++
++using source_location_t = std::source_location;
++
++#else
++
++struct source_location_fallback {
++public:
++  static constexpr source_location_fallback current() noexcept {
++    return source_location_fallback{};
++  }
++  constexpr source_location_fallback() noexcept = default;
++  constexpr unsigned line() const noexcept {
++    return 0;
++  }
++  constexpr unsigned column() const noexcept {
++    return 0;
++  }
++  constexpr const char* file_name() const noexcept {
++    return "";
++  }
++  constexpr const char* function_name() const noexcept {
++    return "";
++  }
++};
++
++using source_location_t = source_location_fallback;
++
++#endif
+diff --git a/python/sglang/jit_kernel/include/sgl_kernel/tensor.h b/python/sglang/jit_kernel/include/sgl_kernel/tensor.h
+new file mode 100644
+index 0000000000..e768f0fc34
+--- /dev/null
++++ b/python/sglang/jit_kernel/include/sgl_kernel/tensor.h
+@@ -0,0 +1,539 @@
++#pragma once
++#include <sgl_kernel/utils.h>
++
++#include <dlpack/dlpack.h>
++#include <tvm/ffi/container/tensor.h>
++#include <tvm/ffi/dtype.h>
++
++#include <algorithm>
++#include <array>
++#include <concepts>
++#include <cstddef>
++#include <cstdint>
++#include <initializer_list>
++#include <optional>
++#include <ranges>
++#include <span>
++#include <sstream>
++#include <string>
++#include <string_view>
++#include <type_traits>
++#include <utility>
++
++#ifdef __CUDACC__
++#include <sgl_kernel/utils.cuh>
++#endif
++
++namespace host {
++
++namespace details {
++
++inline constexpr auto kAnyDeviceID = -1;
++inline constexpr auto kAnySize = static_cast<int64_t>(-1);
++inline constexpr auto kNullSize = static_cast<int64_t>(-1);
++inline constexpr auto kNullDType = static_cast<DLDataTypeCode>(18u);
++inline constexpr auto kNullDevice = static_cast<DLDeviceType>(-1);
++
++struct SizeRef;
++struct DTypeRef;
++struct DeviceRef;
++
++template <typename T>
++struct _dtype_trait {};
++
++template <std::integral T>
++struct _dtype_trait<T> {
++  inline static constexpr DLDataType value = {
++      .code = std::is_signed_v<T> ? DLDataTypeCode::kDLInt : DLDataTypeCode::kDLUInt,
++      .bits = static_cast<std::uint8_t>(sizeof(T) * 8),
++      .lanes = 1};
++};
++
++template <std::floating_point T>
++struct _dtype_trait<T> {
++  inline static constexpr DLDataType value = {
++      .code = DLDataTypeCode::kDLFloat, .bits = static_cast<std::uint8_t>(sizeof(T) * 8), .lanes = 1};
++};
++
++#ifdef __CUDACC__
++template <>
++struct _dtype_trait<fp16_t> {
++  inline static constexpr DLDataType value = {.code = DLDataTypeCode::kDLFloat, .bits = 16, .lanes = 1};
++};
++template <>
++struct _dtype_trait<bf16_t> {
++  inline static constexpr DLDataType value = {.code = DLDataTypeCode::kDLBfloat, .bits = 16, .lanes = 1};
++};
++template <>
++struct _dtype_trait<fp8_e4m3_t> {
++  inline static constexpr DLDataType value = {.code = DLDataTypeCode::kDLFloat8_e4m3fn, .bits = 8, .lanes = 1};
++};
++#endif
++
++template <DLDeviceType Code>
++struct _device_trait {
++  inline static constexpr DLDevice value = {.device_type = Code, .device_id = kAnyDeviceID};
++};
++
++template <typename... Ts>
++inline constexpr auto kDTypeList = std::array<DLDataType, sizeof...(Ts)>{_dtype_trait<Ts>::value...};
++
++template <DLDeviceType... Codes>
++inline constexpr auto kDeviceList = std::array<DLDevice, sizeof...(Codes)>{_device_trait<Codes>::value...};
++
++template <typename T>
++struct PrintAbleSpan {
++  explicit PrintAbleSpan(std::span<const T> data) : data(data) {}
++  std::span<const T> data;
++};
++
++// define DLDataType comparison and printing in root namespace
++inline constexpr auto kDeviceStringMap = [] {
++  constexpr auto map = std::array<std::pair<DLDeviceType, const char*>, 16>{
++      std::pair{DLDeviceType::kDLCPU, "cpu"},
++      std::pair{DLDeviceType::kDLCUDA, "cuda"},
++      std::pair{DLDeviceType::kDLCUDAHost, "cuda_host"},
++      std::pair{DLDeviceType::kDLOpenCL, "opencl"},
++      std::pair{DLDeviceType::kDLVulkan, "vulkan"},
++      std::pair{DLDeviceType::kDLMetal, "metal"},
++      std::pair{DLDeviceType::kDLVPI, "vpi"},
++      std::pair{DLDeviceType::kDLROCM, "rocm"},
++      std::pair{DLDeviceType::kDLROCMHost, "rocm_host"},
++      std::pair{DLDeviceType::kDLExtDev, "ext_dev"},
++      std::pair{DLDeviceType::kDLCUDAManaged, "cuda_managed"},
++      std::pair{DLDeviceType::kDLOneAPI, "oneapi"},
++      std::pair{DLDeviceType::kDLWebGPU, "webgpu"},
++      std::pair{DLDeviceType::kDLHexagon, "hexagon"},
++      std::pair{DLDeviceType::kDLMAIA, "maia"},
++      std::pair{DLDeviceType::kDLTrn, "trn"},
++  };
++  constexpr auto max_type = stdr::max(map | stdv::keys);
++  auto result = std::array<std::string_view, max_type + 1>{};
++  for (const auto& [code, name] : map) {
++    result[static_cast<std::size_t>(code)] = name;
++  }
++  return result;
++}();
++
++struct PrintableDevice {
++  DLDevice device;
++};
++
++inline auto& operator<<(std::ostream& os, DLDevice device) {
++  const auto& mapping = kDeviceStringMap;
++  const auto entry = static_cast<std::size_t>(device.device_type);
++  RuntimeCheck(entry < mapping.size());
++  const auto name = mapping[entry];
++  RuntimeCheck(!name.empty(), "Unknown device: ", int(device.device_type));
++  os << name;
++  if (device.device_id != kAnyDeviceID && device.device_type != DLDeviceType::kDLCPU) {
++    os << ":" << device.device_id;
++  }
++  return os;
++}
++
++inline auto& operator<<(std::ostream& os, PrintableDevice pd) {
++  return os << pd.device;
++}
++
++template <typename T>
++inline auto& operator<<(std::ostream& os, PrintAbleSpan<T> span) {
++  os << "[";
++  for (const auto i : irange(span.data.size())) {
++    if (i > 0) {
++      os << ", ";
++    }
++    os << span.data[i];
++  }
++  os << "]";
++  return os;
++}
++
++}  // namespace details
++
++template <typename T>
++inline bool is_type(DLDataType dtype) {
++  return dtype == details::_dtype_trait<T>::value;
++}
++
++struct SymbolicSize {
++public:
++  SymbolicSize(std::string_view annotation = {}) : m_value(details::kNullSize), m_annotation(annotation) {}
++  SymbolicSize(const SymbolicSize&) = delete;
++  SymbolicSize& operator=(const SymbolicSize&) = delete;
++
++  auto get_name() const -> std::string_view {
++    return m_annotation;
++  }
++
++  auto set_value(int64_t value) -> void {
++    RuntimeCheck(!this->has_value(), "Size value already set");
++    m_value = value;
++  }
++
++  auto has_value() const -> bool {
++    return m_value != details::kNullSize;
++  }
++
++  auto get_value() const -> std::optional<int64_t> {
++    return this->has_value() ? std::optional{m_value} : std::nullopt;
++  }
++
++  auto unwrap(DebugInfo info = {}) const -> int64_t {
++    RuntimeCheck(info, this->has_value(), "Size value is not set");
++    return m_value;
++  }
++
++  auto verify(int64_t value, const char* prefix, int64_t dim) -> void {
++    if (this->has_value()) {
++      if (m_value != value) {
++        [[unlikely]];
++        Panic("Size mismatch for ", m_name_str(prefix, dim), ": expected ", m_value, " but got ", value);
++      }
++    } else {
++      this->set_value(value);
++    }
++  }
++
++  auto value_or_name(const char* prefix, int64_t dim) const -> std::string {
++    if (const auto value = this->get_value()) {
++      return std::to_string(*value);
++    } else {
++      return m_name_str(prefix, dim);
++    }
++  }
++
++private:
++  auto m_name_str(const char* prefix, int64_t dim) const -> std::string {
++    std::ostringstream os;
++    os << prefix << '#' << dim;
++    if (!m_annotation.empty()) os << "('" << m_annotation << "')";
++    return std::move(os).str();
++  }
++
++  std::int64_t m_value;
++  std::string_view m_annotation;
++};
++
++inline auto operator==(DLDevice lhs, DLDevice rhs) -> bool {
++  return lhs.device_type == rhs.device_type && lhs.device_id == rhs.device_id;
++}
++
++struct SymbolicDType {
++public:
++  SymbolicDType() : m_value({details::kNullDType, 0, 0}) {}
++  SymbolicDType(const SymbolicDType&) = delete;
++  SymbolicDType& operator=(const SymbolicDType&) = delete;
++
++  auto set_value(DLDataType value) -> void {
++    RuntimeCheck(!this->has_value(), "Dtype value already set");
++    RuntimeCheck(
++        m_check(value), "Dtype value [", value, "] not in the allowed options: ", details::PrintAbleSpan{m_options});
++    m_value = value;
++  }
++
++  auto has_value() const -> bool {
++    return m_value.code != details::kNullDType;
++  }
++
++  auto get_value() const -> std::optional<DLDataType> {
++    return this->has_value() ? std::optional{m_value} : std::nullopt;
++  }
++
++  auto unwrap(DebugInfo info = {}) const -> DLDataType {
++    RuntimeCheck(info, this->has_value(), "Dtype value is not set");
++    return m_value;
++  }
++
++  auto set_options(std::span<const DLDataType> options) -> void {
++    m_options = options;
++  }
++
++  template <typename... Ts>
++  auto set_options() -> void {
++    m_options = details::kDTypeList<Ts...>;
++  }
++
++  auto verify(DLDataType dtype) -> void {
++    if (this->has_value()) {
++      RuntimeCheck(m_value == dtype, "DType mismatch: expected ", m_value, " but got ", dtype);
++    } else {
++      this->set_value(dtype);
++    }
++  }
++
++  template <typename T>
++  auto is_type() const -> bool {
++    return ::host::is_type<T>(m_value);
++  }
++
++private:
++  auto m_check(DLDataType value) const -> bool {
++    return stdr::empty(m_options) || (stdr::find(m_options, value) != stdr::end(m_options));
++  }
++
++  std::span<const DLDataType> m_options;
++  DLDataType m_value;
++};
++
++struct SymbolicDevice {
++public:
++  SymbolicDevice() : m_value({details::kNullDevice, details::kAnyDeviceID}) {}
++  SymbolicDevice(const SymbolicDevice&) = delete;
++  SymbolicDevice& operator=(const SymbolicDevice&) = delete;
++
++  auto set_value(DLDevice value) -> void {
++    RuntimeCheck(!this->has_value(), "Device value already set");
++    RuntimeCheck(
++        m_check(value),
++        "Device value [",
++        details::PrintableDevice{value},
++        "] not in the allowed options: ",
++        details::PrintAbleSpan{m_options});
++    m_value = value;
++  }
++
++  auto has_value() const -> bool {
++    return m_value.device_type != details::kNullDevice;
++  }
++
++  auto get_value() const -> std::optional<DLDevice> {
++    return this->has_value() ? std::optional{m_value} : std::nullopt;
++  }
++
++  auto unwrap(DebugInfo info = {}) const -> DLDevice {
++    RuntimeCheck(info, this->has_value(), "Device value is not set");
++    return m_value;
++  }
++
++  auto set_options(std::span<const DLDevice> options) -> void {
++    m_options = options;
++  }
++
++  template <DLDeviceType... Codes>
++  auto set_options() -> void {
++    m_options = details::kDeviceList<Codes...>;
++  }
++
++  auto verify(DLDevice device) -> void {
++    if (this->has_value()) {
++      RuntimeCheck(
++          m_value == device,
++          "Device mismatch: expected ",
++          details::PrintableDevice{m_value},
++          " but got ",
++          details::PrintableDevice{device});
++    } else {
++      this->set_value(device);
++    }
++  }
++
++private:
++  auto m_check(DLDevice value) const -> bool {
++    return stdr::empty(m_options) || (stdr::any_of(m_options, [value](const DLDevice& opt) {
++             // device type must exactly match
++             if (opt.device_type != value.device_type) return false;
++             // device id can be wildcarded
++             return opt.device_id == details::kAnyDeviceID || opt.device_id == value.device_id;
++           }));
++  }
++
++  std::span<const DLDevice> m_options;
++  DLDevice m_value;
++};
++
++namespace details {
++
++template <typename T>
++struct BaseRef {
++public:
++  BaseRef(const BaseRef&) = delete;
++  BaseRef& operator=(const BaseRef&) = delete;
++
++  auto operator->() const -> T* {
++    return m_ref;
++  }
++  auto operator*() const -> T& {
++    return *m_ref;
++  }
++  auto rebind(T& other) -> void {
++    m_ref = &other;
++  }
++
++  explicit BaseRef() : m_ref(&m_cache), m_cache() {}
++  BaseRef(T& size) : m_ref(&size), m_cache() {}
++
++private:
++  T* m_ref;
++  T m_cache;
++};
++
++struct SizeRef : BaseRef<SymbolicSize> {
++  using BaseRef::BaseRef;
++  SizeRef(int64_t value) {
++    if (value != kAnySize) {
++      (**this).set_value(value);
++    } else {
++      // otherwise, we can match any size
++    }
++  }
++};
++
++struct DTypeRef : BaseRef<SymbolicDType> {
++  using BaseRef::BaseRef;
++  DTypeRef(DLDataType options) {
++    (**this).set_value(options);
++  }
++  DTypeRef(std::initializer_list<DLDataType> options) {
++    (**this).set_options(options);
++  }
++  DTypeRef(std::span<const DLDataType> options) {
++    (**this).set_options(options);
++  }
++};
++
++struct DeviceRef : BaseRef<SymbolicDevice> {
++  using BaseRef::BaseRef;
++  DeviceRef(DLDevice options) {
++    (**this).set_value(options);
++  }
++  DeviceRef(std::initializer_list<DLDevice> options) {
++    (**this).set_options(options);
++  }
++  DeviceRef(std::span<const DLDevice> options) {
++    (**this).set_options(options);
++  }
++};
++
++}  // namespace details
++
++struct TensorMatcher {
++private:
++  using SizeRef = details::SizeRef;
++  using DTypeRef = details::DTypeRef;
++  using DeviceRef = details::DeviceRef;
++
++public:
++  TensorMatcher(const TensorMatcher&) = delete;
++  TensorMatcher& operator=(const TensorMatcher&) = delete;
++
++  explicit TensorMatcher(std::initializer_list<SizeRef> shape) : m_shape(shape), m_strides(), m_dtype() {}
++
++  auto with_strides(std::initializer_list<SizeRef> strides) && -> TensorMatcher&& {
++    // no partial update allowed
++    RuntimeCheck(m_strides.size() == 0, "Strides already specified");
++    RuntimeCheck(m_shape.size() == strides.size(), "Strides size must match shape size");
++    m_strides = strides;
++    return std::move(*this);
++  }
++
++  template <typename... Ts>
++  auto with_dtype(DTypeRef&& dtype) && -> TensorMatcher&& {
++    m_init_dtype();
++    m_dtype.rebind(*dtype);
++    m_dtype->set_options<Ts...>();
++    return std::move(*this);
++  }
++
++  template <typename... Ts>
++  auto with_dtype() && -> TensorMatcher&& {
++    static_assert(sizeof...(Ts) > 0, "At least one dtype option must be specified");
++    m_init_dtype();
++    m_dtype->set_options<Ts...>();
++    return std::move(*this);
++  }
++
++  template <DLDeviceType... Codes>
++  auto with_device(DeviceRef&& device) && -> TensorMatcher&& {
++    m_init_device();
++    m_device.rebind(*device);
++    m_device->set_options<Codes...>();
++    return std::move(*this);
++  }
++
++  template <DLDeviceType... Codes>
++  auto with_device() && -> TensorMatcher&& {
++    static_assert(sizeof...(Codes) > 0, "At least one device option must be specified");
++    m_init_device();
++    m_device->set_options<Codes...>();
++    return std::move(*this);
++  }
++
++  // once we start verification, we cannot modify anymore
++  auto verify(tvm::ffi::TensorView view, DebugInfo info = {}) const&& -> const TensorMatcher&& {
++    try {
++      m_verify_impl(view);
++    } catch (PanicError& e) {
++      auto oss = std::ostringstream{};
++      oss << "Tensor match failed for ";
++      s_print_tensor(oss, view);
++      oss << " at " << info.file_name() << ":" << info.line() << "\n- Root cause: " << e.root_cause();
++      throw PanicError(std::move(oss).str());
++    }
++    return std::move(*this);
++  }
++
++private:
++  static auto s_print_tensor(std::ostringstream& oss, tvm::ffi::TensorView view) -> void {
++    oss << "Tensor<";
++    int64_t dim = 0;
++    for (const auto& size : view.shape()) {
++      if (dim++ > 0) oss << ", ";
++      oss << size;
++    }
++    oss << ">[strides=<";
++    dim = 0;
++    for (const auto& stride : view.strides()) {
++      if (dim++ > 0) {
++        oss << ", ";
++      }
++      oss << stride;
++    }
++    oss << ">, dtype=" << view.dtype();
++    oss << ", device=" << details::PrintableDevice{view.device()} << "]";
++  }
++
++  auto m_verify_impl(tvm::ffi::TensorView view) const -> void {
++    const auto dim = static_cast<std::size_t>(view.dim());
++    RuntimeCheck(dim == m_shape.size(), "Tensor dimension mismatch: expected ", m_shape.size(), " but got ", dim);
++    for (const auto i : irange(dim)) {
++      m_shape[i]->verify(view.size(i), "shape", i);
++    }
++    if (m_has_strides()) {
++      for (const auto i : irange(dim)) {
++        if (view.size(i) != 1 || !m_strides[i]->has_value()) {
++          // skip stride check for size 1 dimension
++          m_strides[i]->verify(view.stride(i), "stride", i);
++        }
++      }
++    } else {
++      RuntimeCheck(view.is_contiguous(), "Tensor is not contiguous as expected");
++    }
++    // since we may double verify, we will force to check
++    m_dtype->verify(view.dtype());
++    m_device->verify(view.device());
++  }
++
++  auto m_init_dtype() -> void {
++    RuntimeCheck(!m_has_dtype, "DType already specified");
++    m_has_dtype = true;
++  }
++
++  auto m_init_device() -> void {
++    RuntimeCheck(!m_has_device, "Device already specified");
++    m_has_device = true;
++  }
++
++  auto m_has_strides() const -> bool {
++    return !m_strides.empty();
++  }
++
++  std::span<const SizeRef> m_shape;
++  std::span<const SizeRef> m_strides;
++  DTypeRef m_dtype;
++  DeviceRef m_device;
++  bool m_has_dtype = false;
++  bool m_has_device = false;
++};
++
++}  // namespace host
+diff --git a/python/sglang/jit_kernel/include/sgl_kernel/tile.cuh b/python/sglang/jit_kernel/include/sgl_kernel/tile.cuh
+new file mode 100644
+index 0000000000..3e0bec375c
+--- /dev/null
++++ b/python/sglang/jit_kernel/include/sgl_kernel/tile.cuh
+@@ -0,0 +1,36 @@
++#pragma once
++#include <sgl_kernel/utils.cuh>
++
++#include <cstdint>
++
++namespace device::tile {
++
++template <typename T>
++struct Memory {
++public:
++  SGL_DEVICE constexpr Memory(uint32_t tid, uint32_t tsize) : tid(tid), tsize(tsize) {}
++  SGL_DEVICE static constexpr Memory thread() {
++    return Memory{0, 1};
++  }
++  SGL_DEVICE static Memory warp(int warp_threads = kWarpThreads) {
++    return Memory{threadIdx.x % warp_threads, warp_threads};
++  }
++  SGL_DEVICE static Memory cta(int cta_threads = blockDim.x) {
++    return Memory{threadIdx.x, cta_threads};
++  }
++  SGL_DEVICE T load(const void* ptr, int64_t offset = 0) const {
++    return static_cast<const T*>(ptr)[tid + offset * tsize];
++  }
++  SGL_DEVICE void store(void* ptr, T val, int64_t offset = 0) const {
++    static_cast<T*>(ptr)[tid + offset * tsize] = val;
++  }
++  SGL_DEVICE bool in_bound(int64_t element_count, int64_t offset = 0) const {
++    return tid + offset * tsize < element_count;
++  }
++
++private:
++  uint32_t tid;
++  uint32_t tsize;
++};
++
++}  // namespace device::tile
+diff --git a/python/sglang/jit_kernel/include/sgl_kernel/type.cuh b/python/sglang/jit_kernel/include/sgl_kernel/type.cuh
+new file mode 100644
+index 0000000000..ff31c5ff3f
+--- /dev/null
++++ b/python/sglang/jit_kernel/include/sgl_kernel/type.cuh
+@@ -0,0 +1,74 @@
++#pragma once
++#include <sgl_kernel/utils.cuh>
++
++template <typename T>
++struct dtype_trait {};
++
++#define SGL_REGISTER_DTYPE_TRAIT(TYPE, PACK2, ...)  \
++  template <>                                       \
++  struct dtype_trait<TYPE> {                        \
++    using self_t = TYPE;                            \
++    using packed_t = PACK2;                         \
++    template <typename S>                           \
++    SGL_DEVICE static self_t from(const S& value) { \
++      return static_cast<TYPE>(value);              \
++    }                                               \
++    __VA_ARGS__                                     \
++  }
++
++#define SGL_REGISTER_TYPE_END static_assert(true)
++
++#define SGL_REGISTER_FROM_FUNCTION(FROM, FN)     \
++  SGL_DEVICE static self_t from(const FROM& x) { \
++    return FN(x);                                \
++  }                                              \
++  static_assert(true)
++
++#define SGL_REGISTER_UNARY_FUNCTION(NAME, FN)      \
++  SGL_DEVICE static self_t NAME(const self_t& x) { \
++    return FN(x);                                  \
++  }                                                \
++  static_assert(true)
++
++#define SGL_REGISTER_BINARY_FUNCTION(NAME, FN)                      \
++  SGL_DEVICE static self_t NAME(const self_t& x, const self_t& y) { \
++    return FN(x, y);                                                \
++  }                                                                 \
++  static_assert(true)
++
++SGL_REGISTER_DTYPE_TRAIT(fp32_t, fp32x2_t, SGL_REGISTER_TYPE_END;  //
++                         SGL_REGISTER_FROM_FUNCTION(fp16_t, __half2float);
++                         SGL_REGISTER_FROM_FUNCTION(bf16_t, __bfloat162float);
++                         SGL_REGISTER_UNARY_FUNCTION(abs, fabsf);
++                         SGL_REGISTER_UNARY_FUNCTION(sqrt, sqrtf);
++                         SGL_REGISTER_UNARY_FUNCTION(rsqrt, rsqrtf);
++                         SGL_REGISTER_BINARY_FUNCTION(max, fmaxf);
++                         SGL_REGISTER_BINARY_FUNCTION(min, fminf););
++SGL_REGISTER_DTYPE_TRAIT(fp16_t, fp16x2_t);
++SGL_REGISTER_DTYPE_TRAIT(bf16_t, bf16x2_t);
++
++/// TODO: Add ROCM implementation
++SGL_REGISTER_DTYPE_TRAIT(fp32x2_t, fp32x4_t, SGL_REGISTER_TYPE_END;
++                         SGL_REGISTER_FROM_FUNCTION(fp16x2_t, __half22float2);
++                         SGL_REGISTER_FROM_FUNCTION(bf16x2_t, __bfloat1622float2););
++
++SGL_REGISTER_DTYPE_TRAIT(fp16x2_t, void, SGL_REGISTER_TYPE_END;
++                         SGL_REGISTER_FROM_FUNCTION(fp32x2_t, __float22half2_rn););
++
++SGL_REGISTER_DTYPE_TRAIT(bf16x2_t, void, SGL_REGISTER_TYPE_END;
++                         SGL_REGISTER_FROM_FUNCTION(fp32x2_t, __float22bfloat162_rn););
++
++#undef SGL_REGISTER_DTYPE_TRAIT
++#undef SGL_REGISTER_FROM_FUNCTION
++
++template <typename T>
++using packed_t = typename dtype_trait<T>::packed_t;
++
++namespace device {
++
++template <typename To, typename From>
++SGL_DEVICE To cast(const From& value) {
++  return dtype_trait<To>::from(value);
++}
++
++}  // namespace device
+diff --git a/python/sglang/jit_kernel/include/sgl_kernel/utils.cuh b/python/sglang/jit_kernel/include/sgl_kernel/utils.cuh
+new file mode 100644
+index 0000000000..ac03acc950
+--- /dev/null
++++ b/python/sglang/jit_kernel/include/sgl_kernel/utils.cuh
+@@ -0,0 +1,150 @@
++#pragma once
++
++#include <sgl_kernel/utils.h>
++
++#include <dlpack/dlpack.h>
++#include <tvm/ffi/extra/c_env_api.h>
++
++#include <concepts>
++#include <cstddef>
++#include <cuda_bf16.h>
++#include <cuda_fp16.h>
++#include <cuda_fp8.h>
++#include <cuda_runtime.h>
++
++#ifndef USE_ROCM
++using fp32_t = float;
++using fp16_t = __half;
++using bf16_t = __nv_bfloat16;
++using fp8_e4m3_t = __nv_fp8_e4m3;
++using fp8_e5m2_t = __nv_fp8_e5m2;
++
++using fp32x2_t = float2;
++using fp16x2_t = __half2;
++using bf16x2_t = __nv_bfloat162;
++using fp8x2_e4m3_t = __nv_fp8x2_e4m3;
++using fp8x2_e5m2_t = __nv_fp8x2_e5m2;
++
++using fp32x4_t = float4;
++#endif
++
++namespace device {
++
++#define SGL_DEVICE __forceinline__ __device__
++
++inline constexpr auto kWarpThreads = 32u;
++inline constexpr auto kFullMask = 0xffffffffu;
++
++template <bool kUsePDL>
++SGL_DEVICE void PDLWaitPrimary() {
++#ifndef USE_ROCM
++  if constexpr (kUsePDL) {
++    asm volatile("griddepcontrol.wait;" ::: "memory");
++  }
++#endif
++}
++
++template <bool kUsePDL>
++SGL_DEVICE void PDLTriggerSecondary() {
++#ifndef USE_ROCM
++  if constexpr (kUsePDL) {
++    asm volatile("griddepcontrol.launch_dependents;" :::);
++  }
++#endif
++}
++
++namespace pointer {
++
++// we only allow void * pointer arithmetic for safety
++
++template <typename T = char, std::integral... U>
++SGL_DEVICE auto offset(void* ptr, U... offset) -> void* {
++  return static_cast<T*>(ptr) + (... + offset);
++}
++
++template <typename T = char, std::integral... U>
++SGL_DEVICE auto offset(const void* ptr, U... offset) -> const void* {
++  return static_cast<const T*>(ptr) + (... + offset);
++}
++
++}  // namespace pointer
++
++}  // namespace device
++
++namespace host {
++
++inline void RuntimeDeviceCheck(::cudaError_t error, DebugInfo location = {}) {
++  if (error != ::cudaSuccess) {
++    [[unlikely]];
++    ::host::panic(location, "CUDA error: ", ::cudaGetErrorString(error));
++  }
++}
++
++inline void RuntimeDeviceCheck(DebugInfo location = {}) {
++  return RuntimeDeviceCheck(::cudaGetLastError(), location);
++}
++
++struct LaunchKernel {
++public:
++  explicit LaunchKernel(
++      dim3 grid_dim,
++      dim3 block_dim,
++      DLDevice device,
++      std::size_t dynamic_shared_mem_bytes = 0,
++      DebugInfo location = {}) noexcept
++      : m_config(s_make_config(grid_dim, block_dim, resolve_device(device), dynamic_shared_mem_bytes)),
++        m_location(location) {}
++
++  explicit LaunchKernel(
++      dim3 grid_dim,
++      dim3 block_dim,
++      cudaStream_t stream,
++      std::size_t dynamic_shared_mem_bytes = 0,
++      DebugInfo location = {}) noexcept
++      : m_config(s_make_config(grid_dim, block_dim, stream, dynamic_shared_mem_bytes)), m_location(location) {}
++
++  LaunchKernel(const LaunchKernel&) = delete;
++  LaunchKernel& operator=(const LaunchKernel&) = delete;
++
++  static auto resolve_device(DLDevice device) -> cudaStream_t {
++    return static_cast<cudaStream_t>(::TVMFFIEnvGetStream(device.device_type, device.device_id));
++  }
++
++  auto enable_pdl(bool enabled = true) -> LaunchKernel& {
++    if (enabled) {
++      m_attrs[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
++      m_attrs[0].val.programmaticStreamSerializationAllowed = true;
++      m_config.numAttrs = 1;
++      m_config.attrs = m_attrs;
++    } else {
++      m_config.numAttrs = 0;
++    }
++    return *this;
++  }
++
++  template <typename T, typename... Args>
++  auto operator()(T&& kernel, Args&&... args) const -> void {
++    RuntimeDeviceCheck(::cudaLaunchKernelEx(&m_config, kernel, std::forward<Args>(args)...), m_location);
++  }
++
++private:
++  static auto s_make_config(  // Make a config for kernel launch
++      dim3 grid_dim,
++      dim3 block_dim,
++      cudaStream_t stream,
++      std::size_t smem) -> cudaLaunchConfig_t {
++    auto config = ::cudaLaunchConfig_t{};
++    config.gridDim = grid_dim;
++    config.blockDim = block_dim;
++    config.dynamicSmemBytes = smem;
++    config.stream = stream;
++    config.numAttrs = 0;
++    return config;
++  }
++
++  cudaLaunchConfig_t m_config;
++  const DebugInfo m_location;
++  cudaLaunchAttribute m_attrs[1];
++};
++
++}  // namespace host
+diff --git a/python/sglang/jit_kernel/include/sgl_kernel/utils.h b/python/sglang/jit_kernel/include/sgl_kernel/utils.h
+new file mode 100644
+index 0000000000..1997bcb142
+--- /dev/null
++++ b/python/sglang/jit_kernel/include/sgl_kernel/utils.h
+@@ -0,0 +1,158 @@
++#pragma once
++
++// ref: https://forums.developer.nvidia.com/t/c-20s-source-location-compilation-error-when-using-nvcc-12-1/258026/3
++#ifdef __CUDACC__
++#include <cuda.h>
++#if CUDA_VERSION <= 12010
++
++#pragma push_macro("__cpp_consteval")
++#pragma push_macro("_NODISCARD")
++#pragma push_macro("__builtin_LINE")
++
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wbuiltin-macro-redefined"
++#define __cpp_consteval 201811L
++#pragma clang diagnostic pop
++
++#ifdef _NODISCARD
++#undef _NODISCARD
++#define _NODISCARD
++#endif
++
++#define consteval constexpr
++
++#include "source_location.h"
++
++#undef consteval
++#pragma pop_macro("__cpp_consteval")
++#pragma pop_macro("_NODISCARD")
++#else  // __CUDACC__ && CUDA_VERSION > 12010
++#include "source_location.h"
++#endif
++#else  // no __CUDACC__
++#include "source_location.h"
++#endif
++
++#include <dlpack/dlpack.h>
++
++#include <concepts>
++#include <cstddef>
++#include <ostream>
++#include <ranges>
++#include <sstream>
++#include <utility>
++
++namespace host {
++
++template <typename>
++inline constexpr bool dependent_false_v = false;
++
++struct DebugInfo : public source_location_t {
++  DebugInfo(source_location_t loc = source_location_t::current()) : source_location_t(loc) {}
++};
++
++struct PanicError : public std::runtime_error {
++public:
++  explicit PanicError(std::string msg) : runtime_error(msg), m_message(std::move(msg)) {}
++  auto root_cause() const -> std::string_view {
++    const auto str = std::string_view{m_message};
++    const auto pos = str.find(": ");
++    return pos == std::string_view::npos ? str : str.substr(pos + 2);
++  }
++
++private:
++  std::string m_message;
++};
++
++template <typename... Args>
++[[noreturn]]
++inline auto panic(DebugInfo location, Args&&... args) -> void {
++  std::ostringstream os;
++  os << "Runtime check failed at " << location.file_name() << ":" << location.line();
++  if constexpr (sizeof...(args) > 0) {
++    os << ": ";
++    (os << ... << std::forward<Args>(args));
++  } else {
++    os << " in " << location.function_name();
++  }
++  throw PanicError(std::move(os).str());
++}
++
++template <typename... Args>
++struct RuntimeCheck {
++  template <typename Cond>
++  explicit RuntimeCheck(Cond&& condition, Args&&... args, DebugInfo location = {}) {
++    if (condition) return;
++    [[unlikely]] ::host::panic(location, std::forward<Args>(args)...);
++  }
++  template <typename Cond>
++  explicit RuntimeCheck(DebugInfo location, Cond&& condition, Args&&... args) {
++    if (condition) return;
++    [[unlikely]] ::host::panic(location, std::forward<Args>(args)...);
++  }
++};
++
++template <typename... Args>
++struct Panic {
++  explicit Panic(Args&&... args, DebugInfo location = {}) {
++    ::host::panic(location, std::forward<Args>(args)...);
++  }
++  explicit Panic(DebugInfo location, Args&&... args) {
++    ::host::panic(location, std::forward<Args>(args)...);
++  }
++  [[noreturn]] ~Panic() {
++    std::terminate();
++  }
++};
++
++template <typename Cond, typename... Args>
++explicit RuntimeCheck(Cond&&, Args&&...) -> RuntimeCheck<Args...>;
++
++template <typename Cond, typename... Args>
++explicit RuntimeCheck(DebugInfo, Cond&&, Args&&...) -> RuntimeCheck<Args...>;
++
++template <typename... Args>
++explicit Panic(Args&&...) -> Panic<Args...>;
++
++template <typename... Args>
++explicit Panic(DebugInfo, Args&&...) -> Panic<Args...>;
++
++namespace pointer {
++
++// we only allow void * pointer arithmetic for safety
++
++template <typename T = char, std::integral... U>
++inline auto offset(void* ptr, U... offset) -> void* {
++  return static_cast<T*>(ptr) + (... + offset);
++}
++
++template <typename T = char, std::integral... U>
++inline auto offset(const void* ptr, U... offset) -> const void* {
++  return static_cast<const T*>(ptr) + (... + offset);
++}
++
++}  // namespace pointer
++
++template <std::integral T, std::integral U>
++inline constexpr auto div_ceil(T a, U b) {
++  return (a + b - 1) / b;
++}
++
++inline auto dtype_bytes(DLDataType dtype) -> std::size_t {
++  return static_cast<std::size_t>(dtype.bits / 8);
++}
++
++namespace stdr = std::ranges;
++namespace stdv = stdr::views;
++
++template <std::integral T>
++inline auto irange(T end) {
++  return stdv::iota(static_cast<T>(0), end);
++}
++
++template <std::integral T>
++inline auto irange(T start, T end) {
++  return stdv::iota(start, end);
++}
++
++}  // namespace host
+diff --git a/python/sglang/jit_kernel/include/sgl_kernel/vec.cuh b/python/sglang/jit_kernel/include/sgl_kernel/vec.cuh
+new file mode 100644
+index 0000000000..743adf37f5
+--- /dev/null
++++ b/python/sglang/jit_kernel/include/sgl_kernel/vec.cuh
+@@ -0,0 +1,88 @@
++#pragma once
++#include <sgl_kernel/utils.cuh>
++
++#include <cstddef>
++#include <cstdint>
++
++namespace device {
++
++namespace details {
++
++template <std::size_t N>
++struct uint_trait {};
++
++template <>
++struct uint_trait<1> {
++  using type = uint8_t;
++};
++
++template <>
++struct uint_trait<2> {
++  using type = uint16_t;
++};
++
++template <>
++struct uint_trait<4> {
++  using type = uint32_t;
++};
++
++template <>
++struct uint_trait<8> {
++  using type = uint64_t;
++};
++
++template <typename T>
++using sized_int = typename uint_trait<sizeof(T)>::type;
++
++}  // namespace details
++
++template <typename T, std::size_t N>
++struct alignas(sizeof(T) * N) AlignedStorage {
++  T data[N];
++};
++
++template <typename T, std::size_t N>
++struct AlignedVector {
++private:
++  /// NOTE: 1. must be pow of two 2. 16 * 8 = 128 byte, which is the max vector size supported by most devices
++  static_assert((N > 0 && (N & (N - 1)) == 0) && sizeof(T) * N <= 32, "CUDA only support at most 256B vector op");
++  using element_t = typename details::sized_int<T>;
++  using storage_t = AlignedStorage<element_t, N>;
++
++public:
++  template <typename U>
++  SGL_DEVICE void load(const U* ptr, std::size_t offset = 0) {
++    static_assert(std::is_same_v<U, T> || std::is_same_v<U, void>);
++    m_storage = reinterpret_cast<const storage_t*>(ptr)[offset];
++  }
++  template <typename U>
++  SGL_DEVICE void store(U* ptr, std::size_t offset = 0) const {
++    static_assert(std::is_same_v<U, T> || std::is_same_v<U, void>);
++    reinterpret_cast<storage_t*>(ptr)[offset] = m_storage;
++  }
++  SGL_DEVICE void fill(T value) {
++    const auto store_value = *reinterpret_cast<element_t*>(&value);
++#pragma unroll
++    for (std::size_t i = 0; i < N; ++i) {
++      m_storage.data[i] = store_value;
++    }
++  }
++
++  SGL_DEVICE auto operator[](std::size_t idx) -> T& {
++    return reinterpret_cast<T*>(&m_storage)[idx];
++  }
++  SGL_DEVICE auto operator[](std::size_t idx) const -> T {
++    return reinterpret_cast<const T*>(&m_storage)[idx];
++  }
++  SGL_DEVICE auto data() -> T* {
++    return reinterpret_cast<T*>(&m_storage);
++  }
++  SGL_DEVICE auto data() const -> const T* {
++    return reinterpret_cast<const T*>(&m_storage);
++  }
++
++private:
++  storage_t m_storage;
++};
++
++}  // namespace device
+diff --git a/python/sglang/jit_kernel/include/sgl_kernel/warp.cuh b/python/sglang/jit_kernel/include/sgl_kernel/warp.cuh
+new file mode 100644
+index 0000000000..d69526e97f
+--- /dev/null
++++ b/python/sglang/jit_kernel/include/sgl_kernel/warp.cuh
+@@ -0,0 +1,25 @@
++#pragma once
++#include <sgl_kernel/math.cuh>
++
++// Some warp primitives
++namespace device::warp {
++
++static constexpr uint32_t kFullMask = 0xffffffffu;
++
++template <typename T>
++SGL_DEVICE T reduce_sum(T value, uint32_t active_mask = kFullMask) {
++#pragma unroll
++  for (int mask = 16; mask > 0; mask >>= 1)
++    value = value + __shfl_xor_sync(active_mask, value, mask, 32);
++  return value;
++}
++
++template <typename T>
++SGL_DEVICE T reduce_max(T value, uint32_t active_mask = kFullMask) {
++#pragma unroll
++  for (int mask = 16; mask > 0; mask >>= 1)
++    value = math::max(value, __shfl_xor_sync(active_mask, value, mask, 32));
++  return value;
++}
++
++}  // namespace device::warp
+diff --git a/python/sglang/jit_kernel/mxfp4.py b/python/sglang/jit_kernel/mxfp4.py
+new file mode 100644
+index 0000000000..d1a7fca69c
+--- /dev/null
++++ b/python/sglang/jit_kernel/mxfp4.py
+@@ -0,0 +1,104 @@
++"""JIT kernel wrappers for MXFP4 paged quantization and dequantization."""
++
++from __future__ import annotations
++
++from typing import TYPE_CHECKING
++
++import torch
++
++from sglang.jit_kernel.utils import cache_once, load_jit
++
++if TYPE_CHECKING:
++    from tvm_ffi.module import Module
++
++
++@cache_once
++def _jit_mxfp4_dequant_module() -> Module:
++    return load_jit(
++        "mxfp4_dequant",
++        cuda_files=["quantization/mxfp4_dequant.cuh"],
++        cuda_wrappers=[
++            ("quantize_4w_i32", "mxfp4_quantize_and_store_paged<4, false>"),
++            ("quantize_4w_i64", "mxfp4_quantize_and_store_paged<4, true>"),
++            ("quantize_8w_i32", "mxfp4_quantize_and_store_paged<8, false>"),
++            ("quantize_8w_i64", "mxfp4_quantize_and_store_paged<8, true>"),
++            ("quantize_16w_i32", "mxfp4_quantize_and_store_paged<16, false>"),
++            ("quantize_16w_i64", "mxfp4_quantize_and_store_paged<16, true>"),
++            ("dequantize_4w", "mxfp4_dequantize_paged<4>"),
++            ("dequantize_8w", "mxfp4_dequantize_paged<8>"),
++            ("dequantize_16w", "mxfp4_dequantize_paged<16>"),
++            ("dequantize_32w", "mxfp4_dequantize_paged<32>"),
++            ("dequantize_dedup_4w", "mxfp4_dequantize_paged_dedup<4>"),
++            ("dequantize_dedup_8w", "mxfp4_dequantize_paged_dedup<8>"),
++            (
++                "dequantize_dedup_latent_4w",
++                "mxfp4_dequantize_paged_dedup<4, false>",
++            ),
++        ],
++    )
++
++
++def mxfp4_quantize_and_store_paged(
++    data: torch.Tensor,
++    tail: torch.Tensor,
++    locations: torch.Tensor,
++    data_output: torch.Tensor,
++    scale_output: torch.Tensor,
++    tail_output: torch.Tensor,
++    warps_per_block: int = 4,
++) -> None:
++    """Quantize input tensors to MXFP4 and store them into paged KV cache."""
++    module = _jit_mxfp4_dequant_module()
++    location_kind = "i64" if locations.dtype == torch.int64 else "i32"
++    getattr(module, f"quantize_{warps_per_block}w_{location_kind}")(
++        data, tail, locations, data_output, scale_output, tail_output
++    )
++
++
++def mxfp4_dequantize_paged(
++    data: torch.Tensor,
++    scales: torch.Tensor,
++    tail: torch.Tensor,
++    locations: torch.Tensor,
++    output: torch.Tensor,
++    compact_page_table: torch.Tensor,
++    warps_per_block: int = 4,
++) -> None:
++    """Dequantize MXFP4 paged KV cache into the output tensor."""
++    module = _jit_mxfp4_dequant_module()
++    getattr(module, f"dequantize_{warps_per_block}w")(
++        data, scales, tail, locations, output, compact_page_table
++    )
++
++
++def mxfp4_dequantize_paged_dedup(
++    data: torch.Tensor,
++    scales: torch.Tensor,
++    tail: torch.Tensor,
++    locations: torch.Tensor,
++    output: torch.Tensor,
++    page_table: torch.Tensor,
++    claimed: torch.Tensor,
++    warps_per_block: int = 8,
++) -> None:
++    """Dequantize MXFP4 paged KV cache with page deduplication."""
++    module = _jit_mxfp4_dequant_module()
++    getattr(module, f"dequantize_dedup_{warps_per_block}w")(
++        data, scales, tail, locations, output, page_table, claimed
++    )
++
++
++def mxfp4_dequantize_paged_dedup_latent(
++    data: torch.Tensor,
++    scales: torch.Tensor,
++    tail: torch.Tensor,
++    locations: torch.Tensor,
++    output: torch.Tensor,
++    page_table: torch.Tensor,
++    claimed: torch.Tensor,
++) -> None:
++    """Dequantize MXFP4 paged latent KV cache with page deduplication."""
++    module = _jit_mxfp4_dequant_module()
++    module.dequantize_dedup_latent_4w(
++        data, scales, tail, locations, output, page_table, claimed
++    )
+diff --git a/python/sglang/jit_kernel/utils.py b/python/sglang/jit_kernel/utils.py
+new file mode 100644
+index 0000000000..c5b68e0bd1
+--- /dev/null
++++ b/python/sglang/jit_kernel/utils.py
+@@ -0,0 +1,179 @@
++"""Helpers for building and loading JIT C++/CUDA kernel modules."""
++
++from __future__ import annotations
++
++import functools
++import pathlib
++from typing import TYPE_CHECKING, Any, Callable, List, Tuple, TypeAlias, TypeVar, Union
++
++import torch
++
++if TYPE_CHECKING:
++    from tvm_ffi import Module
++
++
++F = TypeVar("F", bound=Callable[..., Any])
++
++
++def cache_once(fn: F) -> F:
++    """
++    NOTE: `functools.lru_cache` is not compatible with `torch.compile`
++    So we manually implement a simple cache_once decorator to replace it.
++    """
++    result_map = {}
++
++    @functools.wraps(fn)
++    def wrapper(*args, **kwargs):
++        key = (args, tuple(sorted(kwargs.items(), key=lambda x: x[0])))
++        if key not in result_map:
++            result_map[key] = fn(*args, **kwargs)
++        return result_map[key]
++
++    return wrapper  # type: ignore
++
++
++def _make_wrapper(tup: Tuple[str, str]) -> str:
++    export_name, kernel_name = tup
++    return f"TVM_FFI_DLL_EXPORT_TYPED_FUNC({export_name}, ({kernel_name}));"
++
++
++@cache_once
++def _resolve_kernel_path() -> pathlib.Path:
++    cur_dir = pathlib.Path(__file__).parent.resolve()
++
++    # first, try this directory structure
++    def _environment_install():
++        candidate = cur_dir.resolve()
++        if (candidate / "include").exists() and (candidate / "csrc").exists():
++            return candidate
++        return None
++
++    def _package_install():
++        # TODO: support find path by package
++        return None
++
++    path = _environment_install() or _package_install()
++    if path is None:
++        raise RuntimeError("Cannot find sgl-kernel/jit path")
++    return path
++
++
++KERNEL_PATH = _resolve_kernel_path()
++DEFAULT_INCLUDE = [str(KERNEL_PATH / "include")]
++DEFAULT_CFLAGS = ["-std=c++20", "-O3"]
++DEFAULT_CUDA_CFLAGS = ["-std=c++20", "-O3", "--expt-relaxed-constexpr"]
++DEFAULT_LDFLAGS = []
++CPP_TEMPLATE_TYPE: TypeAlias = Union[int, float, bool, torch.dtype]
++
++
++class CPPArgList(list[str]):
++    """A list of C++ argument expressions rendered as a comma-separated string."""
++
++    def __str__(self) -> str:
++        return ", ".join(self)
++
++
++CPP_DTYPE_MAP = {
++    torch.float: "fp32_t",
++    torch.float16: "fp16_t",
++    torch.bfloat16: "bf16_t",
++}
++
++
++def make_cpp_args(*args: CPP_TEMPLATE_TYPE) -> CPPArgList:
++    """Convert Python values into the literals used in C++ template arguments."""
++
++    def _convert(arg: CPP_TEMPLATE_TYPE) -> str:
++        if isinstance(arg, bool):
++            return "true" if arg else "false"
++        if isinstance(arg, (int, float)):
++            return str(arg)
++        if isinstance(arg, torch.dtype):
++            return CPP_DTYPE_MAP[arg]
++        raise TypeError(f"Unsupported argument type for cpp template: {type(arg)}")
++
++    return CPPArgList(_convert(arg) for arg in args)
++
++
++def load_jit(
++    *args: str,
++    cpp_files: List[str] | None = None,
++    cuda_files: List[str] | None = None,
++    cpp_wrappers: List[Tuple[str, str]] | None = None,
++    cuda_wrappers: List[Tuple[str, str]] | None = None,
++    extra_cflags: List[str] | None = None,
++    extra_cuda_cflags: List[str] | None = None,
++    extra_ldflags: List[str] | None = None,
++    extra_include_paths: List[str] | None = None,
++    build_directory: str | None = None,
++) -> Module:
++    """
++    Loading a JIT module from C++/CUDA source files.
++    We define a wrapper as a tuple of (export_name, kernel_name),
++    where `export_name` is the name used to called from Python,
++    and `kernel_name` is the name of the kernel class in C++/CUDA source.
++
++    :param args: Unique marker of the JIT module. Must be distinct for different kernels.
++    :type args: str
++    :param cpp_files: A list of C++ source files.
++    :type cpp_files: List[str] | None
++    :param cuda_files: A list of CUDA source files.
++    :type cuda_files: List[str] | None
++    :param cpp_wrappers: A list of C++ wrappers, defining the export name and kernel name.
++    :type cpp_wrappers: List[Tuple[str, str]] | None
++    :param cuda_wrappers: A list of CUDA wrappers, defining the export name and kernel name.
++    :type cuda_wrappers: List[Tuple[str, str]] | None
++    :param extra_cflags: Extra C++ compiler flags.
++    :type extra_cflags: List[str] | None
++    :param extra_cuda_cflags: Extra CUDA compiler flags.
++    :type extra_cuda_cflags: List[str] | None
++    :param extra_ldflags: Extra linker flags.
++    :type extra_ldflags: List[str] | None
++    :param extra_include_paths: Extra include paths.
++    :type extra_include_paths: List[str] | None
++    :param build_directory: The build directory for JIT compilation.
++    :type build_directory: str | None
++    :return: A just-in-time(JIT) compiled module.
++    :rtype: Module
++    """
++
++    from tvm_ffi.cpp import load_inline
++
++    cpp_files = cpp_files or []
++    cuda_files = cuda_files or []
++    cpp_wrappers = cpp_wrappers or []
++    cuda_wrappers = cuda_wrappers or []
++    extra_cflags = extra_cflags or []
++    extra_cuda_cflags = extra_cuda_cflags or []
++    extra_ldflags = extra_ldflags or []
++    extra_include_paths = extra_include_paths or []
++
++    # include cpp files
++    cpp_paths = [(KERNEL_PATH / "csrc" / f).resolve() for f in cpp_files]
++    cpp_sources = [f'#include "{path}"' for path in cpp_paths]
++    cpp_sources += [_make_wrapper(tup) for tup in cpp_wrappers]
++
++    # include cuda files
++    cuda_paths = [(KERNEL_PATH / "csrc" / f).resolve() for f in cuda_files]
++    cuda_sources = [f'#include "{path}"' for path in cuda_paths]
++    cuda_sources += [_make_wrapper(tup) for tup in cuda_wrappers]
++
++    return load_inline(
++        "sgl_kernel_jit_" + "_".join(str(arg) for arg in args),
++        cpp_sources=cpp_sources,
++        cuda_sources=cuda_sources,
++        extra_cflags=DEFAULT_CFLAGS + extra_cflags,
++        extra_cuda_cflags=DEFAULT_CUDA_CFLAGS + extra_cuda_cflags,
++        extra_ldflags=DEFAULT_LDFLAGS + extra_ldflags,
++        extra_include_paths=DEFAULT_INCLUDE + extra_include_paths,
++        build_directory=build_directory,
++    )
++
++
++@cache_once
++def is_arch_support_pdl() -> bool:
++    """Return whether the current CUDA device supports programmatic dependent launch."""
++    import torch
++
++    device = torch.cuda.current_device()
++    return torch.cuda.get_device_capability(device)[0] >= 9
+diff --git a/python/sglang/kernels/README.md b/python/sglang/kernels/README.md
+index 598d1ddaae..fbf328b263 100644
+--- a/python/sglang/kernels/README.md
++++ b/python/sglang/kernels/README.md
+@@ -29,7 +29,7 @@ Operator groups (all populated): `activation`, `attention`, `communication`,
+ `kvcache`, `layernorm`, `lplb`, `mamba`, `memory`, `moe`, `quantization`,
+ `sampling`, `speculative`.
+ 
+-As of the RFC #29630 finale (#32072) the legacy `sglang.jit_kernel` package has
++As of the RFC #29630 finale (#32072) the legacy `sglang.kernels.jit` package has
+ been **removed**: its shared build/runtime infra moved to `sglang.kernels.jit`
+ and each JIT-backed operator into its group as
+ `sglang.kernels.ops.<group>._jit_<op>`. Tests and benchmarks live under

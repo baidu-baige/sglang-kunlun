@@ -1,3 +1,5 @@
+# Copyright 2026 Baidu, Inc.
+# Licensed under the Apache License, Version 2.0.
 """Kunlun-specific KV pool subclasses.
 
 These subclasses override methods that would otherwise need REPLACE hooks,
@@ -27,6 +29,7 @@ class KunlunMHATokenToKVPool(MHATokenToKVPool):
     """Kunlun MHA KV pool with custom buffer creation and reshape-and-cache support."""
 
     def _create_buffers(self):
+        """Allocate the k/v buffers (page-major when k/v head widths differ)."""
         with self.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
             with (
                 torch.cuda.use_mem_pool(self.custom_mem_pool)
@@ -250,49 +253,123 @@ class KunlunMLATokenToKVPool(MLATokenToKVPool):
         return cache_k_nope, cache_k_rope
 
 
+_ALIGNMENT_2M = 2 * 1024 * 1024
+
+
+def _alloc_2m_aligned(total_bytes: int, dtype: torch.dtype, device: str):
+    """Allocate a tensor whose ``data_ptr()`` is 2MB-aligned.
+
+    Kunlun peermem/XDR (the PD KV transport) maps device memory at 2MB
+    granularity; the DSA latent buffers are handed to it directly, so the
+    int8 pool keeps the same alignment the fp8 path gets from its allocator.
+    """
+    element_size = torch.tensor([], dtype=dtype).element_size()
+    assert total_bytes % element_size == 0
+    aligned_bytes = (total_bytes + _ALIGNMENT_2M - 1) // _ALIGNMENT_2M * _ALIGNMENT_2M
+    flat = torch.zeros(
+        aligned_bytes + _ALIGNMENT_2M,
+        dtype=torch.uint8,
+        device=device,
+    )
+    offset = (_ALIGNMENT_2M - flat.data_ptr() % _ALIGNMENT_2M) % _ALIGNMENT_2M
+    return flat[offset:offset + total_bytes].view(dtype)
+
+
 class KunlunNSATokenToKVPool(DSATokenToKVPool):
-    """Kunlun DSA/NSA KV pool with int8 index buffer dtype."""
+    """Kunlun DSA/NSA KV pool with int8 index buffer dtype.
+
+    With ``--kv-cache-dtype int8`` the latent is stored as the mixed 656-byte
+    row ``[int8 nope(512) | fp32 per-tile scales(16B) | bf16 rope(128B)]``
+    instead of a truncated int8 copy of the fp16/bf16 latent.  The writer and
+    reader here are the only code that touch that row; a plain cast would
+    silently flatten every value into [-128, 127] and destroy the cache.
+
+    Row width is fixed in ``_create_buffers`` rather than left to the sizer:
+    upstream ``MLATokenToKVPool.__init__`` only honours
+    ``override_kv_cache_dim`` when the dtype is fp8, so an int8 pool is built
+    576 wide no matter what ``calculate_mla_kv_cache_dim`` reports.  The
+    parent-side token budget is corrected by
+    ``sitecustomize._patch_pool_cell_size`` so both sides agree on 656.
+    """
     index_k_with_scale_buffer_dtype = torch.int8
 
-    def __init__(self, *args, **kwargs):
-        """Restore the kpool-compress arguments the OOT builder drops.
+    @property
+    def mixed_int8_kv(self) -> bool:
+        """Whether the latent rows are the packed 656-byte mixed INT8 layout."""
+        return self.dtype is torch.int8
 
-        ``KVCacheConfigurator._build_oot_dsa_kv_pool`` (the path every
-        out-of-tree platform takes) passes neither ``index_kpool`` nor
-        ``index_kpool_compress`` / ``tail_extra_slots`` /
-        ``max_running_requests``, so the pool falls back to ``index_kpool=1,
-        compress=False`` while the DSA indexer -- which reads the same two
-        fields straight off ``hf_config`` -- still takes its compress path and
-        trips ``kpool_decode_update_index_cache called when kpool compress is
-        disabled``.
+    def _create_buffers(self):
+        """Allocate 2MiB-aligned DSA latent buffers; int8 uses the 656B row.
 
-        The in-tree builders pass all four from the model config, so read them
-        from the same place. This only bites the MTP draft model: the target is
-        hybrid (KDA + DSA) and its DSA pool is built by the hybrid path, which
-        does forward them.
+        Upstream ``MLATokenToKVPool.__init__`` only honours
+        ``override_kv_cache_dim`` for fp8, so an int8 pool would otherwise be
+        built 576 wide with no room for the per-tile scales.  The parent-side
+        token budget is corrected by ``sitecustomize._patch_pool_cell_size``
+        so both sides agree on 656.
         """
+        if not self.mixed_int8_kv:
+            return super()._create_buffers()
+        from sglang_kunlun.hooks.mem_cache.int8_kv import row_dim
 
-        if "index_kpool" not in kwargs:
-            from sglang.srt.configs.model_config import (
-                get_dsa_index_kpool,
-                get_dsa_index_kpool_compress,
-            )
-            from sglang.srt.server_args import get_global_server_args
+        self.kv_cache_dim = row_dim(
+            self.kv_lora_rank, self.qk_rope_head_dim)
+        shape = (self.size + self.page_size, 1, self.kv_cache_dim)
+        total_bytes = shape[0] * shape[1] * shape[2]
+        custom_mem_pool = getattr(self, "custom_mem_pool", None)
+        with self.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
+            with (
+                torch.cuda.use_mem_pool(custom_mem_pool)
+                if custom_mem_pool
+                else nullcontext()
+            ):
+                self.kv_buffer = [
+                    _alloc_2m_aligned(
+                        total_bytes, torch.int8, self.device
+                    ).reshape(shape)
+                    for _ in range(self.layer_num)
+                ]
 
-            server_args = get_global_server_args()
-            hf_config = server_args.get_model_config().hf_config
-            index_kpool = get_dsa_index_kpool(hf_config)
-            index_kpool_compress = get_dsa_index_kpool_compress(hf_config)
-            if index_kpool > 1 and index_kpool_compress:
-                max_running_requests = server_args.max_running_requests
-                assert max_running_requests is not None, (
-                    "kpool compress sizes its per-request tail buffers off "
-                    "max_running_requests; pass --max-running-requests"
-                )
-                kwargs["index_kpool"] = index_kpool
-                kwargs["index_kpool_compress"] = index_kpool_compress
-                kwargs["max_running_requests"] = max_running_requests
-                kwargs["tail_extra_slots"] = (
-                    server_args.max_speculative_num_draft_tokens or 0
-                )
-        super().__init__(*args, **kwargs)
+    def _write_mla_kv_buffer(
+        self,
+        dst_buffer: torch.Tensor,
+        loc: torch.Tensor,
+        cache_k_nope: torch.Tensor,
+        cache_k_rope: torch.Tensor,
+    ) -> None:
+        """Store one MLA write; int8 uses the fused quantise+scatter op.
+
+        Upstream funnels every ``set_mla_kv_buffer`` call through this method,
+        so one override covers the write path for decode, extend and verify.
+        """
+        if not self.mixed_int8_kv:
+            return super()._write_mla_kv_buffer(
+                dst_buffer, loc, cache_k_nope, cache_k_rope)
+        from sglang_kunlun.hooks.mem_cache import int8_kv
+
+        if dst_buffer.is_cuda and (
+            self.kv_lora_rank, self.qk_rope_head_dim, int8_kv.QUANT_BLOCK_SIZE
+        ) == (512, 64, 128):
+            store = getattr(torch.ops.xspeedgate_ops, "quantize_and_store_mla_kv", None)
+            if store is not None:
+                store(cache_k_nope, cache_k_rope, loc, dst_buffer)
+                return
+
+        n = cache_k_nope.shape[0]
+        concat = torch.cat(
+            [cache_k_nope.reshape(n, -1), cache_k_rope.reshape(n, -1)], dim=-1)
+        int8_kv.quantize_and_store(
+            concat, loc, dst_buffer, self.kv_lora_rank, self.qk_rope_head_dim)
+
+    def get_mla_kv_buffer(self, layer: RadixAttention, loc: torch.Tensor,
+                          dst_dtype: Optional[torch.dtype] = None):
+        """Read back ``(nope, rope)``; int8 dequantises the mixed row."""
+        if not self.mixed_int8_kv:
+            return super().get_mla_kv_buffer(layer, loc, dst_dtype)
+        from sglang_kunlun.hooks.mem_cache import int8_kv
+
+        buffer = self.kv_buffer[layer.layer_id - self.start_layer]
+        full = int8_kv.dequantize_row(
+            buffer[loc], self.kv_lora_rank, self.qk_rope_head_dim,
+            dst_dtype or torch.bfloat16)
+        return (full[..., :self.kv_lora_rank],
+                full[..., self.kv_lora_rank:])

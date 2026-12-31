@@ -1,3 +1,5 @@
+# Copyright 2026 Baidu, Inc.
+# Licensed under the Apache License, Version 2.0.
 """Shared host KV storage for DeepSeek V4 MLA HiCache.
 
 This feature is opt-in.  When enabled, every rank in one TP group maps the

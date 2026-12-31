@@ -1,3 +1,5 @@
+# Copyright 2026 Baidu, Inc.
+# Licensed under the Apache License, Version 2.0.
 """Kunlun runtime correctness hooks shared by scheduling and memory-cache code."""
 
 from __future__ import annotations

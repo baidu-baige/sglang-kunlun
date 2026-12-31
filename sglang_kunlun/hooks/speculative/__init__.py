@@ -1,36 +1,17 @@
+# Copyright 2026 Baidu, Inc.
+# Licensed under the Apache License, Version 2.0.
 """speculative attention"""
-import importlib
-import sglang.srt.speculative as upstream_speculative
+from . import draft_utils  # noqa: F401
+from . import multi_layer_eagle_worker_v2  # noqa: F401
+from . import mtp_draft_graph  # noqa: F401
 
-# HookRegistry resolves dotted targets through parent-module attributes.
-upstream_speculative.eagle_worker_v2 = importlib.import_module(
-    "sglang.srt.speculative.eagle_worker_v2"
-)
-# 同理，dspark_precision 挂的是 dspark_components 下的子模块，而
-# dspark_components/__init__.py 是空的，不 import 一下 pkgutil.resolve_name 找不到。
-_dspark_components = importlib.import_module(
-    "sglang.srt.speculative.dspark_components"
-)
-for _name in ("dspark_worker_v2", "dspark_draft_sampler"):
-    setattr(
-        _dspark_components,
-        _name,
-        importlib.import_module(f"sglang.srt.speculative.dspark_components.{_name}"),
+try:
+    from . import mtp_eh_norm  # noqa: F401
+
+    mtp_eh_norm.install()
+except Exception as _exc:  # pragma: no cover
+    import logging
+
+    logging.getLogger(__name__).warning(
+        "sglang-kunlun: nextn fused_eh_norm shim install failed: %s", _exc
     )
-# dflash_info_v2 同样要挂成 sglang.srt.speculative 的属性才能被解析。
-upstream_speculative.dflash_info_v2 = importlib.import_module(
-    "sglang.srt.speculative.dflash_info_v2"
-)
-# reject_sampling 挂的是 sglang.kernels 下的模块，同样先 import 让
-# pkgutil.resolve_name 能解析到。
-importlib.import_module("sglang.kernels.ops.speculative.reject_sampling")
-importlib.import_module("sglang.kernels.ops.speculative.dspark.dspark_accept")
-
-from . import dflash_info_v2  # noqa: E402,F401
-from . import draft_utils  # noqa: E402,F401
-from . import dspark_draft_backend  # noqa: E402,F401
-from . import dspark_draft_sampler  # noqa: E402,F401
-from . import dspark_precision  # noqa: E402,F401
-from . import eagle_worker_v2  # noqa: E402,F401
-from . import multi_layer_eagle_worker_v2  # noqa: E402,F401
-from . import reject_sampling  # noqa: E402,F401

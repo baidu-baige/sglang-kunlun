@@ -1,0 +1,276 @@
+Subject: [PATCH 14/21] glm53: speculative-decoding
+
+Maintain draft and verify state across PD. Check NEXTN acceptance, shared indices and alternate workers.
+
+diff --git a/python/sglang/srt/speculative/eagle_disaggregation.py b/python/sglang/srt/speculative/eagle_disaggregation.py
+index 57742557c4..8cb6c8fed3 100644
+--- a/python/sglang/srt/speculative/eagle_disaggregation.py
++++ b/python/sglang/srt/speculative/eagle_disaggregation.py
+@@ -7,6 +7,7 @@ import torch
+ from sglang.srt.managers.overlap_utils import RelayPayload
+ from sglang.srt.model_executor.forward_batch_info import CaptureHiddenMode
+ from sglang.srt.speculative.eagle_info import EagleDraftInput
++from sglang.srt.utils.common import to_device_nonblocking
+ 
+ if TYPE_CHECKING:
+     from sglang.srt.managers.overlap_utils import FutureMap
+@@ -24,39 +25,47 @@ def build_eagle_disagg_draft_input(
+     if server_args.enable_multi_layer_eagle:
+         num_states *= server_args.speculative_num_steps
+ 
+-    topk_p = torch.stack(
+-        [
+-            torch.as_tensor(
+-                req.output_topk_p[:num_states],
+-                device=batch.device,
+-                dtype=torch.float32,
+-            )
+-            for req in batch.reqs
+-        ],
+-        dim=0,
++    # Stack on the host and copy once without blocking: per-request
++    # pageable H2D copies would each synchronize the scheduler stream.
++    topk_p = to_device_nonblocking(
++        torch.stack(
++            [
++                torch.as_tensor(req.output_topk_p[:num_states], dtype=torch.float32)
++                for req in batch.reqs
++            ],
++            dim=0,
++        ),
++        torch.float32,
++        batch.device,
+     )
+-    topk_index = torch.stack(
+-        [
+-            torch.as_tensor(
+-                req.output_topk_index[:num_states],
+-                device=batch.device,
+-                dtype=torch.int64,
+-            )
+-            for req in batch.reqs
+-        ],
+-        dim=0,
++    topk_index = to_device_nonblocking(
++        torch.stack(
++            [
++                torch.as_tensor(req.output_topk_index[:num_states], dtype=torch.int64)
++                for req in batch.reqs
++            ],
++            dim=0,
++        ),
++        torch.int64,
++        batch.device,
+     )
+ 
+-    hidden_states = torch.stack(
+-        [req.hidden_states_tensor for req in batch.reqs], dim=0
+-    ).to(batch.device)
++    hidden_states = to_device_nonblocking(
++        torch.stack([req.hidden_states_tensor for req in batch.reqs], dim=0),
++        None,
++        batch.device,
++    )
+ 
+     dsa_topk_indices = None
+     dsa_indices_list = [req.output_dsa_topk_indices for req in batch.reqs]
+     if dsa_indices_list and all(t is not None for t in dsa_indices_list):
+-        dsa_topk_indices = torch.stack(dsa_indices_list, dim=0).to(batch.device)
+-        if torch.any(torch.all(dsa_topk_indices < 0, dim=1)).item():
++        # Check validity where the data lives (host for PD transfers) before
++        # the copy, so .item() does not wait on the scheduler stream.
++        dsa_stacked = torch.stack(dsa_indices_list, dim=0)
++        if torch.any(torch.all(dsa_stacked < 0, dim=1)).item():
+             dsa_topk_indices = None
++        else:
++            dsa_topk_indices = to_device_nonblocking(dsa_stacked, None, batch.device)
+ 
+     spec_info = EagleDraftInput(
+         topk_p=topk_p,
+diff --git a/python/sglang/srt/speculative/eagle_utils.py b/python/sglang/srt/speculative/eagle_utils.py
+index e87ecd91ef..577b39bc00 100644
+--- a/python/sglang/srt/speculative/eagle_utils.py
++++ b/python/sglang/srt/speculative/eagle_utils.py
+@@ -870,6 +870,52 @@ def eagle_sample(
+             spec_steps=verify_input.max_tree_depth - 1,
+         )
+ 
++    # Once a request reaches its think budget, replace the accepted speculative
++    # path with the transition prompt before KV commit.  This keeps output ids,
++    # accepted lengths, and the next draft input consistent with one another.
++    for i, req in enumerate(batch.reqs):
++        # Only a request with an active think budget (>= 0) can be changed by
++        # this loop: inject_thinking_prompt_tokens is a no-op unless the budget
++        # is exactly 0, and update_thinking_state returns early for None / < 0.
++        # Skip the rest early, because the boolean indexing and .cpu() below
++        # force a GPU->CPU sync per request on every verify step. That sync
++        # serializes the overlap scheduler: scheduling CPU work (e.g. admitting
++        # a 60k-token request) is then exposed on that DP rank, and the other
++        # ranks wait for it inside the MoE all-to-all (bimodal slow steps).
++        if req.thinking_budget is None or req.thinking_budget < 0:
++            continue
++        accepted_path = accept_index[i][accept_index[i] >= 0]
++        if accepted_path.numel() == 0:
++            continue
++        # Result processing may later trim tokens at EOS/stop. Limit the
++        # eager overlap update to that same committed prefix so speculative
++        # suffixes cannot consume the request's budget before they are dropped.
++        stop_idx = req.find_stop_token_index(
++            predict[accepted_path].detach().cpu().tolist()
++        )
++        if stop_idx != -1:
++            accepted_path = accepted_path[: stop_idx + 1]
++        count = req.inject_thinking_prompt_tokens(
++            predict,
++            start_idx=accepted_path,
++            max_count=accepted_path.numel(),
++            advance=True,
++        )
++        if count <= 0:
++            accepted_path_for_state = accepted_path
++        else:
++            accepted_path_for_state = accepted_path[:count]
++            accept_index[i].fill_(-1)
++            accept_index[i, :count] = accepted_path_for_state
++            num_correct_drafts[i] = count - 1
++
++        # Update before returning from verify.  The overlap scheduler may
++        # launch the next draft before it processes this batch's result; doing
++        # this here prevents that draft from observing a stale budget.
++        req.update_thinking_state(
++            predict[accepted_path_for_state].detach().cpu().tolist()
++        )
++
+     # `num_correct_drafts` stays drafts-only inside this function; the returned
+     # tensor includes the trailing/bonus token via out-of-place +1 so the
+     # name no longer flips semantics mid-function (naming doc C2).
+diff --git a/python/sglang/srt/speculative/eagle_worker_common.py b/python/sglang/srt/speculative/eagle_worker_common.py
+index 8e0c018264..5a566fe67a 100644
+--- a/python/sglang/srt/speculative/eagle_worker_common.py
++++ b/python/sglang/srt/speculative/eagle_worker_common.py
+@@ -385,6 +385,19 @@ def build_eagle_verify_input(
+         fill_prefix_mask=fill_mask,
+     )
+ 
++    # Keep the draft path aligned with the verify path when a request has
++    # exhausted its thinking budget.  The tree builder returns the flattened
++    # per-request token window expected by the verify kernels.  The verify step
++    # advances the request's injection cursor; the draft step only mirrors the
++    # pending transition tokens so the speculative tree uses the same sequence.
++    for i, req in enumerate(batch.reqs):
++        req.inject_thinking_prompt_tokens(
++            draft_tokens,
++            start_idx=i * num_draft_tokens,
++            max_count=num_draft_tokens,
++            advance=False,
++        )
++
+     return EagleVerifyInput(
+         draft_token=draft_tokens,
+         custom_mask=tree_mask,
+diff --git a/python/sglang/srt/speculative/eagle_worker_v2.py b/python/sglang/srt/speculative/eagle_worker_v2.py
+index e00b522d76..b98682ff2e 100644
+--- a/python/sglang/srt/speculative/eagle_worker_v2.py
++++ b/python/sglang/srt/speculative/eagle_worker_v2.py
+@@ -690,6 +690,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
+             if self.hot_token_id is not None:
+                 topk_index = self.hot_token_id[topk_index]
+             hidden_states = logits_output.hidden_states
++        if self.index_share_for_mtp_iteration:
++            forward_batch.reuse_mtp_topk_indices = False
++            forward_batch.topk_indices = None
+ 
+         if self.index_share_for_mtp_iteration:
+             spec_info.dsa_topk_indices = None
+diff --git a/python/sglang/srt/speculative/frozen_kv_mtp_worker_v2.py b/python/sglang/srt/speculative/frozen_kv_mtp_worker_v2.py
+index 3ff8c8a28e..bd0d9c83fc 100644
+--- a/python/sglang/srt/speculative/frozen_kv_mtp_worker_v2.py
++++ b/python/sglang/srt/speculative/frozen_kv_mtp_worker_v2.py
+@@ -495,6 +495,18 @@ class FrozenKVMTPDraftWorker(EagleDraftWorkerBase, TpModelWorker):
+             self.speculative_num_draft_tokens,
+         )
+ 
++        # Frozen-KV-MTP reuses the EAGLE verify sampler.  Mirror any pending
++        # thinking-budget transition tokens in the draft tree before target
++        # verify, otherwise the sampler's rewritten output would diverge from
++        # the token IDs used for verification and KV accounting.
++        for i, req in enumerate(batch.reqs):
++            req.inject_thinking_prompt_tokens(
++                draft_tokens,
++                start_idx=i * self.speculative_num_draft_tokens,
++                max_count=self.speculative_num_draft_tokens,
++                advance=False,
++            )
++
+         return FrozenKVMTPVerifyInput(
+             draft_token=draft_tokens,
+             custom_mask=tree_mask,
+diff --git a/python/sglang/srt/speculative/ngram_worker.py b/python/sglang/srt/speculative/ngram_worker.py
+index 84cdecdde6..91332c8c2a 100644
+--- a/python/sglang/srt/speculative/ngram_worker.py
++++ b/python/sglang/srt/speculative/ngram_worker.py
+@@ -310,7 +310,20 @@ class NGRAMWorker(BaseSpecWorker):
+ 
+         req_drafts, mask = self._prepare_draft_tokens(batch)
+         tree_mask.copy_(torch.from_numpy(mask), non_blocking=True)
+-        draft_tokens.copy_(torch.from_numpy(req_drafts), non_blocking=True)
++
++        # ``eagle_sample`` is shared with NGRAM.  If a request has exhausted
++        # its thinking budget, rewrite the CPU draft window before the target
++        # verify so the KV writes match the transition tokens that verify will
++        # later accept and return to the client.
++        draft_tokens_cpu = torch.from_numpy(req_drafts)
++        for i, req in enumerate(batch.reqs):
++            req.inject_thinking_prompt_tokens(
++                draft_tokens_cpu,
++                start_idx=i * self.draft_token_num,
++                max_count=self.draft_token_num,
++                advance=False,
++            )
++        draft_tokens.copy_(draft_tokens_cpu, non_blocking=True)
+ 
+         # Staged for the grammar bitmask, derived after the verify launch below.
+         self.grammar_tree_host = (mask, req_drafts) if batch.has_grammar else None
+diff --git a/python/sglang/srt/speculative/spec_info.py b/python/sglang/srt/speculative/spec_info.py
+index 440bcc0bec..beb1f80d53 100644
+--- a/python/sglang/srt/speculative/spec_info.py
++++ b/python/sglang/srt/speculative/spec_info.py
+@@ -127,6 +127,10 @@ class SpeculativeAlgorithm(Enum):
+     def supports_target_verify_for_draft(self) -> bool:
+         return self.is_dflash_family()
+ 
++    def supports_spec_v2(self) -> bool:
++        """Whether this algorithm uses the overlap/spec-v2 scheduler path."""
++        return (self.is_eagle() and not self.is_frozen_kv_mtp()) or self.is_standalone()
++
+     def supports_ragged_verify(self) -> bool:
+         """Whether this algorithm's verify step may carry a RaggedVerifyLayout
+         (per-request verify lengths); gates the token-bucket-keyed verify
+diff --git a/python/sglang/srt/speculative/spec_utils.py b/python/sglang/srt/speculative/spec_utils.py
+index 2845a2d6c5..fa6a9854a3 100644
+--- a/python/sglang/srt/speculative/spec_utils.py
++++ b/python/sglang/srt/speculative/spec_utils.py
+@@ -7,6 +7,7 @@ import time
+ from contextlib import contextmanager
+ from typing import TYPE_CHECKING, Any, Callable, List, Literal, Optional, Tuple
+ 
++import math
+ import torch
+ from huggingface_hub import snapshot_download
+ 
+@@ -522,10 +523,12 @@ def generate_token_bitmask(
+     for i, req in enumerate(reqs):
+         if req.grammar is not None:
+             if allocate_token_bitmask is None:
+-                allocate_token_bitmask = req.grammar.allocate_vocab_mask(
+-                    vocab_size=vocab_size,
+-                    batch_size=draft_tokens_cpu.numel(),
++                allocate_token_bitmask = torch.full(
++                    (draft_tokens_cpu.numel(), math.ceil(vocab_size / 32)),
++                    -1,
++                    dtype=torch.int32,
+                     device="cpu",
++                    pin_memory=True
+                 )
+             grammar = req.grammar
+             s = time.perf_counter()
