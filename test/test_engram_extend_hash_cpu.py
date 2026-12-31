@@ -6,6 +6,7 @@ Only their function ASTs are loaded, so importing this test cannot start plugins
 
 import ast
 import inspect
+import os
 from pathlib import Path
 from types import ModuleType
 import unittest
@@ -15,7 +16,9 @@ import torch
 
 
 ROOT = Path(__file__).resolve().parents[1]
-UPSTREAM = Path("/home/ljj/dsv4_1_v0522/code_sglang_0522/sglang")
+UPSTREAM = Path(os.environ.get(
+    "SGLANG_TEST_SOURCE", "/path/to/sglang"
+))
 SOURCE = ROOT / "sglang_kunlun/kernels/dsv41_low_ratio.py"
 TARGET = "sglang.kernels.ops.embeddings.engram_hash"
 

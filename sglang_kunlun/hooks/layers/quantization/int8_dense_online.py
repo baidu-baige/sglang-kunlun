@@ -49,7 +49,7 @@ _ALWAYS_BF16 = (
     "indexer",
     "mhc",
     # DSpark draft stages: with the W4A8 draft support from
-    # dev-kunlun-0.5.23-ernie-5.5 (772d3ba) the draft's commit_kv_proj hands
+    # the 0.5.23-ernie-5.5 branch (772d3ba) the draft's commit_kv_proj hands
     # quant2d a dtype it rejects ("quant2d not support x dtype"). The draft is
     # three layers, so INT8 there buys nothing measurable.
     "stages.",

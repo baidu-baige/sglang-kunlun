@@ -20,7 +20,9 @@ import torch
 
 ROOT = Path(__file__).resolve().parents[1]
 HOOKS = ROOT / "sglang_kunlun/hooks"
-UPSTREAM = Path("/home/ljj/dsv4_1_v0522/code_sglang_0522/sglang")
+UPSTREAM = Path(os.environ.get(
+    "SGLANG_TEST_SOURCE", "/path/to/sglang"
+))
 UPSTREAM_COMMIT = "baa9befa381511cd4d56f83980951e5a45fffc6d"
 
 

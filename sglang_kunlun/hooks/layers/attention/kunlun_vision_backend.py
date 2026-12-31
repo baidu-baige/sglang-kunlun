@@ -13,10 +13,10 @@ as the backbone attention backend), selected via `--mm-attention-backend kunlun`
 The upstream switch's choices (`arg_groups/fields/mm.py`) are hardcoded, so we also
 use an AROUND hook to append `kunlun` to the choices after the parser is built.
 
-Implementation origin: b1b0584 of kunlun-0.5.19 (AICapX-841 [feat] support mm
-backend), i.e. `kunlun_ops.flash_attn_varlen_func`. This version **replaces** this
-file's original pure-torch SDPA implementation: for the 1080P real input tier (ViT
-seq 8418) it is a net win; see `engram/task2_vit_attention_b1b0584.md` for numbers.
+Implementation origin: b1b0584 of kunlun-0.5.19 ([feat] support mm backend), i.e.
+`kunlun_ops.flash_attn_varlen_func`. This version **replaces** this file's
+original pure-torch SDPA implementation: for the 1080P real input tier (ViT
+seq 8418) it is a net win.
 
 Differences from b1b0584 are all tightenings rather than algorithm changes:
 

@@ -43,9 +43,10 @@ def rmsnorm(
     # / ``<..., 1>`` launches, i.e. 162 casts per step for 0.45 ms/step. The
     # 0.5.8 baseline ran the same two norms as
     # ``infer_rms_layer_norm_ns_with_stride<float16, float16, 4>`` / ``<..., 1>``
-    # with no cast in front (``aima_sglang/sglang/sgl-kernel/python/sgl_kernel/
-    # patch/layers/layernorm.py:47-48`` passes ``self.weight.data`` untouched,
-    # i.e. the model dtype), and that instantiation is the faster one in the same
+    # with no cast in front (the 0.5.8 fork's
+    # ``sgl-kernel/python/sgl_kernel/patch/layers/layernorm.py:47-48`` passes
+    # ``self.weight.data`` untouched, i.e. the model dtype), and that
+    # instantiation is the faster one in the same
     # trace (3.8 us against 4.8 us). ``fused_add_rmsnorm`` below already
     # made exactly this change for the fused op; this is the same decision for
     # the out-of-place one.

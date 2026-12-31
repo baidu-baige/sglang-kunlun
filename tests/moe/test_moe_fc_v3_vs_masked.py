@@ -1,6 +1,6 @@
 """Compare the two int4 grouped-GEMM entry points at the decode shape.
 
-`compressed_tensors_moe.py` (aima_sglang) calls `kunlun_ops.moe_fc_v3(...)` with
+`compressed_tensors_moe.py` (0.5.8 fork) calls `kunlun_ops.moe_fc_v3(...)` with
 sorted tokens, while our `ep_moe/layer.py` calls
 `m_grouped_gemm_I8_I4_bf16_nt_masked_v3(...)` with a masked layout. On the decode
 trace the first shows up as `moe_bf16_rn_km_nmk` (13.0 ms/step on 0.5.8) and the

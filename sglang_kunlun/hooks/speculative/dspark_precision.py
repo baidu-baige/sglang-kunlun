@@ -551,8 +551,7 @@ def disable_dspark_draft_cuda_graph_kunlun(original_fn, self, *args, **kwargs):
     device before every replay, so the capture is kept: it is 1.4-2x faster
     (8x45k concurrent decode 296s -> 208s, bs=1 48 -> 105 tok/s) and it removes
     the eager-vs-captured collective mixing that makes the XCCL all-reduce
-    deadlock easier to hit (see ``AICapX-841`` notes on
-    ``kl3_all_reduce_Entry`` task timeouts).
+    deadlock easier to hit (see the ``kl3_all_reduce_Entry`` task-timeout notes).
 
     This still does not make the output deterministic: identical requests can
     take different greedy paths because of page-layout-dependent numerics in

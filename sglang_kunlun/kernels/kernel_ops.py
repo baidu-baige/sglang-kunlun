@@ -7530,7 +7530,7 @@ def dsv4_fused_k_norm_rope_flashmla_kunlun(
                 "page_size": page_size,
                 "cache_shape": tuple(kvcache.shape),
             },
-            f"/home/zx/debug_dumps/layer0_k_stages_0514_pid{os.getpid()}.pt",
+            f"/tmp/debug_dumps/layer0_k_stages_0514_pid{os.getpid()}.pt",
         )
         dsv4_fused_k_norm_rope_flashmla_kunlun._dumped = True
 

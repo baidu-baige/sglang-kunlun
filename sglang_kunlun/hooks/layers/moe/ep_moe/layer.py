@@ -1385,7 +1385,7 @@ class DeepEPMoE(FusedMoE):
         num_groups, m, _ = hidden_states.size()
         n = w13_weight.size(1)
         # Every argument is built the way 0.5.8's `apply_deepep_ll` builds it
-        # (`aima_sglang/.../compressed_tensors_moe.py:2836-2867`): freshly
+        # (`compressed_tensors_moe.py:2836-2867`): freshly
         # allocated contiguous `torch.empty` outputs and the dispatch's
         # per-token amax handed over untouched. The masked layout needs that --
         # it runs the vendor op in SortedByExpertPadding mode, which asserts

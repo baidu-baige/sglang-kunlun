@@ -16,7 +16,7 @@ The .so is not in git (`.gitignore` ignores `*.so`); it travels to the decode
 node because `boot523_1p1d.sh` tars `sglang_kunlun/` from disk. A fresh checkout
 has to rebuild it:
 
-    cd /home/zx/code/klx_kernel/XSpeedGate
+    cd /path/to/XSpeedGate
     python setup.py --ops dsa_write_page_tables build_ext --inplace
     cp single_op/dsa_write_page_tables/xspeedgate_ops/xspeedgate_ops.cpython-310-*.so \\
        <plugin>/sglang_kunlun/extra_ops/
