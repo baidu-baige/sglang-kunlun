@@ -6,3 +6,4 @@ from . import ep_moe  # noqa: F401
 from . import eplb_map_record  # noqa: F401
 from . import topk
 from . import megamoe  # noqa: F401
+from . import eplb  # noqa: F401
