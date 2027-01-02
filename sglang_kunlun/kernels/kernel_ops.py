@@ -7385,6 +7385,67 @@ def dsv4_fused_q_norm_rope_kunlun(
         dsv4_fused_q_norm_rope_kunlun._rope_dumped = True
 
 
+def _dsv4_fused_k_norm_rope_mixed_op():
+    return getattr(
+        torch.ops.xspeedgate_ops, "dsv4_fused_k_norm_rope_mixed", None
+    )
+
+
+def _dsv4_fused_k_norm_rope_mixed_kunlun(
+    kv: torch.Tensor,
+    kv_weight: torch.Tensor,
+    freqs_cis: torch.Tensor,
+    positions: torch.Tensor,
+    out_loc: torch.Tensor,
+    kvcache: torch.Tensor,
+    eps: float,
+    page_size: int,
+) -> bool:
+    """Try the single-launch 604 B mixed-INT8 K store; False -> 3-step fallback.
+
+    xspeedgate 1.8.1 adds ``dsv4_fused_k_norm_rope_mixed``, fusing the
+    RMSNorm(512) -> GPT-J RoPE(64) -> symmetric INT8 quantize -> paged scatter
+    that the 604 B/token ``--kv-cache-dtype int8`` branch otherwise assembles
+    from ``kunlun_ops.rmsnorm`` +
+    ``flashinfer_rotary_embedding`` + ``kunlun_ops.quantize_mla_kv_cache_split_v2``.
+    The op is defined bit-for-bit against that fp16 pipeline and skips
+    ``out_loc < 0`` / out-of-range rows natively (no dummy slot-0 write).
+
+    Returns False when the installed wheel predates the op, the env switch
+    ``SGLANG_KUNLUN_FUSED_K_NORM_ROPE_MIXED=0`` is set, or the inputs are
+    outside its ABI (fp16 kv/weight, contiguous cache and tables).
+    """
+    if os.environ.get("SGLANG_KUNLUN_FUSED_K_NORM_ROPE_MIXED", "1") == "0":
+        return False
+    op = _dsv4_fused_k_norm_rope_mixed_op()
+    if op is None:
+        return False
+    if (
+        kv.dtype != torch.float16
+        or kv_weight.dtype != torch.float16
+        or positions.dtype not in (torch.int32, torch.int64)
+        or out_loc.dtype not in (torch.int32, torch.int64)
+        or not kvcache.is_contiguous()
+    ):
+        return False
+    kv_rows = kv.reshape(-1, kv.shape[-1])
+    if kv_rows.shape[-1] != (
+        dsv4_mixed_kv.NOPE_DIM + dsv4_mixed_kv.ROPE_DIM
+    ):
+        return False
+    op(
+        kv_rows.contiguous(),
+        kv_weight.reshape(-1).contiguous(),
+        _dsv4_freqs_cis_interleaved(freqs_cis),
+        positions.reshape(-1).contiguous(),
+        out_loc.reshape(-1).contiguous(),
+        kvcache,
+        float(eps),
+        int(page_size),
+    )
+    return True
+
+
 @register_jit_op(
     "sglang.kernels.ops.attention.dsv4.norm_rope", "fused_k_norm_rope_flashmla"
 )
